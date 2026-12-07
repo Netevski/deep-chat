@@ -326,7 +326,7 @@ async function main() {
   check('нет ошибок в ответе', await evaluate("!document.querySelector('.err-card')"));
   check('меню ответа с регенерацией', await evaluate("!!document.querySelector('[data-regen]')"));
   check('кнопка «Ещё раз» есть', await evaluate("!!document.querySelector('[data-regen]')"));
-  check('заголовок чата в списке', await evaluate("(document.querySelector('.chat-row .cr-title')?.textContent || '').includes('стриминг')"));
+  check('заголовок чата в списке', await evaluate("(() => { const t = document.querySelector('.chat-row .cr-title')?.textContent || ''; const c = window.__dcState().chat; return !!t && !!c && t === (c.title || ''); })()"));
 
   const menuId = await evaluate("document.querySelector('.msg-ai')?.dataset.id || ''");
   if (menuId) {
@@ -1504,6 +1504,13 @@ async function main() {
   check('сетка графов отключается', await evaluate("document.documentElement.classList.contains('no-grid')"));
   await evaluate("document.getElementById('btnDesk').click()");
   await sleep(400);
+  await evaluate(`(() => {
+    const d = window.__dcState().desk;
+    if (!d.characters.length) d.characters.push({ id: 'dossierChar', name: 'Тест', description: 'герой', stats: [], abilities: [] });
+    window.__dcRefresh();
+    return true;
+  })()`);
+  await sleep(300);
   await evaluate("document.querySelector('[data-a=\"tool\"][data-v=\"character\"]')?.click()");
   await sleep(400);
   check('аватары отключаются', (await evaluate("document.querySelectorAll('.avatar').length")) === 0);
@@ -1521,6 +1528,123 @@ async function main() {
   await sleep(300);
   await evaluate("window.__dcSet({ ui: {} })");
   await evaluate("window.__dcRefresh()");
+  await sleep(250);
+
+  console.log('\n== Новые функции: поиск, закладки, команды, бой ==');
+  await evaluate("document.querySelector('.msg-ai')?.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }))");
+  await sleep(300);
+  await evaluate("document.querySelector('[data-msg=\"pin\"]')?.click()");
+  await sleep(300);
+  await evaluate("document.getElementById('btnDrawer').click()");
+  await sleep(300);
+  await evaluate("document.querySelector('.chat-row [data-more]')?.click()");
+  await sleep(300);
+  check('меню чата с новыми пунктами', await evaluate("!!document.getElementById('btnChatSearch') && !!document.getElementById('btnPrintChat')"));
+  await evaluate("document.getElementById('btnChatSearch').click()");
+  await sleep(400);
+  check('поиск по сообщениям открывается', await evaluate("!!document.getElementById('msgSearch')"));
+  await evaluate("(() => { const s = document.getElementById('msgSearch'); s.value = 'а'; s.dispatchEvent(new Event('input', { bubbles: true })); return true; })()");
+  await sleep(300);
+  check('поиск находит сообщения', (await evaluate("document.querySelectorAll('#msgSearchList .msg-nav').length")) > 0);
+  await evaluate("document.querySelector('[data-close-editor]')?.click()");
+  await sleep(250);
+
+  await evaluate("document.getElementById('btnChatPins').click()");
+  await sleep(400);
+  check('закладки открываются', await evaluate("document.getElementById('editorTitle').textContent.includes('Закладки')"));
+  await evaluate("document.querySelector('[data-close-editor]')?.click()");
+  await sleep(200);
+  await evaluate("document.getElementById('btnChatTags').click()");
+  await sleep(300);
+  await evaluate("document.querySelector('#editorBody [data-k=\"tags\"]').value = 'тест, сцена'; document.getElementById('editorSave').click();");
+  await sleep(300);
+  check('теги чата сохраняются', (await evaluate("JSON.stringify(window.__dcState().chat.tags || [])")).includes('тест'));
+
+  await evaluate("document.getElementById('btnDrawer').click()");
+  await sleep(250);
+  await evaluate("document.getElementById('btnDesk').click()");
+  await sleep(400);
+  await evaluate("document.querySelector('[data-a=\"tool\"][data-v=\"cfg\"]')?.click()");
+  await sleep(400);
+  await evaluate("(() => { const c = document.querySelector('[data-combat-toggle]'); c.checked = true; c.dispatchEvent(new Event('change', { bubbles: true })); return true; })()");
+  await sleep(400);
+  await evaluate("document.getElementById('deskBack').click()");
+  await sleep(300);
+  check('инструмент боя появился', await evaluate("!!document.querySelector('[data-a=\"tool\"][data-v=\"combat\"]')"));
+  await evaluate("document.querySelector('[data-a=\"tool\"][data-v=\"combat\"]')?.click()");
+  await sleep(350);
+  check('бой открывается', await evaluate("!!document.querySelector('[data-a=\"combatadd\"]')"));
+  await evaluate("document.getElementById('deskBack').click()");
+  await sleep(300);
+  await evaluate("document.getElementById('btnDesk').click()");
+  await sleep(300);
+
+  // слэш-команды
+  await evaluate("(() => { const i = document.getElementById('input'); i.value = '/'; i.dispatchEvent(new Event('input', { bubbles: true })); return true; })()");
+  await sleep(300);
+  check('палитра команд появляется', await evaluate("(() => { const p = document.getElementById('cmdPalette'); return !!p && !p.hidden && p.querySelectorAll('[data-cmd]').length > 0; })()"));
+  await evaluate("document.getElementById('input').value = ''; document.getElementById('input').dispatchEvent(new Event('input', { bubbles: true }));");
+  await sleep(200);
+
+  // диагностика
+  await evaluate("document.getElementById('btnSettings').click()");
+  await sleep(400);
+  check('кнопка диагностики есть', await evaluate("!!document.getElementById('btnDiagnostics')"));
+  await evaluate("document.getElementById('btnDiagnostics').click()");
+  await sleep(500);
+  check('диагностика открывается', await evaluate("document.getElementById('editorTitle').textContent.includes('Диагностика')"));
+  await evaluate("document.querySelector('[data-close-editor]')?.click()");
+  await sleep(200);
+  await evaluate("document.getElementById('settings').hidden = true");
+  await sleep(200);
+
+  console.log('\n== Оформление и опции ==');
+  await evaluate("window.__dcSet({ accent: '#ff8800' })");
+  await evaluate("window.__dcRefresh()");
+  await sleep(300);
+  check('акцент применяется', (await evaluate("getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()")) === '#ff8800');
+  await evaluate("window.__dcSet({ accent: '' })");
+
+  await evaluate("window.__dcSet({ ui: { compact: true } })");
+  await evaluate("window.__dcRefresh()");
+  await sleep(250);
+  check('компактный режим включается', await evaluate("document.documentElement.classList.contains('compact')"));
+  await evaluate("window.__dcSet({ ui: {} })");
+  await evaluate("window.__dcRefresh()");
+
+  await evaluate("document.getElementById('btnDrawer').click()");
+  await sleep(250);
+  await evaluate("document.querySelector('.chat-row [data-more]')?.click()");
+  await sleep(300);
+  await evaluate("document.getElementById('btnChatFocus').click()");
+  await sleep(300);
+  check('режим фокуса включается', await evaluate("document.body.classList.contains('focus-mode')"));
+  await evaluate("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))");
+  await sleep(200);
+  check('фокус выключается по Esc', await evaluate("!document.body.classList.contains('focus-mode')"));
+  check('кнопка печати есть', await evaluate("!!document.getElementById('btnPrintChat')"));
+
+  // длинные карточки сворачиваются
+  await evaluate(`(() => {
+    const d = window.__dcState().desk;
+    d.lore.entries.push({ id: 'longLore', name: 'Длинная запись', text: 'Очень длинный текст. '.repeat(40) });
+    window.__dcRefresh();
+    return true;
+  })()`);
+  await evaluate("document.getElementById('btnDesk').click()");
+  await sleep(400);
+  await evaluate("document.querySelector('[data-a=\"tool\"][data-v=\"lore\"]')?.click()");
+  await sleep(400);
+  check('длинная карточка сворачивается', await evaluate("!!document.querySelector('[data-expand]')"));
+  check('кнопка континуитета есть', await evaluate("!!document.querySelector('[data-a=\"continuity\"]')"));
+  await evaluate("document.getElementById('deskBack').click()");
+  await sleep(250);
+  await evaluate("document.querySelector('[data-a=\"tool\"][data-v=\"character\"]')?.click()");
+  await sleep(350);
+  check('кнопка досье есть', await evaluate("!!document.querySelector('[data-a=\"dossier\"]')"));
+  await evaluate("document.getElementById('deskBack').click()");
+  await sleep(250);
+  await evaluate("document.getElementById('btnDesk').click()");
   await sleep(250);
 
   console.log('\n== Обработка ошибки API ==');

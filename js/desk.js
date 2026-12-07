@@ -66,6 +66,7 @@ export function defaultDesk() {
     relMode: 'view',
     hud: { money: true, time: true, location: true },
     mode: 'edit',
+    combat: { enabled: false, active: false, round: 1, turn: 0, list: [] },
     synergy: { questDates: true, mapWeather: true, charInventory: true },
     inventory: {
       enabled: false,
@@ -187,6 +188,8 @@ export function normalizeDesk(raw) {
   if (!d.lore.mode) d.lore.mode = 'simple';
     d.mode = d.mode === 'immersion' ? 'immersion' : 'edit';
   d.map.mode = d.map.mode === 'edit' ? 'edit' : 'view';
+  d.combat = { enabled: false, active: false, round: 1, turn: 0, list: [], ...(d.combat || {}) };
+  d.combat.list = Array.isArray(d.combat.list) ? d.combat.list.filter((p) => p && p.id) : [];
   d.relMode = d.relMode === 'edit' ? 'edit' : 'view';
   d.concealEnabled = !!d.concealEnabled;
 return d;
@@ -453,6 +456,12 @@ export function buildDeskContext(desk, { loreBudget = 6000, recentText = '', ena
     );
   }
 
+  if (d.combat && d.combat.enabled && d.combat.active && d.combat.list.length) {
+    const rows = d.combat.list.map((p) => '- ' + p.name + ': инициатива ' + p.init + ', HP ' + p.hp + '/' + p.maxHp + (p.status ? ' (' + p.status + ')' : ''));
+    const current = d.combat.list[d.combat.turn] || d.combat.list[0];
+    parts.push('[БОЙ]\nРаунд ' + d.combat.round + ', ход: ' + (current ? current.name : '—') + '\n' + rows.join('\n') + '\nУчитывай порядок ходов и состояние участников.');
+  }
+
   // Правила случайности
   parts.push(
     '[СЛУЧАЙНОСТЬ]\nБроски кубиков и случайный выбор делай ТОЛЬКО инструментами roll_dice и pick_random. ' +
@@ -474,6 +483,7 @@ export function snapshotArea(desk, area) {
   if (area === 'char') return JSON.parse(JSON.stringify({ characters: d.characters, activeCharacter: d.activeCharacter }));
   if (area === 'quests') return JSON.parse(JSON.stringify(d.quests));
   if (area === 'world') return JSON.parse(JSON.stringify(d.world));
+  if (area === 'combat') return JSON.parse(JSON.stringify(d.combat));
   return null;
 }
 
@@ -486,6 +496,8 @@ export function restoreArea(desk, area, snapshot) {
   } else if (area === 'notes') desk.notes = JSON.parse(JSON.stringify(snapshot));
   else if (area === 'quests') {
     desk.quests = JSON.parse(JSON.stringify(snapshot));
+  } else if (area === 'combat') {
+    desk.combat = JSON.parse(JSON.stringify(snapshot));
   } else if (area === 'world') {
     desk.world = JSON.parse(JSON.stringify(snapshot));
   } else if (area === 'char') {

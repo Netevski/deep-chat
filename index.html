@@ -99,6 +99,7 @@
   <footer class="composer-wrap">
     <div id="emptyHint" class="empty-hint" hidden>Пусто → сгенерировать продолжение</div>
     <div id="statusChips" class="status-chips" hidden></div>
+    <div id="cmdPalette" class="cmd-palette" hidden></div>
     <div class="composer" id="composer">
       <textarea id="input" rows="1" placeholder="Спросите что угодно…" enterkeyhint="enter" autocomplete="off"></textarea>
       <div class="composer-bar">
@@ -142,6 +143,7 @@
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
       <input id="search" type="search" placeholder="Поиск по чатам" autocomplete="off">
     </div>
+    <div id="tagFilter" class="tag-filter" hidden></div>
     <div id="chatList" class="chat-list"></div>
     <div id="backupNote" class="backup-note" hidden>
       <span id="backupText">Резервная копия не создавалась</span>
@@ -269,6 +271,7 @@
             <span class="theme-swatch crimson"></span>Багрянец
           </button>
         </div>
+        <div class="accent-row"><label for="skAccent">Свой акцент</label><input id="skAccent" type="color" value="#4d6bfe"><button id="btnAccentReset" type="button" class="mini-btn">Сброс</button></div>
         <p class="hint">Тёмные темы — для ночи, Полночь/Лес/Багрянец — цветные акценты. Сепия — тёплая «бумага» для долгого письма.</p>
       </section>
 
@@ -355,6 +358,7 @@
       </div>
       <p id="testResult" class="test-result"></p>
 
+      <button id="btnDiagnostics" class="btn block">Диагностика</button>
       <button id="btnUpdate" class="btn block">Обновить приложение</button>
       <p class="hint">Если после обновления что-то не появилось — нажмите кнопку выше: она сбрасывает кэш и перезагружает приложение.</p>
 
@@ -383,6 +387,11 @@
   <div class="sheet-panel small" role="dialog" aria-modal="true" aria-label="Действия с чатом">
     <div class="sheet-head"><h2 id="menuTitle">Чат</h2></div>
     <div class="sheet-body">
+      <button id="btnChatSearch" class="btn">Поиск по сообщениям</button>
+      <button id="btnChatPins" class="btn">Закладки</button>
+      <button id="btnChatTags" class="btn">Теги чата</button>
+      <button id="btnChatFocus" class="btn">Режим фокуса</button>
+      <button id="btnPrintChat" class="btn">Печать / PDF</button>
       <button id="btnRename" class="btn">Переименовать</button>
       <button id="btnDeleteChat" class="btn danger">Удалить чат</button>
     </div>
@@ -390,6 +399,7 @@
 </div>
 
 <div id="updateBanner" class="update-banner" hidden><span>Доступно обновление Deep Chat</span><button id="btnReloadApp">Обновить</button></div>
+<div id="printView" class="print-view"></div>
 <div id="toast" class="toast" hidden></div>
 
 <!-- ================= generic editor ================= -->
