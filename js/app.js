@@ -16,7 +16,7 @@ import {
 } from './desk.js';
 
 /* ------------------------------- helpers ------------------------------- */
-const APP_VERSION = '1.24.0';
+const APP_VERSION = '1.24.1';
 const BOOT_TS = Date.now();
 const dicePlayed = new Map();
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -491,7 +491,36 @@ function pendingCardsHtml(desk) {
     .join('');
 }
 
+function skeletonHtml(count = 3) {
+  return Array.from({ length: count }).map(() =>
+    '<div class="skel-msg"><span class="skel-avatar"></span><div class="skel-lines">'
+    + '<span class="skel-line w70"></span><span class="skel-line"></span><span class="skel-line w50"></span>'
+    + '</div></div>').join('');
+}
+
+let skeletonTimer = null;
+
+function showSkeletonIfSlow() {
+  clearTimeout(skeletonTimer);
+  skeletonTimer = setTimeout(() => {
+    const box = el.messages;
+    if (!box || box.children.length) return;
+    box.innerHTML = skeletonHtml(3);
+    box.dataset.skeleton = '1';
+  }, 120);
+}
+
+function hideSkeleton() {
+  clearTimeout(skeletonTimer);
+  const box = el.messages;
+  if (box && box.dataset.skeleton) {
+    box.innerHTML = '';
+    delete box.dataset.skeleton;
+  }
+}
+
 function renderMessages() {
+  hideSkeleton();
   const chat = currentChat();
   const msgs = chat ? chat.messages : [];
   el.welcome.hidden = msgs.length > 0;
@@ -5449,6 +5478,7 @@ function bindPWA() {
 /* --------------------------------- boot --------------------------------- */
 
 async function boot() {
+  showSkeletonIfSlow();
   const loaded = await initChats();
   chats = loaded.chats;
   chats.forEach((c) => { c.desk = c.desk ? normalizeDesk(c.desk) : defaultDesk(); });
@@ -5456,6 +5486,7 @@ async function boot() {
   if (!chats.some((c) => c.id === currentId)) currentId = chats[0]?.id || null;
   if (currentId) saveCurrent(currentId);
 
+  hideSkeleton();
   bindSettings();
   bindEvents();
   bindPWA();
@@ -5510,6 +5541,7 @@ if (typeof window !== 'undefined') {
   window.__dcState = () => ({ chat: currentChat(), desk: currentChat()?.desk });
   window.__dcTools = () => toolDefinitions(deskOf(currentChat()), { enabled: settings.tools }).map((x) => x.function.name);
   window.__dcRefresh = () => { renderAll(); renderDesk(); };
+  window.__dcSkeleton = () => { el.messages.innerHTML = skeletonHtml(3); el.messages.dataset.skeleton = '1'; };
   window.__dcUpdate = (id) => { const m = currentChat()?.messages.find((x) => x.id === id); if (m) updateMessageNode(m); };
   window.__dcSet = (patch) => { settings = { ...settings, ...patch }; saveSettings(settings); updateSendState(); return settings; };
 }

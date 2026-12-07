@@ -1633,3 +1633,20 @@ body.focus-mode .composer-wrap { padding-bottom: 8px; }
   .print-view .ptext pre { background: #f4f4f4; padding: 6pt; font-size: 9pt; white-space: pre-wrap; }
   @page { margin: 18mm 16mm; }
 }
+
+
+/* скелетоны загрузки */
+.skel-msg { display: flex; gap: 10px; padding: 10px 4px; }
+.skel-avatar { width: 34px; height: 34px; border-radius: 50%; background: var(--elev-2); flex: 0 0 auto; }
+.skel-lines { flex: 1; display: flex; flex-direction: column; gap: 8px; padding-top: 4px; }
+.skel-line { height: 11px; border-radius: 6px; background: var(--elev-2); }
+.skel-line.w70 { width: 70%; }
+.skel-line.w50 { width: 50%; }
+.skel-msg .skel-avatar, .skel-msg .skel-line {
+  background-image: linear-gradient(90deg, var(--elev-2) 0%, var(--elev) 50%, var(--elev-2) 100%);
+  background-size: 200% 100%;
+  animation: skelShimmer 1.3s linear infinite;
+}
+@keyframes skelShimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+[data-anim="none"] .skel-msg .skel-avatar,
+[data-anim="none"] .skel-msg .skel-line { animation: none; }

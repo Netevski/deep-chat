@@ -1647,6 +1647,14 @@ async function main() {
   await evaluate("document.getElementById('btnDesk').click()");
   await sleep(250);
 
+  console.log('\n== Скелетоны загрузки ==');
+  await evaluate("window.__dcSkeleton()");
+  await sleep(200);
+  check('скелетоны показываются', (await evaluate("document.querySelectorAll('.skel-msg').length")) === 3);
+  await evaluate("window.__dcRefresh()");
+  await sleep(300);
+  check('скелетоны исчезают после рендера', (await evaluate("document.querySelectorAll('.skel-msg').length")) === 0);
+
   console.log('\n== Обработка ошибки API ==');
   await evaluate(`window.fetch = async () => new Response(JSON.stringify({ error: { message: 'Authentication Fails' } }), { status: 401, headers: { 'content-type': 'application/json' } })`);
   await evaluate(`(() => {
