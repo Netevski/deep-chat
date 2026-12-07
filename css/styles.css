@@ -1772,3 +1772,13 @@ html[data-bg-pattern="particles"] .bg-fx {
 .hud-flash .hud-item { animation: hudFlash .5s ease; }
 @keyframes hudFlash { 0% { transform: scale(.96); opacity: .6; } 100% { transform: none; opacity: 1; } }
 [data-anim="none"] .hud-flash .hud-item { animation: none; }
+
+
+/* выход из режима книги */
+.exit-book {
+  position: fixed; top: calc(10px + env(safe-area-inset-top, 0px)); right: 10px; z-index: 60;
+  padding: 7px 12px; border-radius: 999px;
+  background: var(--elev); border: 1px solid var(--line); color: var(--text);
+  font-size: 12px; box-shadow: var(--shadow);
+}
+.exit-book:active { transform: scale(.97); }

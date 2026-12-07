@@ -1722,6 +1722,22 @@ async function main() {
   check('нижняя навигация видна на телефоне', (await evaluate("getComputedStyle(document.querySelector('.bottom-nav')).display")) === 'flex');
   check('стрелки на графе', await evaluate("(() => { const d = window.__dcState().desk; return true; })()"));
 
+  console.log('\n== Выход из режима книги ==');
+  await evaluate("window.__dcSet({ ui: { bookMode: true } })");
+  await evaluate("window.__dcRefresh()");
+  await sleep(300);
+  check('кнопка выхода из книги видна', await evaluate("(() => { const b = document.getElementById('btnExitBook'); return !!b && !b.hidden; })()"));
+  await evaluate("document.getElementById('btnExitBook').click()");
+  await sleep(300);
+  check('кнопка выключает книжный режим', await evaluate("!document.documentElement.classList.contains('book-mode') && JSON.parse(localStorage.getItem('dc.settings.v1')).ui.bookMode === false"));
+
+  await evaluate("window.__dcSet({ ui: { bookMode: true } })");
+  await evaluate("window.__dcRefresh()");
+  await sleep(250);
+  await evaluate("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))");
+  await sleep(250);
+  check('Esc выключает книжный режим', await evaluate("!document.documentElement.classList.contains('book-mode')"));
+
   console.log('\n== Обработка ошибки API ==');
   await evaluate(`window.fetch = async () => new Response(JSON.stringify({ error: { message: 'Authentication Fails' } }), { status: 401, headers: { 'content-type': 'application/json' } })`);
   await evaluate(`(() => {

@@ -16,7 +16,7 @@ import {
 } from './desk.js';
 
 /* ------------------------------- helpers ------------------------------- */
-const APP_VERSION = '1.25.0';
+const APP_VERSION = '1.25.1';
 const BOOT_TS = Date.now();
 const dicePlayed = new Map();
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -247,6 +247,14 @@ function beep(freq = 520, dur = 0.09, type = 'sine') {
   } catch { /* без звука */ }
 }
 
+function setBookMode(on) {
+  settings = { ...settings, ui: { ...settings.ui, bookMode: !!on } };
+  saveSettings(settings);
+  applyReading();
+  renderAll();
+  if (on) toast('Режим книги включён. Выход — кнопка справа сверху или Esc.', 4000);
+}
+
 function applyReading() {
   const root = document.documentElement;
   const font = ['system', 'serif', 'mono'].includes(settings.font) ? settings.font : 'system';
@@ -260,6 +268,8 @@ function applyReading() {
   root.classList.toggle('bubble-cards', ui.bubbleStyle === 'cards');
   root.classList.toggle('book-mode', ui.bookMode === true);
   root.dataset.bgIntensity = ui.bgIntensity || 'normal';
+  const exitBook = document.getElementById('btnExitBook');
+  if (exitBook) exitBook.hidden = ui.bookMode !== true;
   root.dataset.bgPattern = ui.bgPattern || 'waves';
 }
 
@@ -4715,7 +4725,7 @@ function bindSettings() {
   $('#skBubbleStyle')?.addEventListener('change', (e) => saveUi({ bubbleStyle: e.target.value }));
   $('#skBgIntensity')?.addEventListener('change', (e) => saveUi({ bgIntensity: e.target.value }));
   $('#skBgPattern')?.addEventListener('change', (e) => saveUi({ bgPattern: e.target.value }));
-  $('#skBookMode')?.addEventListener('change', (e) => saveUi({ bookMode: e.target.checked }));
+  $('#skBookMode')?.addEventListener('change', (e) => setBookMode(e.target.checked));
   $('#skMsgAvatars')?.addEventListener('change', (e) => saveUi({ msgAvatars: e.target.checked }));
 
   $('#skAccent')?.addEventListener('input', (e) => { settings = { ...settings, accent: e.target.value }; saveSettings(settings); applyAccent(); });
@@ -5250,8 +5260,13 @@ function bindEvents() {
   $('#btnChatTags').addEventListener('click', () => { closeChatMenu(); openChatTags(); });
   $('#btnPrintChat').addEventListener('click', () => { closeChatMenu(); printChat(); });
   document.getElementById('cmdPalette')?.addEventListener('click', (e) => { const b = e.target.closest('[data-cmd]'); if (b) runCommand(b.dataset.cmd); });
+  $('#btnExitBook').addEventListener('click', () => setBookMode(false));
   $('#btnChatFocus').addEventListener('click', () => { closeChatMenu(); document.body.classList.toggle('focus-mode'); });
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') document.body.classList.remove('focus-mode'); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    document.body.classList.remove('focus-mode');
+    if (settings.ui?.bookMode) setBookMode(false);
+  });
   $('#btnRename').addEventListener('click', () => {
     const c = chats.find((x) => x.id === menuChatId);
     closeChatMenu();
