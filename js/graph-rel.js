@@ -61,7 +61,7 @@ export function graphHtml(desk, escapeHtml) {
     if (!a || !b) return '';
     const mx = (a.px + b.px) / 2;
     const my = (a.py + b.py) / 2;
-    return `<line x1="${a.px}" y1="${a.py}" x2="${b.px}" y2="${b.py}" data-rf="${a.id}" data-rt="${b.id}" class="mg-edge"/>`
+    return `<line x1="${a.px}" y1="${a.py}" x2="${b.px}" y2="${b.py}" data-rf="${a.id}" data-rt="${b.id}" class="mg-edge${r.hidden ? ' hidden-rel' : ''}"/>`
       + (desk.relLabels !== false && r.label ? `<text x="${mx}" y="${my - 8}" data-rlf="${a.id}" data-rlt="${b.id}" class="mg-label">${escapeHtml(r.label)}</text>` : '');
   }).join('');
 
@@ -74,11 +74,16 @@ export function graphHtml(desk, escapeHtml) {
     </g>`;
   }).join('');
 
-  return `<svg id="relGraph" viewBox="${cam.x} ${cam.y} ${cam.w} ${cam.h}" preserveAspectRatio="xMidYMid meet" class="mg-svg">
+  return `<svg id="relGraph" viewBox="${cam.x} ${cam.y} ${cam.w} ${cam.h}" preserveAspectRatio="xMidYMid meet" class="mg-svg${cam.w > 1600 ? ' far' : ''}">
     <defs><pattern id="rgGrid" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M 40 0 L 0 0 0 40" fill="none" stroke="var(--line-soft)" stroke-width="1"/></pattern></defs>
     <rect x="-50000" y="-50000" width="100000" height="100000" fill="url(#rgGrid)"/>
     <g class="mg-edges">${edges}</g><g class="mg-nodes">${glyphs}</g></svg>
-    <p class="tool-hint">Тяните узлы пальцем, два пальца — масштаб.</p>`;
+    <p class="tool-hint">Тяните узлы пальцем, два пальца — масштаб. Двойной тап — вписать всё.</p>
+    <div class="graph-legend">
+      <span><i class="lg lg-cur"></i>активный</span>
+      <span><i class="lg lg-hidden"></i>скрытая связь</span>
+      <span><i class="lg lg-edge"></i>связь</span>
+    </div>`;
 }
 
 function toSvg(svg, e) {

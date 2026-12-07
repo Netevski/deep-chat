@@ -3,7 +3,7 @@
    JS/CSS всегда сначала берутся из сети — иначе после обновления
    браузер может смешать новый index.html со старым app.js. */
 
-const CACHE = 'deepchat-v29';
+const CACHE = 'deepchat-v30';
 const ASSETS = [
   './',
   './index.html',
@@ -93,4 +93,8 @@ self.addEventListener('fetch', (event) => {
       });
     })
   );
+});
+
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') self.skipWaiting();
 });

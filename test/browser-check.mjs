@@ -1223,6 +1223,67 @@ async function main() {
   await evaluate("document.getElementById('deskBack').click()");
   await sleep(300);
 
+  console.log('\n== Мелкие доработки ==');
+  check('статистика чата видна', await evaluate("(() => { const b = document.getElementById('chatStats'); return !!b && !b.hidden && b.textContent.includes('сообщ'); })()"));
+
+  await evaluate(`(() => {
+    const c = window.__dcState().chat;
+    c.messages.push({ id: 'long1', role: 'assistant', content: 'Длинный ответ. '.repeat(200), ts: Date.now() });
+    window.__dcRefresh();
+    return true;
+  })()`);
+  await sleep(400);
+  check('длинный ответ сворачивается', await evaluate("!!document.querySelector('[data-more]')"));
+  await evaluate("document.querySelector('[data-more]').click()");
+  await sleep(250);
+  check('ответ разворачивается', await evaluate("!document.querySelector('.msg.collapsed')"));
+  await evaluate(`(() => {
+    const c = window.__dcState().chat;
+    c.messages = c.messages.filter((m) => m.id !== 'long1');
+    window.__dcRefresh();
+    return true;
+  })()`);
+  await sleep(300);
+
+  await evaluate("document.getElementById('btnDesk').click()");
+  await sleep(500);
+  check('легенда графа есть', await evaluate("(() => { const d = document.querySelector('[data-a=\"tool\"][data-v=\"map\"]'); return !!d; })()"));
+  await evaluate("document.querySelector('[data-a=\"tool\"][data-v=\"map\"]')?.click()");
+  await sleep(400);
+  await evaluate("document.querySelector('[data-a=\"mapview\"][data-v=\"graph\"]')?.click()");
+  await sleep(400);
+  check('легенда графа отрисована', await evaluate("!!document.querySelector('.graph-legend')"));
+  const camBefore = await evaluate("JSON.stringify(window.__dcState().desk.map.cam || null)");
+  await evaluate("document.getElementById('mapGraph').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))");
+  await sleep(400);
+  const camAfter = await evaluate("JSON.stringify(window.__dcState().desk.map.cam || null)");
+  check('двойной тап вписывает граф', camBefore !== camAfter, camBefore + ' -> ' + camAfter);
+
+  await evaluate("document.getElementById('deskBack').click()");
+  await sleep(300);
+  check('поиск по столу есть', await evaluate("!!document.getElementById('deskSearch')"));
+  await evaluate(`(() => {
+    const d = window.__dcState().desk;
+    d.lore.entries.push({ id: 'srch1', name: 'Тестовый маяк', text: 'ищется поиском' });
+    const box = document.getElementById('deskSearch');
+    box.value = 'маяк';
+    box.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`);
+  await sleep(400);
+  check('поиск находит запись', (await evaluate("document.getElementById('deskBody').textContent")).includes('Тестовый маяк'));
+
+  check('баннер обновления присутствует', await evaluate("!!document.getElementById('updateBanner')"));
+  check('индикатор сохранения присутствует', await evaluate("!!document.getElementById('saveState')"));
+  await evaluate("document.getElementById('btnSettings').click()");
+  await sleep(400);
+  check('экспорт настроек есть', await evaluate("!!document.getElementById('btnSettingsExport')"));
+  check('сброс мини-карты есть', await evaluate("!!document.getElementById('btnMinimapReset')"));
+  await evaluate("document.getElementById('settings').hidden = true");
+  await sleep(200);
+  await evaluate("document.getElementById('btnDesk').click()");
+  await sleep(300);
+
   console.log('\n== Обработка ошибки API ==');
   await evaluate(`window.fetch = async () => new Response(JSON.stringify({ error: { message: 'Authentication Fails' } }), { status: 401, headers: { 'content-type': 'application/json' } })`);
   await evaluate(`(() => {

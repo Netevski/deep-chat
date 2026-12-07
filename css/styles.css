@@ -1458,3 +1458,90 @@ code, pre, kbd { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Co
 .theme-swatch.crimson::after { background: #ff4d6d; opacity: .9; }
 .theme-swatch.dark { background: #080a10; }
 .theme-swatch.light { background: #eef2f9; }
+
+
+/* сворачивание длинных ответов */
+.msg-ai.collapsed .ai-body {
+  max-height: 380px;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, #000 72%, transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 72%, transparent 100%);
+}
+.more-btn {
+  align-self: flex-start; margin-top: 6px;
+  padding: 5px 10px; border-radius: 9px; font-size: 12px;
+  background: var(--elev); border: 1px solid var(--line-soft); color: var(--text-dim);
+}
+
+/* статистика чата и индикатор сохранения */
+.chat-stats { font-size: 10.5px; color: var(--muted); margin-top: 1px; }
+.save-state { font-size: 11px; color: var(--ok, #6fcf97); opacity: 0; transition: opacity .2s ease; }
+.save-state.show { opacity: 1; }
+.save-state.err { color: var(--danger, #ff7b7b); }
+
+/* подсказка пустого поля */
+.empty-hint {
+  text-align: center; font-size: 11.5px; color: var(--faint);
+  padding: 0 12px 4px;
+}
+
+
+/* поиск по столу */
+.desk-search { margin-bottom: 10px; }
+.desk-search input {
+  width: 100%; padding: 9px 12px; border-radius: 11px;
+  border: 1px solid var(--line); background: var(--inset); color: var(--text);
+}
+.search-hit .card-meta { color: var(--faint); font-size: 10.5px; }
+.tag[data-tag] { cursor: pointer; }
+
+
+/* подписи только при зуме */
+.mg-svg .mg-label, .mg-svg .mg-name { transition: opacity .2s ease; }
+.mg-svg.far .mg-label, .mg-svg.far .mg-name { opacity: 0; }
+
+/* скрытые сущности в режиме редактирования */
+.mg-node.hidden-node circle { stroke-dasharray: 5 4; stroke: var(--faint); }
+.mg-edge.hidden-rel { stroke-dasharray: 6 5; opacity: .45; }
+
+/* легенда графа */
+.graph-legend {
+  display: flex; flex-wrap: wrap; gap: 10px;
+  margin: 6px 0 2px; font-size: 11px; color: var(--muted);
+}
+.graph-legend span { display: inline-flex; align-items: center; gap: 5px; }
+.lg { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+.lg-cur { background: var(--accent); }
+.lg-fog { background: var(--faint); opacity: .5; }
+.lg-hidden { border: 1.5px dashed var(--faint); background: transparent; }
+.lg-edge { height: 2px; width: 14px; border-radius: 2px; background: var(--line); }
+
+/* баннер обновления */
+.update-banner {
+  position: fixed; left: 50%; transform: translateX(-50%); bottom: 86px; z-index: 45;
+  display: flex; align-items: center; gap: 10px;
+  padding: 9px 13px; border-radius: 14px; font-size: 12.5px;
+  background: var(--elev); border: 1px solid var(--accent); color: var(--text);
+  box-shadow: var(--shadow);
+}
+.update-banner button {
+  padding: 6px 11px; border-radius: 9px; border: none;
+  background: var(--accent); color: var(--on-accent); font-weight: 600; font-size: 12px;
+}
+
+/* HUD: сворачивание на телефоне */
+.hud-pill {
+  display: none; width: 30px; height: 30px; border-radius: 50%;
+  align-items: center; justify-content: center;
+  background: var(--elev); border: 1px solid var(--line); color: var(--text);
+  pointer-events: auto; font-size: 14px;
+}
+@media (max-width: 520px) {
+  .hud-pill { display: inline-flex; }
+  .hud .hud-item { display: none; }
+  .hud.open .hud-item { display: inline-flex; }
+}
+
+/* фокус для клавиатуры */
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+button:focus:not(:focus-visible), input:focus:not(:focus-visible), textarea:focus:not(:focus-visible), select:focus:not(:focus-visible) { outline: none; }

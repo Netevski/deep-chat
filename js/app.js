@@ -16,7 +16,7 @@ import {
 } from './desk.js';
 
 /* ------------------------------- helpers ------------------------------- */
-const APP_VERSION = '1.20.1';
+const APP_VERSION = '1.21.0';
 const BOOT_TS = Date.now();
 const dicePlayed = new Map();
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -158,7 +158,12 @@ function dateStamp() {
 
 function applyTheme(theme, { save = false } = {}) {
   const t = THEME_COLORS[theme] ? theme : 'dark';
-  document.documentElement.dataset.theme = t;
+  const apply = () => { document.documentElement.dataset.theme = t; };
+  if (save && settings.ui?.viewTransitions !== false && document.startViewTransition) {
+    document.startViewTransition(apply);
+  } else {
+    apply();
+  }
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) meta.setAttribute('content', THEME_COLORS[t]);
   $$('.theme-opt').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.theme === t)));
@@ -170,9 +175,24 @@ function applyTheme(theme, { save = false } = {}) {
 
 /* ------------------------------ сохранение ------------------------------ */
 
+let saveFlashAt = 0;
+function flashSave(kind) {
+  const el = document.getElementById('saveState');
+  if (!el) return;
+  const now = Date.now();
+  if (kind === 'ok' && now - saveFlashAt < 4000) return;
+  saveFlashAt = now;
+  el.textContent = kind === 'ok' ? '✓ сохранено' : '! ошибка';
+  el.className = 'save-state show' + (kind === 'err' ? ' err' : '');
+  clearTimeout(el._t);
+  el._t = setTimeout(() => { el.className = 'save-state'; }, kind === 'err' ? 4000 : 1400);
+}
+
 function saveChat(chat) {
   if (!chat) return;
-  saveChats(chats, chat).catch((e) => console.warn('save failed', e));
+  saveChats(chats, chat)
+    .then(() => flashSave('ok'))
+    .catch((e) => { console.warn('save failed', e); flashSave('err'); });
 }
 
 function persist(chat = currentChat()) {
@@ -325,6 +345,9 @@ function aiBodyHtml(m) {
   return renderMarkdown(content);
 }
 
+const expandedMsgs = new Set();
+const COLLAPSE_LIMIT = 1600;
+
 function messageNode(m, isLast) {
   const node = document.createElement('div');
   node.dataset.id = m.id;
@@ -353,6 +376,17 @@ function messageNode(m, isLast) {
   body.innerHTML = aiBodyHtml(m);
   node.appendChild(body);
 
+
+  const long = !m.pending && !m.error && (m.content || '').length > COLLAPSE_LIMIT;
+  if (long) {
+    const open = expandedMsgs.has(m.id);
+    if (!open) node.classList.add('collapsed');
+    const more = document.createElement('button');
+    more.className = 'more-btn';
+    more.dataset.more = m.id;
+    more.textContent = open ? 'Свернуть' : 'Показать полностью';
+    node.appendChild(more);
+  }
 
   if (settings.ui?.journal !== false && m.events && m.events.length && !m.pending) {
     const info = m.events.map((ev) => toolEventInfo(ev));
@@ -460,6 +494,7 @@ function renderAll({ keepScroll = false } = {}) {
   renderMessages();
   renderChatList();
   updateModelPill();
+  updateChatStats();
   updateSendState();
   updateUndoState();
   updateUsageLabel();
@@ -526,12 +561,30 @@ function chatRowEl(c) {
   return row;
 }
 
+function updateChatStats() {
+  const box = document.getElementById('chatStats');
+  if (!box) return;
+  const chat = currentChat();
+  if (!chat || settings.ui?.chatStats === false) { box.hidden = true; return; }
+  const n = chat.messages.filter((m) => m.content).length;
+  const usage = chat.usage || { in: 0, out: 0 };
+  const total = (usage.in || 0) + (usage.out || 0);
+  const approx = total || chat.messages.reduce((a, m) => a + estimateTokens(m.content || ''), 0);
+  box.textContent = n + ' сообщ · ~' + (approx >= 1000 ? (approx / 1000).toFixed(1) + 'k' : approx) + ' ток';
+  box.hidden = false;
+}
+
 function updateModelPill() {
   el.modelName.textContent = activeModel();
   el.btnThink.setAttribute('aria-pressed', settings.deepThink ? 'true' : 'false');
 }
 
 function updateSendState() {
+  const hint = document.getElementById('emptyHint');
+  if (hint) {
+    const hasMsgs = !!currentChat()?.messages.length;
+    hint.hidden = !(hasMsgs && !busy && !el.input.value.trim());
+  }
   el.btnSend.disabled = busy;
   el.btnSend.hidden = busy;
   el.btnStop.hidden = !busy;
@@ -560,6 +613,7 @@ function openChat(id) {
   const prev = currentChat();
   if (prev) {
     prev.draft = el.input.value;
+    prev.scrollTop = el.scroller.scrollTop;
     saveChat(prev);
   }
   currentId = id;
@@ -568,6 +622,7 @@ function openChat(id) {
   autoGrow();
   saveCurrent(currentId);
   renderAll();
+  if (chat && Number.isFinite(chat.scrollTop)) el.scroller.scrollTop = chat.scrollTop;
   updateSendState();
   closeDrawer();
 }
@@ -1193,6 +1248,35 @@ function tileBadges(desk, id) {
   return out.join('');
 }
 
+function deskSearchResults(desk, q) {
+  const needle = String(q || '').trim().toLowerCase();
+  if (!needle) return '';
+  const hits = [];
+  const add = (icon, title, text, tool, meta) => {
+    if (String(title || '').toLowerCase().includes(needle) || String(text || '').toLowerCase().includes(needle)) {
+      hits.push({ icon, title, text, tool, meta });
+    }
+  };
+  (desk.lore.entries || []).forEach((e) => add('📚', e.name, e.text, 'lore', 'лорбук'));
+  (desk.notes || []).forEach((e) => add('🗒️', e.title, e.text, 'notes', 'записки'));
+  (desk.inventory.items || []).forEach((e) => add('🎒', e.name, e.text, 'inv', 'инвентарь'));
+  (desk.quests || []).forEach((e) => add('🎯', e.title, e.text, 'quests', 'квесты'));
+  (desk.map.nodes || []).forEach((e) => add('🗺️', e.name, [e.text, e.note].filter(Boolean).join(' · '), 'map', 'карта'));
+  (desk.characters || []).forEach((e) => add('🧝', e.name, e.description, 'character', 'персонажи'));
+
+  const body = hits.length
+    ? '<div class="list">' + hits.slice(0, 40).map((h) => `<div class="card search-hit">
+        <div class="card-main">
+          <div class="card-title">${h.icon} ${escapeHtml(h.title || '—')} <span class="card-meta">· ${h.meta}</span></div>
+          ${h.text ? '<div class="card-text">' + escapeHtml(String(h.text).slice(0, 140)) + '</div>' : ''}
+        </div>
+        <div class="card-actions"><button class="mini-btn" data-a="tool" data-v="${h.tool}">Открыть</button></div>
+      </div>`).join('') + '</div>'
+    : '<div class="empty">Ничего не найдено.</div>';
+
+  return '<div class="desk-search"><input id="deskSearch" type="search" placeholder="Поиск по столу…" value="' + escapeHtml(desk.query || '') + '"></div>' + body;
+}
+
 function gridHtml(desk) {
   const ctx = buildDeskContext(desk, { recentText: recentTextForLore() });
   const maxCtx = Number(settings.maxContext) || 64000;
@@ -1232,10 +1316,15 @@ function gridHtml(desk) {
       ${tileBadges(desk, x.t)}
     </button>`;
 
+  if (desk.query && String(desk.query).trim()) {
+    return '<div class="tool">' + deskSearchResults(desk, desk.query) + '</div>';
+  }
+  const searchBar = '<div class="desk-search"><input id="deskSearch" type="search" placeholder="Поиск по столу…" value="' + escapeHtml(desk.query || '') + '"></div>';
+
   const useSections = settings.ui?.deskSections !== false;
   if (!useSections) {
     const tiles = all.filter((x) => x.t === 'cfg' || toolVisible(x.t));
-    return '<div class="desk-grid">' + tiles.map(tileHtml).join('') + '</div>';
+    return searchBar + '<div class="desk-grid">' + tiles.map(tileHtml).join('') + '</div>';
   }
 
   const blocks = sections.map((sec) => {
@@ -1244,7 +1333,7 @@ function gridHtml(desk) {
     return '<section class="grid-section"><h4 class="grid-title">' + sec.title + '</h4><div class="grid-tiles">' + tiles.map(tileHtml).join('') + '</div></section>';
   }).join('');
 
-  return '<div class="desk-grid">' + blocks
+  return searchBar + '<div class="desk-grid">' + blocks
     + (warn ? '<p class="grid-warn">Контекст стола занимает ~' + Math.round(ctx.tokens / maxCtx * 100) + '% окна — часть может не попасть в запрос.</p>' : '')
     + '</div>';
 }
@@ -1541,7 +1630,7 @@ function tagChips(item, escapeHtml) {
   return '<div class="tags">' + tags.map((t) => {
     const name = typeof t === 'string' ? t : t.name;
     const color = typeof t === 'string' ? '' : t.color;
-    return '<span class="tag"' + (color ? ' style="color:' + escapeHtml(color) + ';border-color:' + escapeHtml(color) + '"' : '') + '>' + escapeHtml(name) + '</span>';
+    return '<span class="tag" data-tag="' + escapeHtml(name) + '"' + (color ? ' style="color:' + escapeHtml(color) + ';border-color:' + escapeHtml(color) + '"' : '') + '>' + escapeHtml(name) + '</span>';
   }).join('') + '</div>';
 }
 
@@ -1594,6 +1683,11 @@ function openEntryEditor(kind, id) {
     title: item ? 'Изменить' : isNote ? 'Новая записка' : isLore ? 'Новая запись' : 'Новый предмет',
     fields,
     onSave: (v) => {
+      if (isLore && !item) {
+        const key = String(v.name || '').trim().toLowerCase();
+        const dup = desk.lore.entries.find((e) => String(e.name || '').trim().toLowerCase() === key);
+        if (dup && !confirm('Запись «' + dup.name + '» уже есть. Создать ещё одну?')) return;
+      }
       if (item) {
         if (isLore) { item.name = v.name || 'Без названия'; item.category = v.category || ''; item.tags = v.tags || ''; item.hidden = !!v.hidden; }
         else if (isInv) {
@@ -2094,14 +2188,15 @@ function mapGraphHtml(desk) {
     const cur = n.id === m.current;
     const fog = fogOn && n.seen === false && !cur;
     const fill = n.color ? ` style="fill:${escapeHtml(n.color)}"` : '';
-    return `<g class="mg-node${cur ? ' cur' : ''}${fog ? ' fog' : ''}" data-node="${n.id}">
+    const hid = conceal && n.hidden;
+    return `<g class="mg-node${cur ? ' cur' : ''}${fog ? ' fog' : ''}${hid ? ' hidden-node' : ''}" data-node="${n.id}">
       <circle cx="${n.px}" cy="${n.py}" r="${cur ? 30 : 24}"${fill}/>
       ${n.emoji ? `<text x="${n.px}" y="${n.py + 8}" class="mg-emoji">${escapeHtml(n.emoji)}</text>` : ''}
       <text x="${n.px}" y="${n.py + 44}" class="mg-name">${fog ? '???' : escapeHtml(n.name)}</text>
     </g>`;
   }).join('');
 
-  return `<svg id="mapGraph" viewBox="${cam.x} ${cam.y} ${cam.w} ${cam.h}" preserveAspectRatio="xMidYMid meet" class="mg-svg">
+  return `<svg id="mapGraph" viewBox="${cam.x} ${cam.y} ${cam.w} ${cam.h}" preserveAspectRatio="xMidYMid meet" class="mg-svg${cam.w > 1600 ? ' far' : ''}">
     <defs><pattern id="mgGrid" width="40" height="40" patternUnits="userSpaceOnUse">
       <path d="M 40 0 L 0 0 0 40" fill="none" stroke="var(--line-soft)" stroke-width="1"/>
     </pattern></defs>
@@ -2109,7 +2204,13 @@ function mapGraphHtml(desk) {
     <g class="mg-edges">${edges}</g>
     <g class="mg-nodes">${glyphs}</g>
   </svg>
-  <p class="tool-hint">Тяните узлы пальцем — положение запомнится. Тап по узлу — карточка локации.</p>`;
+  <p class="tool-hint">Тяните узлы пальцем — положение запомнится. Тап по узлу — карточка локации. Двойной тап — вписать всё.</p>
+  <div class="graph-legend">
+    <span><i class="lg lg-cur"></i>вы здесь</span>
+    <span><i class="lg lg-fog"></i>неисследовано</span>
+    <span><i class="lg lg-hidden"></i>скрыто</span>
+    <span><i class="lg lg-edge"></i>путь</span>
+  </div>`;
 }
 
 function mapHtml(desk) {
@@ -2904,7 +3005,7 @@ function updateHud(chat) {
     parts.push('<span class="hud-item">📍 ' + escapeHtml(here.name) + '</span>');
   }
 
-  hud.innerHTML = parts.join('');
+  hud.innerHTML = '<button class="hud-pill" data-hud-toggle aria-label="Показать сведения">ℹ️</button>' + parts.join('');
   hud.hidden = !parts.length;
 }
 
@@ -3073,6 +3174,36 @@ function openEditMessage(id) {
   });
 }
 
+function stripMarkdown(src) {
+  return String(src || '')
+    .replace(/```[\s\S]*?```/g, (b) => b.replace(/```[a-z]*\n?/gi, '').replace(/```/g, ''))
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/^>\s?/gm, '')
+    .replace(/^\s*[-*+]\s+/gm, '• ')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\*([^*]+)\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/~~([^~]+)~~/g, '$1')
+    .trim();
+}
+
+async function copyToClipboard(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('Скопировано');
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); toast('Скопировано'); } catch { toast('Не удалось скопировать'); }
+    ta.remove();
+  }
+}
+
 function openMessageMenu(id) {
   const chat = currentChat();
   const msg = chat?.messages.find((m) => m.id === id);
@@ -3083,6 +3214,8 @@ function openMessageMenu(id) {
       <button class="btn" data-msg="edit" data-id="${id}">Изменить текст</button>
       <button class="btn" data-msg="branch" data-id="${id}">Создать развилку</button>
       <button class="btn" data-msg="color" data-id="${id}">Цвет текста</button>
+      <button class="btn" data-msg="copy" data-id="${id}">Копировать (Markdown)</button>
+      <button class="btn" data-msg="copytext" data-id="${id}">Копировать как текст</button>
       <button class="btn" data-msg="rollback" data-id="${id}">Откатить сюда (удалить всё после)</button>
       <button class="btn danger" data-msg="del" data-id="${id}">Удалить сообщение</button>
     </div>`
@@ -3437,6 +3570,7 @@ const UI_LABELS = {
   movingGrid: 'Движущаяся сетка',
   viewTransitions: 'Переходы экранов',
   swipeActions: 'Свайп-действия',
+  chatStats: 'Счётчик сообщений',
 };
 
 function fillSettingsForm() {
@@ -3876,6 +4010,46 @@ function bindSettings() {
   $('#btnExportMd').addEventListener('click', () => exportChat('md'));
   $('#btnExportJson').addEventListener('click', () => exportChat('json'));
 
+  $('#btnSettingsExport')?.addEventListener('click', () => {
+    const copy = { ...settings };
+    delete copy.apiKey;
+    const blob = new Blob([JSON.stringify({ v: 1, settings: copy }, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'deep-chat-settings.json';
+    a.click();
+    URL.revokeObjectURL(a.href);
+    toast('Настройки сохранены в файл (без API-ключа)');
+  });
+
+  $('#btnSettingsImport')?.addEventListener('click', () => $('#settingsImportFile')?.click());
+  $('#settingsImportFile')?.addEventListener('change', async (e) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    try {
+      const data = JSON.parse(await f.text());
+      const src = data.settings || data;
+      if (!src || typeof src !== 'object') throw new Error('bad file');
+      settings = { ...settings, ...src, ui: { ...settings.ui, ...(src.ui || {}) } };
+      saveSettings(settings);
+      fillSettingsForm();
+      applyTheme(settings.theme || 'dark');
+      applyAnim();
+      renderAll();
+      toast('Настройки импортированы');
+    } catch {
+      toast('Не удалось прочитать файл настроек');
+    }
+    e.target.value = '';
+  });
+
+  $('#btnMinimapReset')?.addEventListener('click', () => {
+    settings = { ...settings, minimapPos: null };
+    saveSettings(settings);
+    renderMinimap(currentChat());
+    toast('Позиция мини-карты сброшена');
+  });
+
   $('#btnClearAll').addEventListener('click', async () => {
     if (!confirm('Удалить все чаты? Сначала лучше скачать резервную копию.')) return;
     chats = [];
@@ -3947,6 +4121,49 @@ function bindEvents() {
   });
 
   bindSwipeCards(elDeskBody());
+  elDeskBody().addEventListener('click', (e) => {
+    const tag = e.target.closest('.tag[data-tag]');
+    if (tag) {
+      e.preventDefault();
+      e.stopPropagation();
+      openTagColor(tag.dataset.tag);
+    }
+  }, true);
+  elDeskBody().addEventListener('dblclick', (e) => {
+    const svg = e.target.closest('.mg-svg');
+    if (!svg) return;
+    const chat = currentChat();
+    const desk = deskOf(chat);
+    if (!desk) return;
+    const isRel = svg.id === 'relGraph';
+    const nodes = isRel ? (desk.characters || []) : (desk.map.nodes || []);
+    const pts = nodes.map((n) => ({
+      x: isRel ? (Number.isFinite(n.relX) ? n.relX : 500) : (Number.isFinite(n.x) ? n.x : 500),
+      y: isRel ? (Number.isFinite(n.relY) ? n.relY : 320) : (Number.isFinite(n.y) ? n.y : 320),
+    }));
+    let cam = { x: 0, y: 0, w: 1000, h: 640 };
+    if (pts.length) {
+      const minX = Math.min(...pts.map((p) => p.x));
+      const maxX = Math.max(...pts.map((p) => p.x));
+      const minY = Math.min(...pts.map((p) => p.y));
+      const maxY = Math.max(...pts.map((p) => p.y));
+      const pad = 90;
+      const w = Math.max(320, (maxX - minX) + pad * 2);
+      const h = Math.max(220, (maxY - minY) + pad * 2);
+      cam = { x: minX - pad, y: minY - pad, w, h };
+    }
+    if (isRel) desk.relCam = cam; else desk.map.cam = cam;
+    saveChat(chat);
+    renderDesk();
+    toast('Граф вписан в экран');
+  });
+
+  document.getElementById('hud')?.addEventListener('click', (e) => {
+    if (e.target.closest('[data-hud-toggle]')) {
+      e.currentTarget.classList.toggle('open');
+    }
+  });
+
   elDeskBody().addEventListener('click', deskAction);
 
   bindRelationDrag({
@@ -4207,6 +4424,17 @@ function bindEvents() {
       }
       return;
     }
+    if (e.target.id === 'deskSearch') {
+      const chat = currentChat();
+      const desk = deskOf(chat);
+      if (desk) {
+        desk.query = e.target.value;
+        renderDesk();
+        const box = document.getElementById('deskSearch');
+        if (box) { box.focus(); try { box.setSelectionRange(box.value.length, box.value.length); } catch { /* ignore */ } }
+      }
+      return;
+    }
     if (e.target.id === 'invSearch') {
       const chat = currentChat();
       const desk = deskOf(chat);
@@ -4248,6 +4476,8 @@ function bindEvents() {
     else if (act === 'rollback') rollbackTo(id);
     else if (act === 'branch') branchChat(id);
     else if (act === 'color') openTextColor(id);
+    else if (act === 'copy') { const m = chat.messages.find((x) => x.id === id); if (m) copyToClipboard(m.content || ''); }
+    else if (act === 'copytext') { const m = chat.messages.find((x) => x.id === id); if (m) copyToClipboard(stripMarkdown(m.content || '')); }
   });
 
   $('#btnDeskExport').addEventListener('click', exportDesk);
@@ -4428,13 +4658,34 @@ function bindEvents() {
     openMessageMenu(node.dataset.id);
   });
 
+  let scrollSaveTimer = null;
   el.scroller.addEventListener('scroll', () => {
+    clearTimeout(scrollSaveTimer);
+    scrollSaveTimer = setTimeout(() => {
+      const c = currentChat();
+      if (c) c.scrollTop = el.scroller.scrollTop;
+    }, 250);
     const b = $('#btnDown');
     if (b) b.hidden = nearBottom();
   }, { passive: true });
   $('#btnDown').addEventListener('click', () => scrollToBottom(true));
 
   el.messages.addEventListener('click', async (e) => {
+    const more = e.target.closest('[data-more]');
+    if (more) {
+      const id = more.dataset.more;
+      const node = more.closest('.msg');
+      if (expandedMsgs.has(id)) {
+        expandedMsgs.delete(id);
+        node?.classList.add('collapsed');
+        more.textContent = 'Показать полностью';
+      } else {
+        expandedMsgs.add(id);
+        node?.classList.remove('collapsed');
+        more.textContent = 'Свернуть';
+      }
+      return;
+    }
     const pa = e.target.closest('[data-paccept]');
     if (pa) { acceptPending(pa.dataset.paccept); return; }
     const pr = e.target.closest('[data-preject]');
@@ -4559,8 +4810,36 @@ function bindPWA() {
     refreshStorage();
   });
 
+  const banner = document.getElementById('updateBanner');
+  const reloadBtn = document.getElementById('btnReloadApp');
+  let waitingWorker = null;
+
+  reloadBtn?.addEventListener('click', () => {
+    if (waitingWorker) waitingWorker.postMessage({ type: 'SKIP_WAITING' });
+    else location.reload();
+  });
+
+  navigator.serviceWorker?.addEventListener('controllerchange', () => location.reload());
+
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {
-    navigator.serviceWorker.register('./sw.js').catch(() => { /* офлайн не критичен */ });
+    navigator.serviceWorker.register('./sw.js').then((reg) => {
+      const check = () => {
+        if (reg.waiting && navigator.serviceWorker.controller) {
+          waitingWorker = reg.waiting;
+          if (banner) banner.hidden = false;
+        }
+      };
+      check();
+      reg.addEventListener('updatefound', () => {
+        const nw = reg.installing;
+        nw?.addEventListener('statechange', () => {
+          if (nw.state === 'installed' && navigator.serviceWorker.controller) {
+            waitingWorker = nw;
+            if (banner) banner.hidden = false;
+          }
+        });
+      });
+    }).catch(() => { /* офлайн не критичен */ });
   }
 }
 
@@ -4577,6 +4856,15 @@ async function boot() {
   bindSettings();
   bindEvents();
   bindPWA();
+  const params = new URLSearchParams(location.search);
+  if (params.get('new') === '1') {
+    createChat();
+    history.replaceState(null, '', location.pathname);
+  } else if (params.get('desk') === '1') {
+    openDesk('grid');
+    history.replaceState(null, '', location.pathname);
+  }
+
 
   try {
     if (new URLSearchParams(location.search).has('new')) {
