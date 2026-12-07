@@ -127,6 +127,11 @@
     </div>
     <p class="disclaimer">Свой ключ · свои лимиты. Ответы могут содержать ошибки.</p>
   </footer>
+  <nav class="bottom-nav">
+    <button data-nav="chats">Чаты</button>
+    <button data-nav="desk">Стол</button>
+    <button data-nav="settings">Настройки</button>
+  </nav>
 </div>
 
 <!-- ================= drawer ================= -->
@@ -273,6 +278,59 @@
         </div>
         <div class="accent-row"><label for="skAccent">Свой акцент</label><input id="skAccent" type="color" value="#4d6bfe"><button id="btnAccentReset" type="button" class="mini-btn">Сброс</button></div>
         <p class="hint">Тёмные темы — для ночи, Полночь/Лес/Багрянец — цветные акценты. Сепия — тёплая «бумага» для долгого письма.</p>
+      </section>
+
+      <section class="field">
+        <label>Чтение</label>
+        <div class="reading-grid">
+          <label>Шрифт
+            <select id="skFont">
+              <option value="system">Системный</option>
+              <option value="serif">С засечками</option>
+              <option value="mono">Моноширинный</option>
+            </select>
+          </label>
+          <label>Размер текста
+            <input id="skFontSize" type="range" min="13" max="20" step="1" value="15">
+          </label>
+          <label>Межстрочный
+            <select id="skLineHeight">
+              <option value="1.4">Плотный</option>
+              <option value="1.6">Обычный</option>
+              <option value="1.8">Просторный</option>
+            </select>
+          </label>
+          <label>Плотность
+            <select id="skDensity">
+              <option value="compact">Плотно</option>
+              <option value="normal">Обычно</option>
+              <option value="roomy">Просторно</option>
+            </select>
+          </label>
+          <label>Стиль сообщений
+            <select id="skBubbleStyle">
+              <option value="bubbles">Пузыри</option>
+              <option value="flat">Плоский</option>
+              <option value="cards">Карточки</option>
+            </select>
+          </label>
+          <label>Фон
+            <select id="skBgIntensity">
+              <option value="low">Слабо</option>
+              <option value="normal">Обычно</option>
+              <option value="high">Ярко</option>
+            </select>
+          </label>
+          <label>Узор фона
+            <select id="skBgPattern">
+              <option value="waves">Волны</option>
+              <option value="stars">Звёзды</option>
+              <option value="particles">Частицы</option>
+            </select>
+          </label>
+        </div>
+        <label class="check"><input id="skBookMode" type="checkbox"><span>Режим книги — узкая колонка для чтения</span></label>
+        <label class="check"><input id="skMsgAvatars" type="checkbox"><span>Аватары у сообщений</span></label>
       </section>
 
       <div class="sep"></div>

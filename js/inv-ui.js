@@ -57,12 +57,31 @@ export function invHtml(desk, escapeHtml, tagChips, ui = {}) {
     groups.get(key).push(it);
   }
 
+  const rarityOf = (it) => {
+    const st = (it.stats || []).find((x) => /редк|rarity/i.test(x.k));
+    const val = String(st ? st.v : '').toLowerCase();
+    if (/легенд|legend/.test(val)) return 'legendary';
+    if (/эпич|epic/.test(val)) return 'epic';
+    if (/редк|rare/.test(val)) return 'rare';
+    return 'common';
+  };
+  const itemIcon = (it) => {
+    const s = (it.name || '').toLowerCase();
+    if (/меч|клин|топор|копь|лук|кинжал/.test(s)) return '⚔️';
+    if (/брон|щит|шлем|кольчуг/.test(s)) return '🛡️';
+    if (/зель|эликсир|яд/.test(s)) return '🧪';
+    if (/ключ/.test(s)) return '🗝️';
+    if (/хлеб|еда|мясо|яблок|вода/.test(s)) return '🍞';
+    if (/книг|свит|карт/.test(s)) return '📜';
+    return '•';
+  };
+
   const itemCard = (it) => {
     const colorTag = (it.tags || []).find((tg) => (inv.tagColors || {})[tg.name] || tg.color);
     const color = colorTag ? ((inv.tagColors || {})[colorTag.name] || colorTag.color) : '';
-    return `<div class="card swipe-card" data-swipe="item:${it.id}" data-swipe-left="del" data-swipe-right="edit">
+    return `<div class="card swipe-card rarity-${rarityOf(it)}" data-swipe="item:${it.id}" data-swipe-left="del" data-swipe-right="edit">
       <div class="card-main">
-        <div class="card-title"><span${color ? ` style="color:${escapeHtml(color)}"` : ''}>${escapeHtml(it.name)}</span>${Number(it.qty) > 1 ? ` ×${it.qty}` : ''}</div>
+        <div class="card-title"><span class="item-ico">${itemIcon(it)}</span><span${color ? ` style="color:${escapeHtml(color)}"` : ''}>${escapeHtml(it.name)}</span>${Number(it.qty) > 1 ? ` ×${it.qty}` : ''}</div>
         ${it.text ? `<div class="card-text">${escapeHtml(it.text)}</div>` : ''}
         ${tagChips(it, escapeHtml)}
         ${(it.stats || []).length ? `<div class="card-meta">${it.stats.map((s) => escapeHtml(s.k) + ': ' + escapeHtml(s.v)).join(' · ')}</div>` : ''}

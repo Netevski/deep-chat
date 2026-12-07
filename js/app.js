@@ -16,7 +16,7 @@ import {
 } from './desk.js';
 
 /* ------------------------------- helpers ------------------------------- */
-const APP_VERSION = '1.24.1';
+const APP_VERSION = '1.25.0';
 const BOOT_TS = Date.now();
 const dicePlayed = new Map();
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -50,6 +50,40 @@ const el = {
   backupNote: $('#backupNote'),
   backupText: $('#backupText'),
 };
+
+const ICONS = {
+  lore: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4H11v16H5.5A1.5 1.5 0 0 1 4 18.5Z"/><path d="M20 5.5A1.5 1.5 0 0 0 18.5 4H13v16h5.5a1.5 1.5 0 0 0 1.5-1.5Z"/></svg>',
+  character: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>',
+  notes: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M6 3h9l4 4v14H6z"/><path d="M9 9h6M9 13h6M9 17h4"/></svg>',
+  map: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3Z"/><path d="M9 3v15M15 6v15"/></svg>',
+  quests: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/></svg>',
+  world: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/></svg>',
+  inv: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8h14l-1 12H6Z"/><path d="M9 8V6a3 3 0 0 1 6 0v2"/></svg>',
+  dice: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="3"/><circle cx="9" cy="9" r="1" fill="currentColor"/><circle cx="15" cy="15" r="1" fill="currentColor"/><circle cx="15" cy="9" r="1" fill="currentColor"/><circle cx="9" cy="15" r="1" fill="currentColor"/></svg>',
+  combat: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="m5 19 6-6M14 5l5 5M9 4l11 11M4 9l11 11"/></svg>',
+  notebook: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M5 4h14v16H5z"/><path d="M9 4v16M12 8h4M12 12h4"/></svg>',
+  assistant: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M4 6h16v10H9l-5 4z"/><path d="M8 10h8M8 13h5"/></svg>',
+  cfg: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>',
+  edit: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 20h4L19 9l-4-4L4 16z"/></svg>',
+  trash: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M9 7V5h6v2M7 7l1 13h8l1-13"/></svg>',
+  pin: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M9 4h6l-1 6 4 3v2H6v-2l4-3z"/><path d="M12 15v6"/></svg>',
+  eye: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>',
+  eyeOff: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 3l18 18M10.6 6.2A10 10 0 0 1 22 12c-1 1.6-2.6 3.2-4.4 4.3M6.1 7.7C4.2 8.9 2.8 10.5 2 12c1.4 2.7 5 7 10 7 1.6 0 3-.4 4.3-1"/></svg>',
+};
+
+function ico(name) { return ICONS[name] || ''; }
+
+function emptyArt(kind) {
+  const art = {
+    chat: '<svg viewBox="0 0 120 90" width="120" height="90" fill="none" stroke="currentColor" stroke-width="2" opacity=".55"><rect x="18" y="18" width="84" height="48" rx="12"/><path d="M38 66l-6 14 18-10"/><circle cx="46" cy="42" r="3"/><circle cx="60" cy="42" r="3"/><circle cx="74" cy="42" r="3"/></svg>',
+    lore: '<svg viewBox="0 0 120 90" width="120" height="90" fill="none" stroke="currentColor" stroke-width="2" opacity=".55"><path d="M22 18h34v54H22zM64 18h34v54H64z"/><path d="M30 30h18M30 38h18M72 30h18M72 38h18"/></svg>',
+    quests: '<svg viewBox="0 0 120 90" width="120" height="90" fill="none" stroke="currentColor" stroke-width="2" opacity=".55"><circle cx="60" cy="45" r="26"/><circle cx="60" cy="45" r="12"/><path d="M60 12v8M60 70v8M27 45h8M85 45h8"/></svg>',
+    map: '<svg viewBox="0 0 120 90" width="120" height="90" fill="none" stroke="currentColor" stroke-width="2" opacity=".55"><path d="M18 24l28-10 28 10 28-10v52l-28 10-28-10-28 10z"/><path d="M46 14v52M74 24v52"/></svg>',
+    pins: '<svg viewBox="0 0 120 90" width="120" height="90" fill="none" stroke="currentColor" stroke-width="2" opacity=".55"><path d="M60 14c-12 0-20 8-20 18 0 14 20 30 20 30s20-16 20-30c0-10-8-18-20-18z"/><circle cx="60" cy="32" r="7"/></svg>',
+    search: '<svg viewBox="0 0 120 90" width="120" height="90" fill="none" stroke="currentColor" stroke-width="2" opacity=".55"><circle cx="54" cy="40" r="20"/><path d="M69 55l14 14"/></svg>',
+  };
+  return '<div class="empty-art">' + (art[kind] || art.chat) + '</div>';
+}
 
 const TOOL_GUIDE_DEFAULTS = {
   lore: 'Лорбук — канон мира. Добавляй устойчивые факты (места, фракции, правила, важные предметы) через add_lore. Не дублируй записи: если факт изменился — обнови существующую. Удаляй только то, что устарело или ошибочно.',
@@ -211,6 +245,22 @@ function beep(freq = 520, dur = 0.09, type = 'sine') {
     osc.stop(audioCtx.currentTime + dur);
     if (navigator.vibrate && navigator.userActivation?.isActive) navigator.vibrate(18);
   } catch { /* без звука */ }
+}
+
+function applyReading() {
+  const root = document.documentElement;
+  const font = ['system', 'serif', 'mono'].includes(settings.font) ? settings.font : 'system';
+  root.dataset.font = font;
+  root.style.setProperty('--fs', (Number(settings.fontSize) || 15) + 'px');
+  root.style.setProperty('--lh', String(settings.lineHeight || 1.6));
+  const ui = settings.ui || {};
+  root.classList.toggle('density-compact', ui.density === 'compact');
+  root.classList.toggle('density-roomy', ui.density === 'roomy');
+  root.classList.toggle('bubble-flat', ui.bubbleStyle === 'flat');
+  root.classList.toggle('bubble-cards', ui.bubbleStyle === 'cards');
+  root.classList.toggle('book-mode', ui.bookMode === true);
+  root.dataset.bgIntensity = ui.bgIntensity || 'normal';
+  root.dataset.bgPattern = ui.bgPattern || 'waves';
 }
 
 function applyAccent() {
@@ -416,6 +466,7 @@ function aiBodyHtml(m) {
 }
 
 const expandedMsgs = new Set();
+const seenMessages = new Set();
 const COLLAPSE_LIMIT = 1600;
 
 function messageNode(m, isLast) {
@@ -428,15 +479,28 @@ function messageNode(m, isLast) {
     b.className = 'bubble';
     if (m.color) b.style.color = m.color;
     b.textContent = m.content;
-    node.appendChild(b);
+    if (settings.ui?.msgAvatars !== false) {
+      const row = document.createElement('div');
+      row.className = 'msg-row';
+      const av = document.createElement('span');
+      av.className = 'msg-avatar user';
+      av.textContent = 'Я';
+      row.appendChild(av);
+      row.appendChild(b);
+      node.appendChild(row);
+    } else {
+      node.appendChild(b);
+    }
     return node;
   }
 
   node.className = 'msg msg-ai';
+  if (settings.ui?.msgAvatars !== false) node.classList.add('with-avatar');
+  if (!seenMessages.has(m.id)) { node.classList.add('anim-in'); seenMessages.add(m.id); }
   if (m.color) node.style.color = m.color;
   const head = document.createElement('div');
   head.className = 'ai-head';
-  head.innerHTML = '<span class="dot"></span><span>Deep Chat</span>';
+  head.innerHTML = (settings.ui?.msgAvatars !== false ? '<span class="msg-avatar ai">✦</span>' : '<span class="dot"></span>') + '<span>Deep Chat</span>';
   node.appendChild(head);
 
   if (m.reasoning) node.insertAdjacentHTML('beforeend', reasoningHtml(m));
@@ -634,6 +698,7 @@ function renderAll({ keepScroll = false } = {}) {
   applyLocationTint();
   document.documentElement.classList.toggle('no-grid', settings.ui?.movingGrid === false);
   document.documentElement.classList.toggle('compact', settings.ui?.compact === true);
+  applyReading();
   applyAccent();
   updateHud(currentChat());
   renderMinimap(currentChat());
@@ -1517,18 +1582,18 @@ function gridHtml(desk) {
   const doneQuests = (desk.quests || []).filter((q) => q.done).length;
 
   const all = [
-    { t: 'lore', icon: '📚', name: 'Лорбук', sub: lastLore ? lastLore.name : `${desk.lore.entries.length} записей` },
-    { t: 'character', icon: '🧝', name: 'Персонажи', sub: activeChar ? `${desk.characters.length} · ${activeChar.name || 'без имени'}` : 'не заданы' },
-    { t: 'notes', icon: '🗒️', name: 'Записки', sub: `${desk.notes.length} · ИИ видит` },
-    { t: 'map', icon: '🗺️', name: 'Карта мира', sub: here ? `сейчас: ${here.name}` : (desk.map.nodes.length ? `${desk.map.nodes.length} локаций` : 'пусто') },
-    { t: 'quests', icon: '🎯', name: 'Квесты', sub: `${desk.quests.filter((q) => !q.done).length} активных${doneQuests ? ' · ' + doneQuests + ' готово' : ''}` },
-    { t: 'world', icon: '🌍', name: 'Мир', sub: [desk.world.date, here?.time || desk.world.time, here?.weather || desk.world.weather].filter(Boolean).join(' · ') || 'время не задано' },
-    { t: 'inv', icon: '🎒', name: 'Инвентарь', sub: desk.inventory.enabled ? `${desk.inventory.items.length} предметов` : 'выключен' },
-    ...(desk.combat?.enabled ? [{ t: 'combat', icon: '⚔️', name: 'Бой', sub: desk.combat.active ? `раунд ${desk.combat.round}` : 'не начат' }] : []),
-    { t: 'dice', icon: '🎲', name: 'Кубики', sub: desk.rng.log[0] ? desk.rng.log[0].detail : 'журнал пуст' },
-    { t: 'notebook', icon: '📓', name: 'Блокнот', sub: `${desk.notebook.length} записей · ИИ не видит` },
-    { t: 'assistant', icon: '💬', name: 'ИИ-помощник', sub: asOn ? `${as.messages.length} сообщений` : 'не настроен' },
-    { t: 'cfg', icon: '⚙️', name: 'Настройки стола', sub: 'инструменты и анимации' },
+    { t: 'lore', icon: ico('lore'), name: 'Лорбук', sub: lastLore ? lastLore.name : `${desk.lore.entries.length} записей` },
+    { t: 'character', icon: ico('character'), name: 'Персонажи', sub: activeChar ? `${desk.characters.length} · ${activeChar.name || 'без имени'}` : 'не заданы' },
+    { t: 'notes', icon: ico('notes'), name: 'Записки', sub: `${desk.notes.length} · ИИ видит` },
+    { t: 'map', icon: ico('map'), name: 'Карта мира', sub: here ? `сейчас: ${here.name}` : (desk.map.nodes.length ? `${desk.map.nodes.length} локаций` : 'пусто') },
+    { t: 'quests', icon: ico('quests'), name: 'Квесты', sub: `${desk.quests.filter((q) => !q.done).length} активных${doneQuests ? ' · ' + doneQuests + ' готово' : ''}` },
+    { t: 'world', icon: ico('world'), name: 'Мир', sub: [desk.world.date, here?.time || desk.world.time, here?.weather || desk.world.weather].filter(Boolean).join(' · ') || 'время не задано' },
+    { t: 'inv', icon: ico('inv'), name: 'Инвентарь', sub: desk.inventory.enabled ? `${desk.inventory.items.length} предметов` : 'выключен' },
+    ...(desk.combat?.enabled ? [{ t: 'combat', icon: ico('combat'), name: 'Бой', sub: desk.combat.active ? `раунд ${desk.combat.round}` : 'не начат' }] : []),
+    { t: 'dice', icon: ico('dice'), name: 'Кубики', sub: desk.rng.log[0] ? desk.rng.log[0].detail : 'журнал пуст' },
+    { t: 'notebook', icon: ico('notebook'), name: 'Блокнот', sub: `${desk.notebook.length} записей · ИИ не видит` },
+    { t: 'assistant', icon: ico('assistant'), name: 'ИИ-помощник', sub: asOn ? `${as.messages.length} сообщений` : 'не настроен' },
+    { t: 'cfg', icon: ico('cfg'), name: 'Настройки стола', sub: 'инструменты и анимации' },
   ];
 
   const sections = [
@@ -1586,12 +1651,12 @@ function cardsToolHtml(desk, kind) {
           ${clampCardText(it.text)}
         </div>
         <div class="card-actions">
-          <button class="icon-btn small" data-a="pin" data-kind="${kind}" data-id="${it.id}" aria-label="Закрепить">📌</button>
-          <button class="icon-btn small" data-a="edit" data-kind="${kind}" data-id="${it.id}" aria-label="Изменить">✎</button>
-          <button class="icon-btn small" data-a="del" data-kind="${kind}" data-id="${it.id}" aria-label="Удалить">🗑</button>
+          <button class="icon-btn small" data-a="pin" data-kind="${kind}" data-id="${it.id}" aria-label="Закрепить">${ico('pin')}</button>
+          <button class="icon-btn small" data-a="edit" data-kind="${kind}" data-id="${it.id}" aria-label="Изменить">${ico('edit')}</button>
+          <button class="icon-btn small" data-a="del" data-kind="${kind}" data-id="${it.id}" aria-label="Удалить">${ico('trash')}</button>
         </div>
       </div>`).join('')}</div>`
-    : '<div class="empty">Пока пусто.</div>';
+    : emptyArt(isNote ? 'lore' : 'lore');
 
   return `<div class="tool">
     <p class="tool-hint">${isNote
@@ -1619,13 +1684,13 @@ function loreHtml(desk) {
           ${meta ? `<div class="card-meta">${escapeHtml(meta)}</div>` : ''}
         </div>
         <div class="card-actions">
-          <button class="icon-btn small" data-a="pin" data-kind="lore" data-id="${e.id}" aria-label="Закрепить">📌</button>
-          <button class="icon-btn small" data-a="edit" data-kind="lore" data-id="${e.id}" aria-label="Изменить">✎</button>
-          <button class="icon-btn small" data-a="del" data-kind="lore" data-id="${e.id}" aria-label="Удалить">🗑</button>
+          <button class="icon-btn small" data-a="pin" data-kind="lore" data-id="${e.id}" aria-label="Закрепить">${ico('pin')}</button>
+          <button class="icon-btn small" data-a="edit" data-kind="lore" data-id="${e.id}" aria-label="Изменить">${ico('edit')}</button>
+          <button class="icon-btn small" data-a="del" data-kind="lore" data-id="${e.id}" aria-label="Удалить">${ico('trash')}</button>
         </div>
       </div>`;
     }).join('')}</div>`
-    : '<div class="empty">Пусто. Добавьте персонажей, места, правила мира — модель будет держать канон.</div>';
+    : emptyArt('lore') + '<div class="empty">Пусто. Добавьте персонажей, места, правила мира — модель будет держать канон.</div>';
 
   return `<div class="tool">
     <div class="tool-bar">
@@ -2252,9 +2317,9 @@ function characterHtml(desk) {
           })()}</div>
         </div>
         <div class="card-actions">
-          <button class="icon-btn small" data-a="charvis" data-id="${c.id}" aria-label="Скрыть/показать">${c.hidden ? '🙈' : '👁'}</button>
-          <button class="icon-btn small" data-a="charedit" data-id="${c.id}" aria-label="Изменить">✎</button>
-          <button class="icon-btn small" data-a="chardel" data-id="${c.id}" aria-label="Удалить">🗑</button>
+          <button class="icon-btn small" data-a="charvis" data-id="${c.id}" aria-label="Скрыть/показать">${ico(c.hidden ? 'eyeOff' : 'eye')}</button>
+          <button class="icon-btn small" data-a="charedit" data-id="${c.id}" aria-label="Изменить">${ico('edit')}</button>
+          <button class="icon-btn small" data-a="chardel" data-id="${c.id}" aria-label="Удалить">${ico('trash')}</button>
         </div>
       </div>`).join('')}</div>`
     : '<div class="empty">Персонажей пока нет. Добавьте героя — модель будет знать его имя, характер и способности.</div>';
@@ -2276,8 +2341,8 @@ function characterHtml(desk) {
           ${meta ? `<div class="card-meta">${meta}</div>` : ''}
         </div>
         <div class="card-actions">
-          <button class="icon-btn small" data-a="abedit" data-id="${a.id}" aria-label="Изменить">✎</button>
-          <button class="icon-btn small" data-a="abdel" data-id="${a.id}" aria-label="Удалить">🗑</button>
+          <button class="icon-btn small" data-a="abedit" data-id="${a.id}" aria-label="Изменить">${ico('edit')}</button>
+          <button class="icon-btn small" data-a="abdel" data-id="${a.id}" aria-label="Удалить">${ico('trash')}</button>
         </div>
       </div>`;
     }).join('')}</div>`
@@ -2424,7 +2489,7 @@ function mapGraphHtml(desk) {
     if (!a || !b) return '';
     const mx = (a.px + b.px) / 2;
     const my = (a.py + b.py) / 2;
-    return `<line x1="${a.px}" y1="${a.py}" x2="${b.px}" y2="${b.py}" data-from="${a.id}" data-to="${b.id}" class="mg-edge"/>`
+    return `<line x1="${a.px}" y1="${a.py}" x2="${b.px}" y2="${b.py}" data-from="${a.id}" data-to="${b.id}" class="mg-edge" marker-end="url(#mgArrow)"/>`
       + (m.labels !== false && e.label ? `<text x="${mx}" y="${my - 8}" data-lf="${a.id}" data-lt="${b.id}" class="mg-label">${escapeHtml(e.label)}</text>` : '');
   }).join('');
 
@@ -2442,7 +2507,7 @@ function mapGraphHtml(desk) {
   }).join('');
 
   return `<svg id="mapGraph" viewBox="${cam.x} ${cam.y} ${cam.w} ${cam.h}" preserveAspectRatio="xMidYMid meet" class="mg-svg${cam.w > 1600 ? ' far' : ''}">
-    <defs><pattern id="mgGrid" width="40" height="40" patternUnits="userSpaceOnUse">
+    <defs><marker id="mgArrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--line)"/></marker><pattern id="mgGrid" width="40" height="40" patternUnits="userSpaceOnUse">
       <path d="M 40 0 L 0 0 0 40" fill="none" stroke="var(--line-soft)" stroke-width="1"/>
     </pattern></defs>
     <rect x="-50000" y="-50000" width="100000" height="100000" fill="url(#mgGrid)"/>
@@ -2490,13 +2555,13 @@ function mapHtml(desk) {
         </div>
         <div class="card-actions">
           ${n.id === m.current ? '' : `<button class="mini-btn" data-a="mapmove" data-id="${n.id}">Перейти</button>`}
-          <button class="icon-btn small" data-a="mapvis" data-id="${n.id}" aria-label="Скрыть/показать">${n.hidden ? '🙈' : '👁'}</button>
-          <button class="icon-btn small" data-a="mapedit" data-id="${n.id}" aria-label="Изменить">✎</button>
-          <button class="icon-btn small" data-a="mapdel" data-id="${n.id}" aria-label="Удалить">🗑</button>
+          <button class="icon-btn small" data-a="mapvis" data-id="${n.id}" aria-label="Скрыть/показать">${ico(n.hidden ? 'eyeOff' : 'eye')}</button>
+          <button class="icon-btn small" data-a="mapedit" data-id="${n.id}" aria-label="Изменить">${ico('edit')}</button>
+          <button class="icon-btn small" data-a="mapdel" data-id="${n.id}" aria-label="Удалить">${ico('trash')}</button>
         </div>
       </div>`;
     }).join('')}</div>`
-    : '<div class="empty">Карта пуста. Добавьте первую локацию — дальше модель сможет строить пути.</div>';
+    : emptyArt('map') + '<div class="empty">Карта пуста. Добавьте первую локацию — дальше модель сможет строить пути.</div>';
 
   return `<div class="tool">
     <div class="tool-bar">
@@ -2584,7 +2649,7 @@ function openLinkEditor() {
 }
 
 function questCard(q) {
-  return `<div class="q-card${q.done ? ' done' : ''} swipe-card" data-swipe="quest:${q.id}" data-swipe-left="del" data-swipe-right="toggle">
+  return `<div class="q-card prio-${q.priority || 'normal'}${q.done ? ' done' : ''} swipe-card" data-swipe="quest:${q.id}" data-swipe-left="del" data-swipe-right="toggle">
     <button class="q-check" data-a="qtoggle" data-id="${q.id}" aria-label="Переключить">${q.done ? '✓' : ''}</button>
     <div class="q-body">
       <div class="q-title">${escapeHtml(q.title)}</div>
@@ -2973,15 +3038,17 @@ let deskAction = (e) => {
     case 'qnew': openEditor({ title: 'Новый квест', fields: [
       { key: 'title', label: 'Название', value: '' },
       { key: 'text', label: 'Детали', type: 'textarea', rows: 2, value: '' },
+      { key: 'priority', label: 'Приоритет', type: 'select', options: ['низкий', 'обычный', 'высокий'], value: 'обычный' },
       { key: 'due', label: 'Срок (дата в мире)', type: 'text', value: '', placeholder: '3 день Пепла' },
-    ], onSave: (v) => { const r = runToolCall(desk, 'quest_add', v); if (!r.ok) { toast(r.error || 'Ошибка'); return; } saveChat(chat); renderDesk(); } }); break;
+    ], onSave: (v) => { const r = runToolCall(desk, 'quest_add', v); if (!r.ok) { toast(r.error || 'Ошибка'); return; } const q = desk.quests[desk.quests.length - 1]; q.priority = v.priority === 'высокий' ? 'high' : v.priority === 'низкий' ? 'low' : 'normal'; saveChat(chat); renderDesk(); } }); break;
     case 'qedit': {
       const q = desk.quests.find((x) => x.id === btn.dataset.id); if (!q) break;
       openEditor({ title: 'Квест', fields: [
         { key: 'title', label: 'Название', value: q.title },
         { key: 'text', label: 'Детали', type: 'textarea', rows: 2, value: q.text },
+        { key: 'priority', label: 'Приоритет', type: 'select', options: ['низкий', 'обычный', 'высокий'], value: q.priority === 'high' ? 'высокий' : q.priority === 'low' ? 'низкий' : 'обычный' },
         { key: 'due', label: 'Срок (дата в мире)', type: 'text', value: q.due || '' },
-      ], onSave: (v) => { q.title = v.title || q.title; q.text = v.text || ''; q.due = v.due || ''; saveChat(chat); renderDesk(); } });
+      ], onSave: (v) => { q.title = v.title || q.title; q.text = v.text || ''; q.due = v.due || ''; q.priority = v.priority === 'высокий' ? 'high' : v.priority === 'низкий' ? 'low' : 'normal'; saveChat(chat); renderDesk(); } });
       break;
     }
     case 'qtoggle': {
@@ -3329,11 +3396,28 @@ function updateHud(chat) {
     if (time) parts.push('<span class="hud-item">🕯️ ' + escapeHtml(time) + '</span>');
   }
 
+  if (desk.inventory?.enabled && desk.inventory.weight?.enabled && !(active && active.invEnabled === false)) {
+    const scope = desk.synergy?.charInventory
+      ? desk.inventory.items.filter((i) => (i.owner || '') === (active?.id || ''))
+      : desk.inventory.items;
+    const total = scope.reduce((a, i) => a + (Number(i.weight) || 0) * (Number(i.qty) || 1), 0);
+    const limit = (desk.synergy?.charInventory && active?.weightLimit) ? active.weightLimit : desk.inventory.weight.limit;
+    const pct = limit > 0 ? Math.min(100, (total / limit) * 100) : 0;
+    parts.push('<span class="hud-item">⚖ <b>' + total.toFixed(1) + '</b>/' + limit + '<span class="hud-bar"><i style="width:' + pct.toFixed(0) + '%"></i></span></span>');
+  }
+
   if (desk.hud.location && here) {
     parts.push('<span class="hud-item">📍 ' + escapeHtml(here.name) + '</span>');
   }
 
-  hud.innerHTML = '<button class="hud-pill" data-hud-toggle aria-label="Показать сведения">ℹ️</button>' + parts.join('');
+  const html = '<button class="hud-pill" data-hud-toggle aria-label="Показать сведения">ℹ️</button>' + parts.join('');
+  if (hud.dataset.sig !== html) {
+    hud.dataset.sig = html;
+    hud.innerHTML = html;
+    hud.classList.remove('hud-flash');
+    void hud.offsetWidth;
+    hud.classList.add('hud-flash');
+  }
   hud.hidden = !parts.length;
 }
 
@@ -3377,7 +3461,15 @@ function renderMinimap(chat) {
     box.style.top = '';
     box.style.bottom = '';
   }
-  box.innerHTML = '<svg viewBox="0 0 ' + W + ' ' + Hh + '" width="' + W + '" height="' + Hh + '">' + lines + dots + '</svg>';
+  const cam = desk.map.cam || { x: 0, y: 0, w: 1000, h: 640 };
+  const spanX = (maxX - minX) || 1;
+  const spanY = (maxY - minY) || 1;
+  const vx = pad + ((cam.x - minX) / spanX) * (W - pad * 2);
+  const vy = pad + ((cam.y - minY) / spanY) * (Hh - pad * 2);
+  const vw = Math.max(8, (cam.w / spanX) * (W - pad * 2));
+  const vh = Math.max(6, (cam.h / spanY) * (Hh - pad * 2));
+  const viewRect = '<rect class="mm-view" x="' + vx + '" y="' + vy + '" width="' + vw + '" height="' + vh + '" rx="2"/>';
+  box.innerHTML = '<svg viewBox="0 0 ' + W + ' ' + Hh + '" width="' + W + '" height="' + Hh + '">' + lines + dots + viewRect + '</svg>';
   box.hidden = false;
 }
 
@@ -3923,6 +4015,17 @@ function fillSettingsForm() {
   $('#skSmoothSpeed').value = String(settings.smoothSpeed || 80);
   $('#skMenuMode').value = settings.menuMode || 'long';
   $('#skConceal').checked = settings.conceal === true;
+  if ($('#skFont')) {
+    $('#skFont').value = settings.font || 'system';
+    $('#skFontSize').value = String(settings.fontSize || 15);
+    $('#skLineHeight').value = String(settings.lineHeight || 1.6);
+    $('#skDensity').value = settings.ui?.density || 'normal';
+    $('#skBubbleStyle').value = settings.ui?.bubbleStyle || 'bubbles';
+    $('#skBgIntensity').value = settings.ui?.bgIntensity || 'normal';
+    $('#skBgPattern').value = settings.ui?.bgPattern || 'waves';
+    $('#skBookMode').checked = settings.ui?.bookMode === true;
+    $('#skMsgAvatars').checked = settings.ui?.msgAvatars !== false;
+  }
   const accent = $('#skAccent');
   if (accent) accent.value = /^#[0-9a-f]{6}$/i.test(settings.accent || '') ? settings.accent : '#4d6bfe';
   const guidesOn = $('#skGuides');
@@ -4279,7 +4382,7 @@ function openPinnedList() {
         + '<span class="msg-nav-i">📌</span>'
         + '<span class="msg-nav-t">' + escapeHtml(stripMarkdown(m.content || '').slice(0, 80)) + '</span>'
         + '<span class="msg-nav-n">' + (i + 1) + '</span></button>').join('') + '</div>'
-      : '<div class="empty">Пока нет закладок. Зажмите сообщение → «Закладка».</div>');
+      : emptyArt('pins') + '<div class="empty">Пока нет закладок. Зажмите сообщение → «Закладка».</div>');
 }
 
 function openChatTags() {
@@ -4603,6 +4706,17 @@ function bindSettings() {
     renderMinimap(currentChat());
     toast('Позиция мини-карты сброшена');
   });
+
+  const saveUi = (patch) => { settings = { ...settings, ui: { ...settings.ui, ...patch } }; saveSettings(settings); applyReading(); renderAll(); };
+  $('#skFont')?.addEventListener('change', (e) => { settings = { ...settings, font: e.target.value }; saveSettings(settings); applyReading(); });
+  $('#skFontSize')?.addEventListener('input', (e) => { settings = { ...settings, fontSize: Number(e.target.value) || 15 }; saveSettings(settings); applyReading(); });
+  $('#skLineHeight')?.addEventListener('change', (e) => { settings = { ...settings, lineHeight: Number(e.target.value) || 1.6 }; saveSettings(settings); applyReading(); });
+  $('#skDensity')?.addEventListener('change', (e) => saveUi({ density: e.target.value }));
+  $('#skBubbleStyle')?.addEventListener('change', (e) => saveUi({ bubbleStyle: e.target.value }));
+  $('#skBgIntensity')?.addEventListener('change', (e) => saveUi({ bgIntensity: e.target.value }));
+  $('#skBgPattern')?.addEventListener('change', (e) => saveUi({ bgPattern: e.target.value }));
+  $('#skBookMode')?.addEventListener('change', (e) => saveUi({ bookMode: e.target.checked }));
+  $('#skMsgAvatars')?.addEventListener('change', (e) => saveUi({ msgAvatars: e.target.checked }));
 
   $('#skAccent')?.addEventListener('input', (e) => { settings = { ...settings, accent: e.target.value }; saveSettings(settings); applyAccent(); });
   $('#btnAccentReset')?.addEventListener('click', () => { settings = { ...settings, accent: '' }; saveSettings(settings); applyAccent(); const a = $('#skAccent'); if (a) a.value = '#4d6bfe'; toast('Акцент сброшен'); });
@@ -5214,9 +5328,39 @@ function bindEvents() {
   el.minimap.addEventListener('pointerup', endMinimap);
   el.minimap.addEventListener('pointercancel', endMinimap);
 
+  document.querySelectorAll('[data-nav]').forEach((b) => b.addEventListener('click', () => {
+    const v = b.dataset.nav;
+    if (v === 'chats') openDrawer();
+    else if (v === 'desk') openDesk('grid');
+    else openSettings();
+  }));
   $('#btnNav').addEventListener('click', openMessageList);
   $('#btnMode').addEventListener('click', openModeSheet);
-  $('#minimap').addEventListener('click', () => { openDesk('map'); });
+  $('#minimap').addEventListener('click', (e) => {
+    const chat = currentChat();
+    const desk = deskOf(chat);
+    if (!desk || !desk.map.nodes.length) { openDesk('map'); return; }
+    const box = el.minimap;
+    const rect = box.getBoundingClientRect();
+    const nodes = desk.map.nodes;
+    const xs = nodes.map((n) => Number.isFinite(n.x) ? n.x : 500);
+    const ys = nodes.map((n) => Number.isFinite(n.y) ? n.y : 320);
+    const minX = Math.min(...xs); const maxX = Math.max(...xs);
+    const minY = Math.min(...ys); const maxY = Math.max(...ys);
+    const W = 104; const Hh = 74; const pad = 8;
+    const relX = (e.clientX - rect.left - pad) / (W - pad * 2);
+    const relY = (e.clientY - rect.top - pad) / (Hh - pad * 2);
+    const cam = desk.map.cam || { x: 0, y: 0, w: 1000, h: 640 };
+    desk.map.cam = {
+      x: minX + relX * (maxX - minX || 1) - cam.w / 2,
+      y: minY + relY * (maxY - minY || 1) - cam.h / 2,
+      w: cam.w, h: cam.h,
+    };
+    saveChat(chat);
+    renderDesk();
+    toast('Камера перемещена');
+  });
+  $('#minimap').addEventListener('dblclick', () => openDesk('map'));
   $('#statusChips').addEventListener('click', (e) => {
     const chip = e.target.closest('[data-status]');
     if (!chip) return;

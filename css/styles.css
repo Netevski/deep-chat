@@ -1650,3 +1650,125 @@ body.focus-mode .composer-wrap { padding-bottom: 8px; }
 @keyframes skelShimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
 [data-anim="none"] .skel-msg .skel-avatar,
 [data-anim="none"] .skel-msg .skel-line { animation: none; }
+
+/* ================= чтение и оформление ================= */
+:root { --fs: 15px; --lh: 1.6; }
+.ai-body, .bubble { font-size: var(--fs); line-height: var(--lh); }
+html[data-font="serif"] .ai-body, html[data-font="serif"] .bubble, html[data-font="serif"] .md { font-family: Georgia, "Times New Roman", serif; }
+html[data-font="mono"] .ai-body, html[data-font="mono"] .bubble, html[data-font="mono"] .md { font-family: ui-monospace, Consolas, "Courier New", monospace; }
+
+.reading-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; margin: 8px 0; }
+.reading-grid label { display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; color: var(--muted); }
+.reading-grid select, .reading-grid input[type="range"] { width: 100%; }
+
+.msg-avatar {
+  width: 26px; height: 26px; border-radius: 50%; flex: 0 0 auto;
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 11px; background: var(--elev-2); color: var(--text-dim);
+}
+.msg-avatar.ai { background: var(--accent-glow); color: var(--accent); }
+.msg-row { display: flex; gap: 8px; align-items: flex-start; justify-content: flex-end; max-width: 100%; }
+.msg-row .bubble { max-width: calc(86% - 34px); }
+
+.density-compact .messages { gap: 10px; }
+.density-compact .ai-body, .density-compact .bubble { line-height: 1.45; }
+.density-roomy .messages { gap: 26px; }
+
+.bubble-flat .bubble {
+  background: transparent; border: none; border-radius: 0;
+  padding: 2px 0 2px 10px; border-left: 2px solid var(--accent);
+}
+.bubble-cards .bubble, .bubble-cards .ai-body {
+  background: var(--elev); border: 1px solid var(--line);
+  border-radius: 14px; padding: 12px 14px;
+}
+.bubble-cards .ai-body { margin-top: 6px; }
+
+.book-mode .messages { max-width: 68ch; margin: 0 auto; padding: 20px 16px; }
+.book-mode .topbar, .book-mode .hud, .book-mode .minimap, .book-mode .status-chips { display: none !important; }
+.book-mode .ai-body, .book-mode .bubble { font-size: calc(var(--fs) + 1px); }
+.book-mode .scroller { padding-top: 10px; }
+
+.msg.anim-in { animation: msgIn .26s ease both; }
+@keyframes msgIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+[data-anim="none"] .msg.anim-in { animation: none; }
+
+.sheet-panel { backdrop-filter: blur(16px); background: color-mix(in srgb, var(--panel) 88%, transparent); }
+.hud-item, .minimap { backdrop-filter: blur(10px); }
+.composer { backdrop-filter: blur(12px); }
+
+html[data-bg-intensity="low"] .bg-fx { opacity: .4; }
+html[data-bg-intensity="normal"] .bg-fx { opacity: .85; }
+html[data-bg-intensity="high"] .bg-fx { opacity: 1; filter: blur(28px) saturate(1.35); }
+html[data-bg-pattern="stars"] .bg-fx {
+  background-image:
+    radial-gradient(1.4px 1.4px at 20% 30%, var(--text-dim) 50%, transparent 51%),
+    radial-gradient(1.2px 1.2px at 70% 20%, var(--text-dim) 50%, transparent 51%),
+    radial-gradient(1.6px 1.6px at 45% 75%, var(--accent) 50%, transparent 51%),
+    radial-gradient(1.1px 1.1px at 85% 60%, var(--text-dim) 50%, transparent 51%);
+  background-size: 220px 180px, 260px 220px, 300px 260px, 240px 200px;
+  opacity: .55;
+}
+html[data-bg-pattern="particles"] .bg-fx {
+  background-image:
+    radial-gradient(circle at 30% 40%, var(--accent-glow) 0, transparent 18%),
+    radial-gradient(circle at 75% 65%, var(--accent-glow) 0, transparent 16%);
+  background-size: 180px 180px, 240px 240px;
+}
+
+
+/* мини-карта: рамка вида */
+.mm-view { fill: none; stroke: var(--accent); stroke-width: 1.2; opacity: .8; }
+
+/* HUD: полоса */
+.hud-bar { display: inline-block; width: 40px; height: 4px; border-radius: 999px; background: var(--elev-2); margin-left: 5px; overflow: hidden; vertical-align: middle; }
+.hud-bar i { display: block; height: 100%; background: var(--accent); }
+
+/* пустые состояния */
+.empty-art { display: flex; justify-content: center; padding: 14px 0 6px; color: var(--muted); }
+.empty-art svg { max-width: 140px; height: auto; }
+
+/* иконки плиток */
+.tile-icon svg { width: 24px; height: 24px; }
+
+/* редкость предметов */
+.item-ico { margin-right: 6px; opacity: .9; }
+.card.rarity-rare { border-color: #4a7bd8; }
+.card.rarity-epic { border-color: #a06bff; }
+.card.rarity-legendary { border-color: #ffb347; box-shadow: 0 0 0 1px rgba(255,179,71,.25); }
+
+/* приоритет квестов */
+.q-card.prio-high { border-left: 3px solid var(--danger, #ff7b7b); }
+.q-card.prio-low { border-left: 3px solid var(--line); }
+.q-card.done .q-title { animation: questDone .4s ease; }
+@keyframes questDone { 0% { opacity: .3; } 100% { opacity: 1; } }
+
+/* нижняя навигация */
+.bottom-nav { display: none; }
+@media (max-width: 600px) {
+  .bottom-nav {
+    display: flex; position: fixed; left: 0; right: 0; bottom: 0; z-index: 30;
+    background: color-mix(in srgb, var(--panel) 92%, transparent);
+    border-top: 1px solid var(--line); backdrop-filter: blur(14px);
+    padding: 6px 8px calc(6px + env(safe-area-inset-bottom, 0px));
+  }
+  .bottom-nav button {
+    flex: 1; padding: 9px 6px; border: none; background: transparent;
+    color: var(--text-dim); font-size: 12px; border-radius: 10px;
+  }
+  .bottom-nav button:active { background: var(--elev); color: var(--text); }
+  .composer-wrap { padding-bottom: calc(64px + env(safe-area-inset-bottom, 0px)); }
+}
+
+
+/* мягкое свечение графов */
+.mg-edge { filter: drop-shadow(0 0 2px var(--accent-glow)); }
+.mg-node circle { filter: drop-shadow(0 2px 6px rgba(0, 0, 0, .28)); }
+
+/* пружина шторок */
+.sheet-panel { transition: transform .3s cubic-bezier(.2, 1.25, .35, 1), opacity .2s ease; }
+
+/* вспышка HUD при изменении */
+.hud-flash .hud-item { animation: hudFlash .5s ease; }
+@keyframes hudFlash { 0% { transform: scale(.96); opacity: .6; } 100% { transform: none; opacity: 1; } }
+[data-anim="none"] .hud-flash .hud-item { animation: none; }

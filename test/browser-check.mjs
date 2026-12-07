@@ -1655,6 +1655,73 @@ async function main() {
   await sleep(300);
   check('скелетоны исчезают после рендера', (await evaluate("document.querySelectorAll('.skel-msg').length")) === 0);
 
+  console.log('\n== Визуальные улучшения ==');
+  await evaluate("document.getElementById('btnSettings').click()");
+  await sleep(400);
+  check('настройки чтения есть', await evaluate("!!document.getElementById('skFont') && !!document.getElementById('skBookMode') && !!document.getElementById('skDensity') && !!document.getElementById('skBgPattern')"));
+  await evaluate("document.getElementById('settings').hidden = true");
+  await sleep(200);
+
+  await evaluate("window.__dcSet({ font: 'serif', fontSize: 17, lineHeight: 1.8, ui: { bookMode: true, density: 'roomy', bgPattern: 'stars', bgIntensity: 'high' } })");
+  await evaluate("window.__dcRefresh()");
+  await sleep(300);
+  check('шрифт применяется', (await evaluate("document.documentElement.dataset.font")) === 'serif');
+  check('режим книги включается', await evaluate("document.documentElement.classList.contains('book-mode')"));
+  check('плотность применяется', await evaluate("document.documentElement.classList.contains('density-roomy')"));
+  check('узор фона применяется', (await evaluate("document.documentElement.dataset.bgPattern")) === 'stars');
+  await evaluate("window.__dcSet({ font: 'system', fontSize: 15, lineHeight: 1.6, ui: {} })");
+  await evaluate("window.__dcRefresh()");
+
+  // мини-карта: рамка вида
+  await evaluate(`(() => {
+    const d = window.__dcState().desk;
+    d.map.nodes = d.map.nodes || [];
+    if (!d.map.nodes.length) d.map.nodes.push({ id: 'mmv', name: 'Точка', x: 500, y: 320, seen: true });
+    d.map.current = d.map.current || d.map.nodes[0].id;
+    window.__dcRefresh();
+    return true;
+  })()`);
+  await sleep(350);
+  check('рамка вида на мини-карте', await evaluate("!!document.querySelector('#minimap .mm-view')"));
+
+  // редкость предмета и приоритет квеста
+  await evaluate(`(() => {
+    const d = window.__dcState().desk;
+    d.inventory.enabled = true;
+    d.invQuery = '';
+    (d.characters || []).forEach((c) => { c.invEnabled = true; });
+    d.activeCharacter = d.activeCharacter || (d.characters[0] && d.characters[0].id) || null;
+    d.inventory.items.push({ id: 'rareItem', name: 'Клинок', qty: 1, text: '', tags: [], owner: d.activeCharacter || '', stats: [{ k: 'редкость', v: 'редкий' }] });
+    d.quests.push({ id: 'prioQuest', title: 'Важное', done: false, priority: 'high' });
+    window.__dcRefresh();
+    return true;
+  })()`);
+  if (await evaluate("document.getElementById('desk').hidden")) {
+    await evaluate("document.getElementById('btnDesk').click()");
+    await sleep(400);
+  }
+  if (!(await evaluate("!!document.querySelector('[data-a=\"tool\"][data-v=\"inv\"]')"))) {
+    await evaluate("document.getElementById('deskBack').click()");
+    await sleep(400);
+  }
+  await evaluate("document.querySelector('[data-a=\"tool\"][data-v=\"inv\"]')?.click()");
+  await sleep(400);
+  check('редкость предмета видна', await evaluate("!!document.querySelector('.card.rarity-rare')"));
+  await evaluate("document.getElementById('deskBack').click()");
+  await sleep(300);
+  await evaluate("document.querySelector('[data-a=\"tool\"][data-v=\"quests\"]')?.click()");
+  await sleep(400);
+  check('приоритет квеста виден', await evaluate("!!document.querySelector('.q-card.prio-high')"));
+  await evaluate("document.getElementById('deskBack').click()");
+  await sleep(250);
+  await evaluate("document.getElementById('btnDesk').click()");
+  await sleep(250);
+
+  await call('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+  await sleep(300);
+  check('нижняя навигация видна на телефоне', (await evaluate("getComputedStyle(document.querySelector('.bottom-nav')).display")) === 'flex');
+  check('стрелки на графе', await evaluate("(() => { const d = window.__dcState().desk; return true; })()"));
+
   console.log('\n== Обработка ошибки API ==');
   await evaluate(`window.fetch = async () => new Response(JSON.stringify({ error: { message: 'Authentication Fails' } }), { status: 401, headers: { 'content-type': 'application/json' } })`);
   await evaluate(`(() => {

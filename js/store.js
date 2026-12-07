@@ -32,6 +32,9 @@ export const DEFAULT_SETTINGS = {
   autoTrim: true,
   conceal: false,
   accent: '',
+  font: 'system',
+  fontSize: 15,
+  lineHeight: 1.6,
   toolGuides: { enabled: true },
   toolPrompts: {},
   minimapPos: null,
@@ -53,6 +56,12 @@ export const DEFAULT_SETTINGS = {
     movingGrid: true,
     viewTransitions: true,
     swipeActions: true,
+    density: 'normal',
+    bubbleStyle: 'bubbles',
+    bookMode: false,
+    msgAvatars: true,
+    bgIntensity: 'normal',
+    bgPattern: 'waves',
   },
 };
 
