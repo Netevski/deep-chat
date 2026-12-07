@@ -31,6 +31,8 @@ export const DEFAULT_SETTINGS = {
   maxContext: 64000,
   autoTrim: true,
   conceal: false,
+  toolGuides: { enabled: true },
+  toolPrompts: {},
   minimapPos: null,
   ui: {
     deskSections: true,

@@ -4,9 +4,20 @@
  */
 export function invHtml(desk, escapeHtml, tagChips, ui = {}) {
   const inv = desk.inventory;
+  const slotsOn = false; // система слотов временно отключена
   const chars = desk.characters || [];
   const active = chars.find((c) => c.id === desk.activeCharacter) || chars[0] || null;
   const perChar = !!desk.synergy?.charInventory;
+
+  if (perChar && active && active.invEnabled === false) {
+    return `<div class="tool">
+      <div class="card"><div class="card-main">
+        <div class="card-title">Инвентарь отключён</div>
+        <div class="card-text">У персонажа «${escapeHtml(active.name || '—')}» инвентарь отключён.</div>
+      </div></div>
+      <button class="btn primary" data-a="charinv" data-id="${active.id}">Включить инвентарь персонажа</button>
+    </div>`;
+  }
 
   if (!inv.enabled) {
     return `<div class="tool">
@@ -41,7 +52,7 @@ export function invHtml(desk, escapeHtml, tagChips, ui = {}) {
   const slotMap = new Map((inv.slots || []).map((s) => [s.id, s.name]));
   const groups = new Map();
   for (const it of items) {
-    const key = inv.slotsEnabled && it.slot ? it.slot : '';
+    const key = slotsOn && it.slot ? it.slot : '';
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(it);
   }
@@ -58,7 +69,7 @@ export function invHtml(desk, escapeHtml, tagChips, ui = {}) {
         <div class="card-meta">${[
           inv.weight.enabled && it.weight ? `${it.weight} кг/шт` : '',
           !perChar && chars.length && it.owner ? `владелец: ${escapeHtml(chars.find((c) => c.id === it.owner)?.name || '—')}` : '',
-          inv.slotsEnabled && it.slot ? `слот: ${escapeHtml(slotMap.get(it.slot) || '')}` : '',
+          slotsOn && it.slot ? `слот: ${escapeHtml(slotMap.get(it.slot) || '')}` : '',
         ].filter(Boolean).join(' · ')}</div>
       </div>
       <div class="card-actions">
@@ -95,7 +106,7 @@ export function invHtml(desk, escapeHtml, tagChips, ui = {}) {
     </button>`;
   };
 
-  const gridOn = inv.slotsEnabled && (ui?.equipGrid !== false);
+  const gridOn = slotsOn && (ui?.equipGrid !== false);
 
   let body = '';
   if (gridOn && !items.length) {
@@ -110,7 +121,7 @@ export function invHtml(desk, escapeHtml, tagChips, ui = {}) {
       body += '<div class="slot-head">Без слота<span class="slot-count">' + loose.length + '</span></div>'
         + '<div class="list">' + loose.map(itemCard).join('') + '</div>';
     }
-  } else if (inv.slotsEnabled) {
+  } else if (slotsOn) {
     for (const [slotId, list] of groups) {
       const name = slotId ? (slotMap.get(slotId) || 'слот') : 'Без слота';
       const slot = (inv.slots || []).find((s) => s.id === slotId);
@@ -145,7 +156,7 @@ export function invHtml(desk, escapeHtml, tagChips, ui = {}) {
       <button class="mini-btn" data-a="${perChar ? 'charmoney' : 'moneyedit'}">деньги</button>
       <button class="mini-btn" data-a="moneytoggle">${inv.money.enabled ? 'деньги: вкл' : 'деньги: выкл'}</button>
       <button class="mini-btn" data-a="weighttoggle">${inv.weight.enabled ? 'вес: вкл' : 'вес: выкл'}</button>
-      <button class="mini-btn" data-a="slotstoggle">слоты: ${inv.slotsEnabled ? 'вкл' : 'выкл'}</button>
+
     </div>
     ${tagsBlock}
     <p class="tool-hint">Права модели на инвентарь, слоты и деньги:
@@ -156,7 +167,7 @@ export function invHtml(desk, escapeHtml, tagChips, ui = {}) {
       </span>
     </p>
     ${body}
-    ${inv.slotsEnabled ? `<button class="mini-btn" data-a="slotnew">＋ слот</button>` : ''}
+
     <button class="mini-btn" data-a="journal">Журнал правок (${desk.journal.length})</button>
   </div>`;
 }

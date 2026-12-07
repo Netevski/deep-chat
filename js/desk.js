@@ -37,6 +37,8 @@ function statsArray(input) {
   return [];
 }
 
+/** Система слотов временно отключена (данные сохраняются). */
+export const SLOTS_ENABLED = false;
 export const BASE_SLOTS = [
   { id: 'head', name: 'Голова', maxCount: 1, maxWeight: 0 },
   { id: 'torso', name: 'Торс', maxCount: 2, maxWeight: 0 },
@@ -142,6 +144,7 @@ export function normalizeDesk(raw) {
   }
   d.characters = d.characters.map((c) => ({
     hidden: !!c.hidden,
+    invEnabled: c.invEnabled !== false,
     id: c.id || uid(),
     name: String(c.name || ''),
     description: String(c.description || ''),
@@ -299,6 +302,12 @@ function pickLoreEntries(lore, { budgetTokens, recentText }) {
   return { entries: selected, trimmed: visible.length - selected.length };
 }
 
+function inventoryBlocked(d) {
+  if (!d.synergy || !d.synergy.charInventory) return false;
+  const active = (d.characters || []).find((c) => c.id === d.activeCharacter);
+  return !!(active && active.invEnabled === false);
+}
+
 export function buildDeskContext(desk, { loreBudget = 6000, recentText = '', enabled = {} } = {}) {
   const parts = [];
   const d = normalizeDesk(desk);
@@ -364,7 +373,7 @@ export function buildDeskContext(desk, { loreBudget = 6000, recentText = '', ena
   }
 
   // Инвентарь (только если включён)
-  if (enabled.inv !== false && d.inventory.enabled && (d.inventory.items.length || d.inventory.money.enabled)) {
+  if (enabled.inv !== false && !inventoryBlocked(d) && d.inventory.enabled && (d.inventory.items.length || d.inventory.money.enabled)) {
     const scope = d.synergy.charInventory ? d.inventory.items.filter((x) => (x.owner || '') === (d.activeCharacter || '')) : d.inventory.items;
     const lines = scope.map((it) => {
       const qty = Number(it.qty) || 1;
@@ -392,7 +401,7 @@ export function buildDeskContext(desk, { loreBudget = 6000, recentText = '', ena
       const limit = (d.synergy.charInventory && active && active.weightLimit) ? active.weightLimit : d.inventory.weight.limit;
       lines.push(`- Общий вес: ${total.toFixed(1)} из ${limit} кг`);
     }
-    if (d.inventory.slotsEnabled) {
+    if (SLOTS_ENABLED && d.inventory.slotsEnabled) {
       for (const slot of d.inventory.slots) {
         const inside = d.inventory.items.filter((it) => it.slot === slot.id);
         if (!inside.length) continue;
@@ -824,10 +833,10 @@ export function toolDefinitions(desk, { assistant = false, enabled = {} } = {}) 
   if (on('lore') && perms.lore !== 'manual') tools.push(SCHEMAS.add_lore);
   if (on('notes') && perms.notes !== 'manual') tools.push(SCHEMAS.add_note);
 
-  if (on('inv') && d.inventory.enabled && perms.inv !== 'manual') {
+  if (on('inv') && d.inventory.enabled && !inventoryBlocked(d) && perms.inv !== 'manual') {
     tools.push(SCHEMAS.inv_change);
     if (d.inventory.money.enabled) tools.push(SCHEMAS.money_change);
-    if (d.inventory.slotsEnabled) tools.push(SCHEMAS.add_slot);
+    if (SLOTS_ENABLED && d.inventory.slotsEnabled) tools.push(SCHEMAS.add_slot);
     if (d.inventory.weight.enabled) tools.push(SCHEMAS.weight_limit);
   }
 
@@ -852,7 +861,7 @@ export function toolDefinitions(desk, { assistant = false, enabled = {} } = {}) 
 
   if (on('lore') && d.lore.on && perms.lore !== 'manual') tools.push(SCHEMAS.lore_delete);
   if (on('notes') && perms.notes !== 'manual') tools.push(SCHEMAS.note_delete);
-  if (on('inv') && d.inventory.enabled && perms.inv !== 'manual') tools.push(SCHEMAS.inv_delete);
+  if (on('inv') && d.inventory.enabled && !inventoryBlocked(d) && perms.inv !== 'manual') tools.push(SCHEMAS.inv_delete);
   if (on('quests') && perms.quests !== 'manual') tools.push(SCHEMAS.quest_delete);
   if (on('character') && perms.char !== 'manual') tools.push(SCHEMAS.character_delete, SCHEMAS.relation_delete);
   if (on('map') && d.map.enabled && (d.map.move || 'ask') !== 'manual') tools.push(SCHEMAS.location_delete);
@@ -909,6 +918,7 @@ export function applyOp(desk, op) {
   }
 
   if (op.kind === 'money_change') {
+    if (inventoryBlocked(d)) return { ok: false, error: 'У этого персонажа инвентарь отключён.' };
     const inv = d.inventory;
     if (!inv.money.enabled) return { ok: false, error: 'Система денег выключена.' };
     const delta = Number(op.args.delta);
@@ -923,6 +933,7 @@ export function applyOp(desk, op) {
   }
 
   if (op.kind === 'weight_limit') {
+    if (inventoryBlocked(d)) return { ok: false, error: 'У этого персонажа инвентарь отключён.' };
     if (!d.inventory.weight.enabled) return { ok: false, error: 'Система веса выключена.' };
     const limit = Number(op.args.limit);
     if (!Number.isFinite(limit) || limit <= 0) return { ok: false, error: 'Лимит должен быть больше нуля.' };
@@ -970,6 +981,7 @@ export function applyOp(desk, op) {
   }
 
   if (op.kind === 'add_slot') {
+    if (!SLOTS_ENABLED) return { ok: false, error: 'Система слотов временно отключена.' };
     const name = String(op.args.name || '').trim();
     if (!name) return { ok: false, error: 'Нужно название слота.' };
     if (d.inventory.slots.some((s) => s.name.toLowerCase() === name.toLowerCase())) {
@@ -1120,6 +1132,7 @@ export function applyOp(desk, op) {
   }
 
   if (op.kind === 'inv_change') {
+    if (inventoryBlocked(d)) return { ok: false, error: 'У этого персонажа инвентарь отключён.' };
     const { action, name } = op.args;
     if (action === 'remove') {
       const item = findItem(d, name);

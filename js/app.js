@@ -16,7 +16,7 @@ import {
 } from './desk.js';
 
 /* ------------------------------- helpers ------------------------------- */
-const APP_VERSION = '1.21.0';
+const APP_VERSION = '1.22.0';
 const BOOT_TS = Date.now();
 const dicePlayed = new Map();
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -50,6 +50,37 @@ const el = {
   backupNote: $('#backupNote'),
   backupText: $('#backupText'),
 };
+
+const TOOL_GUIDE_DEFAULTS = {
+  lore: 'Лорбук — канон мира. Добавляй устойчивые факты (места, фракции, правила, важные предметы) через add_lore. Не дублируй записи: если факт изменился — обнови существующую. Удаляй только то, что устарело или ошибочно.',
+  notes: 'Записки автора — прямые пожелания пользователя к стилю и сюжету. Соблюдай их, но не цитируй в тексте. Добавляй новые записки только по явной просьбе.',
+  inv: 'Инвентарь: вес указывается за одну единицу. Деньги меняй только money_change (delta), не создавай предмет «монеты». Предметы добавляй inv_change с описанием и ТТХ, если они важны. Не выдавай герою предметы без основания в сюжете.',
+  map: 'Карта мира: создавай локации через add_location, связи — link_locations, переход — move_to. Не телепортируй персонажа без пути. Учитывай, что путь должен существовать.',
+  quests: 'Квесты: добавляй цели через quest_add, закрывай через quest_done по точному названию. Не придумывай квесты, которые противоречат истории.',
+  world: 'Мир: дата, время суток и погода задаются world_set. Учитывай их в описаниях и не меняй без причины.',
+  char: 'Персонажи: добавляй новых через character_add, обновляй через character_update. Держи характер и голос персонажа последовательным; не убивай и не меняй персонажа без основания.',
+  dice: 'Случайность: любые проверки, атаки и неопределённые исходы решай ТОЛЬКО через roll_dice или pick_random. Результат броска — канон, не переигрывай его.',
+  conceal: 'Скрытие: сущности с пометкой «скрыто от игрока» не видны пользователю в режиме погружения. Скрывай то, что герой ещё не должен знать, и открывай, когда тайна раскрывается.',
+};
+
+const TOOL_GUIDE_TITLES = {
+  lore: 'Лорбук', notes: 'Записки', inv: 'Инвентарь', map: 'Карта мира',
+  quests: 'Квесты', world: 'Мир', char: 'Персонажи', dice: 'Кубики', conceal: 'Скрытие',
+};
+
+function buildToolGuide() {
+  if (settings.toolGuides?.enabled === false) return '';
+  const parts = [];
+  for (const [key, def] of Object.entries(TOOL_GUIDE_DEFAULTS)) {
+    if (key === 'conceal') {
+      if (!settings.conceal) continue;
+    } else if (!toolVisible(key)) continue;
+    const custom = settings.toolPrompts?.[key];
+    const text = (custom === undefined || custom === null || String(custom).trim() === '') ? def : custom;
+    if (String(text).trim()) parts.push('[' + key + ']\n' + String(text).trim());
+  }
+  return parts.length ? '[ИНСТРУКЦИИ ПО СИСТЕМАМ]\n' + parts.join('\n\n') : '';
+}
 
 const THEME_COLORS = {
   dark: '#0b0d14', oled: '#000000', light: '#f2f5fb', sepia: '#f6ebd4',
@@ -636,7 +667,8 @@ async function sendAnother() {
     id: uid(), role: 'assistant', content: '', reasoning: '', events: [],
     ts: Date.now(), pending: true, startedAt: Date.now(), model: activeModel(),
   };
-  if (chat.desk) asst.deskBase = cloneDesk(chat.desk);
+  chat.desk = chat.desk || defaultDesk();
+  asst.deskBase = cloneDesk(chat.desk);
   if (seed) asst.seed = seed;
   chat.messages.push(asst);
   chat.updatedAt = Date.now();
@@ -673,7 +705,8 @@ async function sendMessage(rawText) {
     id: uid(), role: 'assistant', content: '', reasoning: '', events: [],
     ts: Date.now(), pending: true, startedAt: Date.now(), model: activeModel(),
   };
-  if (chat.desk) asst.deskBase = cloneDesk(chat.desk);
+  chat.desk = chat.desk || defaultDesk();
+  asst.deskBase = cloneDesk(chat.desk);
   chat.messages.push(asst);
 
   el.input.value = '';
@@ -711,7 +744,7 @@ async function runCompletion(chat, asst) {
     recentText: history.slice(-3).map((m) => m.content).join('\n'),
     enabled: settings.tools,
   });
-  const systemPrompt = [settings.systemPrompt, chat.summary ? `[РАНЕЕ В ИСТОРИИ]\n${chat.summary}` : '', deskCtx.text].filter((x) => x && x.trim()).join('\n\n');
+  const systemPrompt = [settings.systemPrompt, chat.summary ? `[РАНЕЕ В ИСТОРИИ]\n${chat.summary}` : '', deskCtx.text, buildToolGuide()].filter((x) => x && x.trim()).join('\n\n');
 
   const built = buildPayload(history, {
     systemPrompt,
@@ -979,8 +1012,18 @@ async function regenerate(asstId) {
   }
 
   msg.events = [];
-  if (msg.deskBase) {
-    restoreDeskForGeneration(chat, msg.deskBase, chat.desk?.assistant?.messages);
+  let baseDesk = msg.deskBase;
+  if (!baseDesk) {
+    for (let i = idx - 1; i >= 0; i -= 1) {
+      const pm = chat.messages[i];
+      if (pm.role === 'assistant' && Array.isArray(pm.versions) && pm.versions.length) {
+        const v = pm.versions[pm.vIndex || 0];
+        if (v && v.desk) { baseDesk = v.desk; break; }
+      }
+    }
+  }
+  if (baseDesk) {
+    restoreDeskForGeneration(chat, baseDesk, chat.desk?.assistant?.messages);
   }
   const prev = msg.content;
   msg.content = '';
@@ -1670,7 +1713,7 @@ function openEntryEditor(kind, id) {
           value: (item?.stats || []).map((s) => `${s.k}: ${s.v}`).join('\n'),
         },
         ...(desk.inventory.weight.enabled ? [{ key: 'weight', label: 'Вес за штуку, кг', type: 'number', step: '0.1', value: item?.weight ?? 0 }] : []),
-        ...(desk.inventory.slotsEnabled ? [{ key: 'slot', label: 'Слот', type: 'select', options: ['', ...(desk.inventory.slots || []).map((s) => s.name)], value: (desk.inventory.slots || []).find((s) => s.id === item?.slot)?.name || '' }] : []),
+        ...(false ? [{ key: 'slot', label: 'Слот', type: 'select', options: ['', ...(desk.inventory.slots || []).map((s) => s.name)], value: (desk.inventory.slots || []).find((s) => s.id === item?.slot)?.name || '' }] : []),
         ...(desk.synergy?.charInventory ? [{ key: 'owner', label: 'Чей предмет', type: 'select', options: ['', ...(desk.characters || []).map((c) => c.name)], value: (desk.characters || []).find((c) => c.id === item?.owner)?.name || '' }] : []),
         { key: 'tags', label: 'Теги через запятую (можно «тег:#ffcc00»)', type: 'text', value: (item?.tags || []).map((t) => (typeof t === 'string' ? t : (t.color ? t.name + ':' + t.color : t.name))).join(', ') },
       ]
@@ -1874,6 +1917,8 @@ async function assistantSend(text) {
   scrollDeskBottom();
 
   const built = buildAssistantPayload({ desk, settings, chatMessages: chat.messages, enabled: settings.tools });
+  const guide = buildToolGuide();
+  if (guide && built.messages[0]?.role === 'system') built.messages[0].content += '\n\n' + guide;
   const asTools = toolDefinitions(desk, { assistant: true, enabled: settings.tools });
   const apiKey = as.useMainKey ? settings.apiKey : as.apiKey;
   const baseUrl = as.baseUrl || settings.baseUrl;
@@ -2006,7 +2051,8 @@ function characterHtml(desk) {
             const own = (desk.inventory.items || []).filter((i) => (i.owner || '') === c.id);
             const w = own.reduce((a, i) => a + (Number(i.weight) || 0) * (Number(i.qty) || 1), 0);
             const money = c.money ? `💰 ${c.money.amount} ` : '';
-            return money + (desk.inventory.enabled ? `🎒 ${own.length} · ⚖ ${w.toFixed(1)}${c.weightLimit ? '/' + c.weightLimit : ''}` : `${(c.abilities || []).length} способностей`);
+            const invOff = c.invEnabled === false ? ' · инвентарь выкл' : '';
+            return money + (desk.inventory.enabled ? `🎒 ${own.length} · ⚖ ${w.toFixed(1)}${c.weightLimit ? '/' + c.weightLimit : ''}` : `${(c.abilities || []).length} способностей`) + invOff;
           })()}</div>
         </div>
         <div class="card-actions">
@@ -2084,6 +2130,7 @@ function openCharacterEditor(id) {
       { key: 'name', label: 'Имя', value: ch?.name || '' },
       { key: 'description', label: 'Описание', type: 'textarea', rows: 4, value: ch?.description || '' },
       { key: 'voice', label: 'Голос: одна фраза-пример речи (необязательно)', type: 'text', value: ch?.voice || '', placeholder: '«Ты опоздал, и это тебя выдаёт»' },
+      { key: 'invEnabled', label: 'Инвентарь персонажа', type: 'checkbox', value: ch ? ch.invEnabled !== false : true },
       { key: 'emoji', label: 'Эмодзи персонажа (для графа)', type: 'text', value: ch?.emoji || '', placeholder: '🧝' },
       { key: 'color', label: 'Цвет узла (HEX)', type: 'text', value: ch?.color || '', placeholder: '#4d6bfe' },
       {
@@ -2101,11 +2148,12 @@ function openCharacterEditor(id) {
         ch.name = v.name;
         ch.description = v.description || '';
         ch.voice = v.voice || '';
+        ch.invEnabled = v.invEnabled !== false;
         ch.emoji = v.emoji || '';
         ch.color = v.color || '';
         ch.stats = parseStats(v.stats);
       } else {
-        const created = { id: uid(), name: v.name, description: v.description || '', voice: v.voice || '', emoji: v.emoji || '', color: v.color || '', stats: parseStats(v.stats), abilities: [] };
+        const created = { id: uid(), name: v.name, description: v.description || '', voice: v.voice || '', emoji: v.emoji || '', color: v.color || '', invEnabled: v.invEnabled !== false, stats: parseStats(v.stats), abilities: [] };
         desk.characters.push(created);
         desk.activeCharacter = created.id;
       }
@@ -2183,7 +2231,7 @@ function mapGraphHtml(desk) {
       + (m.labels !== false && e.label ? `<text x="${mx}" y="${my - 8}" data-lf="${a.id}" data-lt="${b.id}" class="mg-label">${escapeHtml(e.label)}</text>` : '');
   }).join('');
 
-  const fogOn = settings.ui?.fog !== false;
+  const fogOn = settings.ui?.fog !== false && !(settings.conceal && desk.mode === 'edit');
   const glyphs = nodes.map((n) => {
     const cur = n.id === m.current;
     const fog = fogOn && n.seen === false && !cur;
@@ -2722,6 +2770,11 @@ let deskAction = (e) => {
     case 'mapvis': {
       const node = desk.map.nodes.find((n) => n.id === btn.dataset.id);
       if (node) { node.hidden = !node.hidden; save(); }
+      break;
+    }
+    case 'charinv': {
+      const ch = desk.characters.find((c) => c.id === btn.dataset.id);
+      if (ch) { ch.invEnabled = true; save(); }
       break;
     }
     case 'charvis': {
@@ -3586,6 +3639,18 @@ function fillSettingsForm() {
   $('#skSmoothSpeed').value = String(settings.smoothSpeed || 80);
   $('#skMenuMode').value = settings.menuMode || 'long';
   $('#skConceal').checked = settings.conceal === true;
+  const guidesOn = $('#skGuides');
+  if (guidesOn) guidesOn.checked = settings.toolGuides?.enabled !== false;
+  const guideBox = $('#toolGuides');
+  if (guideBox) {
+    guideBox.innerHTML = Object.entries(TOOL_GUIDE_DEFAULTS).map(([key, def]) => {
+      const val = settings.toolPrompts?.[key];
+      const text = (val === undefined || val === null) ? def : val;
+      return '<div class="guide-row"><label>' + TOOL_GUIDE_TITLES[key] + '</label>'
+        + '<textarea data-guide="' + key + '" rows="2">' + escapeHtml(text) + '</textarea>'
+        + '<button type="button" class="mini-btn" data-guide-reset="' + key + '">Сброс</button></div>';
+    }).join('');
+  }
   const uiBox = $('#uiToggles');
   if (uiBox) {
     uiBox.innerHTML = Object.entries(UI_LABELS).map(([k, label]) =>
@@ -4048,6 +4113,36 @@ function bindSettings() {
     saveSettings(settings);
     renderMinimap(currentChat());
     toast('Позиция мини-карты сброшена');
+  });
+
+  $('#skGuides')?.addEventListener('change', (e) => {
+    settings = { ...settings, toolGuides: { ...(settings.toolGuides || {}), enabled: e.target.checked } };
+    saveSettings(settings);
+    toast(e.target.checked ? 'Инструкции включены' : 'Инструкции отключены');
+  });
+
+  let guideTimer = null;
+  $('#toolGuides')?.addEventListener('input', (e) => {
+    const area = e.target.closest('[data-guide]');
+    if (!area) return;
+    clearTimeout(guideTimer);
+    guideTimer = setTimeout(() => {
+      settings = { ...settings, toolPrompts: { ...(settings.toolPrompts || {}), [area.dataset.guide]: area.value } };
+      saveSettings(settings);
+    }, 500);
+  });
+
+  $('#toolGuides')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-guide-reset]');
+    if (!btn) return;
+    const key = btn.dataset.guideReset;
+    const prompts = { ...(settings.toolPrompts || {}) };
+    delete prompts[key];
+    settings = { ...settings, toolPrompts: prompts };
+    saveSettings(settings);
+    const area = btn.parentElement.querySelector('[data-guide]');
+    if (area) area.value = TOOL_GUIDE_DEFAULTS[key] || '';
+    toast('Инструкция сброшена');
   });
 
   $('#btnClearAll').addEventListener('click', async () => {

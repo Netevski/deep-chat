@@ -1115,7 +1115,7 @@ async function main() {
   await evaluate("document.querySelector('[data-a=\"invtoggle\"]')?.click()");
   await sleep(400);
   check('сетка экипировки на месте', await evaluate("!!document.querySelector('.equip-grid, #invSearch')"));
-  check('пустой инвентарь показывает слоты', (await evaluate("document.querySelectorAll('.equip-cell').length")) >= 5);
+  check('слоты отключены — сетки нет', (await evaluate("document.querySelectorAll('.equip-cell').length")) === 0);
   check('сетка экипировки не переполняет экран', await evaluate("document.getElementById('deskBody').scrollWidth <= document.getElementById('deskBody').clientWidth + 2"));
   await evaluate("document.getElementById('deskBack').click()");
   await sleep(300);
@@ -1283,6 +1283,99 @@ async function main() {
   await sleep(200);
   await evaluate("document.getElementById('btnDesk').click()");
   await sleep(300);
+
+  console.log('\n== Системы: слоты, инвентарь, инструкции, изоляция ==');
+
+  await evaluate("document.getElementById('btnDesk').click()");
+  await sleep(400);
+  await evaluate("document.querySelector('[data-a=\"tool\"][data-v=\"inv\"]')?.click()");
+  await sleep(400);
+  check('слоты временно отключены в интерфейсе', await evaluate("!document.querySelector('[data-a=\"slotstoggle\"]') && !document.querySelector('[data-a=\"slotnew\"]')"));
+  await evaluate("document.getElementById('deskBack').click()");
+  await sleep(300);
+
+  await evaluate("document.getElementById('btnSettings').click()");
+  await sleep(400);
+  check('инструкции для модели есть', await evaluate("!!document.getElementById('skGuides') && document.querySelectorAll('#toolGuides [data-guide]').length >= 8"));
+  await evaluate("const g = document.getElementById('skGuides'); g.checked = false; g.dispatchEvent(new Event('change', { bubbles: true }));");
+  await sleep(250);
+  check('инструкции отключаются', await evaluate("JSON.parse(localStorage.getItem('dc.settings.v1')).toolGuides.enabled === false"));
+  await evaluate("const g2 = document.getElementById('skGuides'); g2.checked = true; g2.dispatchEvent(new Event('change', { bubbles: true }));");
+  await sleep(200);
+  await evaluate("document.getElementById('settings').hidden = true");
+  await sleep(200);
+
+  await evaluate(`window.__body = null; window.fetch = async (url, opts) => {
+    window.__body = opts && opts.body ? String(opts.body) : '';
+    const enc = new TextEncoder();
+    const body = new ReadableStream({ start(c) { c.enqueue(enc.encode('data: ' + JSON.stringify({ choices: [{ delta: { content: 'ок' } }] }) + '\\n\\n')); c.close(); } });
+    return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  }`);
+  await evaluate("document.getElementById('input').value = 'проверка инструкций'; document.getElementById('input').dispatchEvent(new Event('input', { bubbles: true })); document.getElementById('btnSend').click();");
+  await sleep(2200);
+  const reqBody = await evaluate("window.__body || ''");
+  check('инструкции уходят в запрос', reqBody.includes('ИНСТРУКЦИИ ПО СИСТЕМАМ') && reqBody.includes('[lore]'), reqBody.slice(0, 120));
+
+  // скрытая локация видна в режиме редактирования и не затуманена
+  await evaluate("window.__dcSet({ conceal: true })");
+  await evaluate(`(() => {
+    const d = window.__dcState().desk;
+    d.mode = 'edit';
+    d.query = '';
+    d.map.nodes.push({ id: 'hid2', name: 'Секретная бухта', hidden: true, seen: false, x: 700, y: 300 });
+    window.__dcRefresh();
+    return true;
+  })()`);
+  await evaluate("document.getElementById('btnDesk').click()");
+  await sleep(400);
+  await evaluate("document.querySelector('[data-a=\"tool\"][data-v=\"map\"]')?.click()");
+  await sleep(400);
+  await evaluate("document.querySelector('[data-a=\"mapview\"][data-v=\"graph\"]')?.click()");
+  await sleep(400);
+  const editGraph = await evaluate("document.getElementById('deskBody').textContent");
+  check('в редактировании скрытая локация раскрыта', editGraph.includes('Секретная бухта') && !editGraph.includes('???'), editGraph.slice(0, 80));
+  await evaluate("document.getElementById('deskBack').click()");
+  await sleep(300);
+  await evaluate("document.getElementById('btnDesk').click()");
+  await sleep(300);
+  await evaluate("window.__dcSet({ conceal: false })");
+
+  // изоляция стола между регенерациями
+  await evaluate("document.getElementById('btnNew').click()");
+  await sleep(600);
+  await evaluate("document.getElementById('btnDesk').click()");
+  await sleep(500);
+  await evaluate(`(() => {
+    const d = window.__dcState().desk;
+    d.perms.lore = 'auto';
+    d.lore.on = true;
+    return true;
+  })()`);
+  await evaluate("document.getElementById('btnDesk').click()");
+  await sleep(400);
+  await evaluate(`(() => {
+    window.__k = 0;
+    const chunk = (o) => 'data: ' + JSON.stringify(o) + '\\n\\n';
+    const lore = (name) => chunk({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'c_' + name, type: 'function', function: { name: 'add_lore', arguments: JSON.stringify({ name, text: 'x' }) } }] } }] })
+      + chunk({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] });
+    const text = (v) => chunk({ choices: [{ delta: { content: v } }] }) + chunk({ choices: [{ delta: {}, finish_reason: 'stop' }] });
+    window.fetch = async () => {
+      window.__k += 1;
+      const n = window.__k;
+      const payload = n === 1 ? lore('А') : n === 2 ? text('Первый') : n === 3 ? lore('Б') : n === 4 ? text('Второй') : n === 5 ? lore('В') : text('Третий');
+      const enc = new TextEncoder();
+      return new Response(new ReadableStream({ start(c) { c.enqueue(enc.encode(payload)); c.close(); } }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    };
+    return true;
+  })()`);
+  await evaluate("document.getElementById('input').value = 'сцена'; document.getElementById('input').dispatchEvent(new Event('input', { bubbles: true })); document.getElementById('btnSend').click();");
+  await sleep(3500);
+  await evaluate("document.querySelector('[data-regen]').click()");
+  await sleep(3500);
+  await evaluate("document.querySelector('[data-regen]').click()");
+  await sleep(3500);
+  const loreNames = await evaluate("JSON.stringify((window.__dcState().desk.lore.entries || []).map((x) => x.name))");
+  check('регенерации не наследуют правки друг друга', loreNames.includes('В') && !loreNames.includes('А') && !loreNames.includes('Б'), loreNames);
 
   console.log('\n== Обработка ошибки API ==');
   await evaluate(`window.fetch = async () => new Response(JSON.stringify({ error: { message: 'Authentication Fails' } }), { status: 401, headers: { 'content-type': 'application/json' } })`);

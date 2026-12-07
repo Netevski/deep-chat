@@ -430,8 +430,7 @@ console.log('\n== Персонаж, слоты и карта ==');
   ok('переход в несуществующее отклонён', !applyOp(d, { kind: 'move_to', args: { node: 'Луна' } }).ok);
   ok('дубликат пути не плодится', applyOp(d, { kind: 'link_locations', args: { from: 'Таверна', to: 'Хальм' } }).ok && d.map.edges.length === 1);
 
-  ok('слот добавляется', applyOp(d, { kind: 'add_slot', args: { name: 'Сумки', maxCount: 4 } }).ok);
-  ok('повторный слот отклонён', !applyOp(d, { kind: 'add_slot', args: { name: 'Сумки' } }).ok);
+  ok('слоты временно отключены', applyOp(d, { kind: 'add_slot', args: { name: 'Сумки', maxCount: 4 } }).ok === false);
 
   ok('инструменты карты доступны', toolDefinitions(d).some((x) => x.function.name === 'move_to'));
   d.map.move = 'manual';
@@ -540,6 +539,34 @@ console.log('\n== Скрытие в контексте ==');
   ok('памятка о скрытии в контексте', ctx.includes('[СКРЫТИЕ]'));
   ok('скрытая локация помечена', ctx.includes('скрыта от игрока'));
   ok('скрытый персонаж помечен', ctx.includes('скрыт от игрока'));
+}
+
+console.log('\n== Инвентарь персонажа и слоты ==');
+{
+  const d = defaultDesk();
+  d.inventory.enabled = true;
+  d.inventory.money.enabled = true;
+  d.synergy.charInventory = true;
+  d.characters.push(
+    { id: 'c1', name: 'Ирма', stats: [], abilities: [], invEnabled: true },
+    { id: 'c2', name: 'Гром', stats: [], abilities: [], invEnabled: false },
+  );
+  d.activeCharacter = 'c2';
+  d.inventory.items.push({ id: 'i1', name: 'Меч', qty: 1, stats: [], tags: [], owner: 'c2' });
+
+  const ctx = buildDeskContext(d).text;
+  ok('инвентарь отключён персонажу', !ctx.includes('[ИНВЕНТАРЬ'));
+  ok('инструменты инвентаря скрыты', !toolDefinitions(d).some((x) => x.function.name === 'inv_change'));
+  ok('деньги не меняются', runToolCall(d, 'money_change', { delta: 5 }).ok === false);
+
+  d.activeCharacter = 'c1';
+  const ctx2 = buildDeskContext(d).text;
+  ok('второму персонажу инвентарь доступен', ctx2.includes('[ИНВЕНТАРЬ'));
+
+  d.inventory.slotsEnabled = true;
+  ok('слоты отключены в системе', runToolCall(d, 'add_slot', { name: 'Сумка' }).ok === false);
+  ok('инструмент слотов не выдаётся', !toolDefinitions(d).some((x) => x.function.name === 'add_slot'));
+  ok('слоты не попадают в контекст', !ctx2.includes('Слот «'));
 }
 
 console.log(`\n──────────────────────────────\n  PASS: ${pass}   FAIL: ${fail}\n`);
