@@ -1,0 +1,218 @@
+/**
+ * Хранилище приложения.
+ * Чаты — в IndexedDB (большая квота, защита от вытеснения),
+ * настройки и мелкие метаданные — в localStorage.
+ * Если IndexedDB недоступен (старый браузер, приватный режим), всё
+ * прозрачно откатывается на localStorage.
+ */
+import * as db from './db.js';
+
+const K_CHATS_LEGACY = 'dc.chats.v1';
+const K_SETTINGS = 'dc.settings.v1';
+const K_CURRENT = 'dc.current.v1';
+const K_META = 'dc.meta.v1';
+
+export const DEFAULT_SETTINGS = {
+  apiKey: '',
+  baseUrl: 'https://api.deepseek.com/v1',
+  model: 'deepseek-chat',
+  temperature: 0.75,
+  maxTokens: 4096,
+  systemPrompt: '',
+  deepThink: false,
+  theme: 'dark',
+  animations: 'full',
+  autoSummary: true,
+  smoothOutput: false,
+  smoothSpeed: 80,
+  menuMode: 'long',
+  narrator: false,
+  tools: { notebook: true, notes: true, lore: true, character: true, inv: true, dice: true, map: true, quests: true, world: true, assistant: true },
+  maxContext: 64000,
+  autoTrim: true,
+  conceal: false,
+  minimapPos: null,
+  ui: {
+    deskSections: true,
+    previews: true,
+    badges: true,
+    graphHighlight: true,
+    weightBar: true,
+    equipGrid: true,
+    avatars: true,
+    detailSheet: true,
+    minimap: true,
+    kanban: true,
+    timeline: true,
+    statusChips: true,
+    journal: true,
+    fog: true,
+    movingGrid: true,
+    viewTransitions: true,
+    swipeActions: true,
+  },
+};
+
+let mode = 'idb';
+
+export function storageMode() {
+  return mode;
+}
+
+export function uid() {
+  return Date.now().toString(36) + Math.random().toString(36).slice(2, 9);
+}
+
+/* ------------------------------ localStorage ------------------------------ */
+
+function readJSON(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeJSON(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+    return true;
+  } catch (e) {
+    console.warn('localStorage write failed', e);
+    return false;
+  }
+}
+
+export function loadSettings() {
+  const s = readJSON(K_SETTINGS, {});
+  const src = (s && typeof s === 'object') ? s : {};
+  return { ...DEFAULT_SETTINGS, ...src, ui: { ...DEFAULT_SETTINGS.ui, ...(src.ui || {}) } };
+}
+
+export function saveSettings(settings) {
+  return writeJSON(K_SETTINGS, settings);
+}
+
+export function loadCurrent() {
+  try {
+    return localStorage.getItem(K_CURRENT) || null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveCurrent(id) {
+  try {
+    if (id) localStorage.setItem(K_CURRENT, id);
+    else localStorage.removeItem(K_CURRENT);
+  } catch {
+    /* ignore */
+  }
+}
+
+export function getMeta() {
+  return readJSON(K_META, {});
+}
+
+export function setMeta(patch) {
+  return writeJSON(K_META, { ...getMeta(), ...patch });
+}
+
+/* --------------------------------- чаты --------------------------------- */
+
+function normalize(chat) {
+  const c = { ...chat };
+  c.messages = Array.isArray(c.messages)
+    ? c.messages.filter((m) => m && typeof m.role === 'string' && typeof m.content === 'string')
+    : [];
+  c.title = typeof c.title === 'string' && c.title.trim() ? c.title : 'Без названия';
+  c.createdAt = Number(c.createdAt) || Date.now();
+  c.updatedAt = Number(c.updatedAt) || c.createdAt;
+  return c;
+}
+
+function valid(chat) {
+  return chat && typeof chat === 'object' && typeof chat.id === 'string' && Array.isArray(chat.messages);
+}
+
+/**
+ * Загружает чаты и, если нужно, переносит их из старого localStorage.
+ * @returns {Promise<{chats:Array, migrated:number, mode:string}>}
+ */
+export async function initChats() {
+  const hasIdb = await db.available();
+  mode = hasIdb ? 'idb' : 'local';
+
+  if (!hasIdb) {
+    const legacy = readJSON(K_CHATS_LEGACY, []);
+    const chats = Array.isArray(legacy) ? legacy.filter(valid).map(normalize) : [];
+    return { chats, migrated: 0, mode };
+  }
+
+  let chats = await db.loadAllChats().catch(() => []);
+  chats = Array.isArray(chats) ? chats.filter(valid).map(normalize) : [];
+
+  if (!chats.length) {
+    const legacy = readJSON(K_CHATS_LEGACY, []);
+    if (Array.isArray(legacy) && legacy.length) {
+      const migrated = legacy.filter(valid).map(normalize);
+      await db.putChats(migrated).catch(() => {});
+      chats = migrated;
+      try { localStorage.removeItem(K_CHATS_LEGACY); } catch { /* ignore */ }
+      return { chats, migrated: migrated.length, mode };
+    }
+  }
+
+  return { chats, migrated: 0, mode };
+}
+
+/**
+ * Сохраняет чаты. Если передан `changed` — пишет только его (быстро),
+ * иначе перезаписывает всё (удаление, импорт, очистка).
+ */
+export async function saveChats(chats, changed = null) {
+  if (mode === 'idb') {
+    try {
+      if (changed) await db.putChat(changed);
+      else await db.putChats(chats);
+      return true;
+    } catch (e) {
+      console.warn('IndexedDB save failed, fallback to localStorage', e);
+      mode = 'local';
+    }
+  }
+  return writeJSON(K_CHATS_LEGACY, chats);
+}
+
+export async function removeChat(chat, remain) {
+  if (mode === 'idb') {
+    try {
+      await db.removeChat(chat.id);
+      return true;
+    } catch {
+      mode = 'local';
+    }
+  }
+  return writeJSON(K_CHATS_LEGACY, remain);
+}
+
+export async function clearChats() {
+  if (mode === 'idb') {
+    try {
+      await db.clearChats();
+    } catch { /* ignore */ }
+  }
+  try { localStorage.removeItem(K_CHATS_LEGACY); } catch { /* ignore */ }
+}
+
+export async function ensurePersistent() {
+  return db.ensurePersistent();
+}
+
+export async function storageInfo() {
+  const info = await db.storageInfo();
+  return { ...info, mode };
+}
+
+export { formatBytes } from './db.js';

@@ -1,0 +1,411 @@
+<!DOCTYPE html>
+<html lang="ru" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#0f1117">
+<meta name="description" content="Deep Chat — неофициальный мобильный клиент DeepSeek API для историй, сюжетов и ролевых игр.">
+<title>Deep Chat</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Deep Chat">
+<link rel="icon" href="icons/icon-192.png" sizes="192x192">
+<script>
+  // тема применяется до первой отрисовки, чтобы не было вспышки
+  try {
+    var st = JSON.parse(localStorage.getItem('dc.settings.v1') || '{}');
+    if (st && st.theme) document.documentElement.dataset.theme = st.theme;
+  } catch (e) {}
+</script>
+<link rel="stylesheet" href="css/styles.css">
+</head>
+<body>
+<div id="fileWarn" class="file-warn" hidden>
+  Этот файл открыт напрямую (<code>file://</code>). Запустите <b>start.cmd</b> в папке приложения
+  и откройте <code>http://localhost:8080</code> — так работают модули, офлайн-кэш и установка на телефон.
+</div>
+
+<div class="bg-fx" aria-hidden="true"></div>
+<div id="app" class="app">
+  <div id="hud" class="hud" hidden></div>
+
+  <header class="topbar">
+    <button id="btnDrawer" class="icon-btn" aria-label="Мои чаты">
+      <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h11"/></svg>
+    </button>
+
+    <div class="topbar-center">
+      <div class="brand">Deep Chat</div>
+      <button id="btnModel" class="model-pill" aria-label="Текущая модель">
+        <span id="modelName">deepseek-chat</span>
+        <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+      </button>
+    </div>
+
+    <button id="btnDesk" class="icon-btn" aria-label="Авторский стол">
+      <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4H19v16H5.5A1.5 1.5 0 0 1 4 18.5Z"/><path d="M8 4v16M11 8h5M11 12h4"/></svg>
+    </button>
+
+    <button id="btnNew" class="icon-btn" aria-label="Новый чат">
+      <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+    </button>
+  </header>
+
+  <button id="minimap" class="minimap" hidden aria-label="Мини-карта"></button>
+  <main id="scroller" class="scroller">
+    <section id="welcome" class="welcome">
+      <div class="welcome-logo" aria-hidden="true">
+        <svg viewBox="0 0 48 48" width="46" height="46" fill="none">
+          <defs>
+            <linearGradient id="g1" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" stop-color="#7c9cff"/><stop offset="1" stop-color="#4d6bfe"/>
+            </linearGradient>
+          </defs>
+          <path d="M10 16c0-3.3 2.7-6 6-6h16c3.3 0 6 2.7 6 6v11c0 3.3-2.7 6-6 6H22l-8 6v-6.6A6 6 0 0 1 10 27z" stroke="url(#g1)" stroke-width="2.4" stroke-linejoin="round"/>
+          <circle cx="20" cy="21.5" r="2" fill="url(#g1)"/><circle cx="28" cy="21.5" r="2" fill="url(#g1)"/>
+        </svg>
+      </div>
+      <h1 class="greeting">Здравствуйте!</h1>
+      <p class="greeting-sub">О чём напишем сегодня?</p>
+
+      <div class="chips" id="chips">
+        <button class="chip" data-prompt="Придумай сюжет рассказа на 2000 знаков: главный герой находит дверь, которой не было вчера.">
+          <span class="chip-icon">📖</span> Придумай сюжет
+        </button>
+        <button class="chip" data-prompt="Опиши персонажа для ролевой игры: имя, возраст, характер, тайна, манера речи. Коротко и выразительно.">
+          <span class="chip-icon">🎭</span> Создай персонажа
+        </button>
+        <button class="chip" data-prompt="Начни ролевую игру. Ты — ведущий в мире тёмного фэнтези. Опиши локацию и дай мне три варианта действий.">
+          <span class="chip-icon">🎲</span> Начать ролевую игру
+        </button>
+        <button class="chip" data-prompt="Продолжи историю так, чтобы напряжение росло, а финал оставался открытым. Пиши в настоящем времени.">
+          <span class="chip-icon">✍️</span> Продолжи историю
+        </button>
+      </div>
+    </section>
+
+    <div id="messages" class="messages" role="log" aria-live="polite"></div>
+  </main>
+
+  <button id="btnDown" class="down-btn" hidden aria-label="К последнему сообщению">
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M6 13l6 6 6-6"/></svg>
+  </button>
+
+  <footer class="composer-wrap">
+    <div id="statusChips" class="status-chips" hidden></div>
+    <div class="composer" id="composer">
+      <textarea id="input" rows="1" placeholder="Спросите что угодно…" enterkeyhint="enter" autocomplete="off"></textarea>
+      <div class="composer-bar">
+        <button id="btnThink" class="chip-btn" aria-pressed="false" title="Модель deepseek-reasoner: сначала рассуждает, потом отвечает">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a5 5 0 0 0-3 9v2h6v-2a5 5 0 0 0-3-9Z"/><path d="M9.5 18h5M10.5 21h3"/></svg>
+          <span>Глубокое размышление</span>
+        </button>
+        <button id="btnAttach" class="icon-btn small" disabled title="Официальный API DeepSeek принимает только текст">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M21 12.5 12.6 21a5 5 0 0 1-7-7l8-8a3.4 3.4 0 0 1 4.8 4.8l-8 8a1.7 1.7 0 0 1-2.4-2.4l7.3-7.3"/></svg>
+        </button>
+        <button id="btnNav" class="icon-btn small" aria-label="Лента сообщений" title="Лента сообщений">
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+    </button>
+    <button id="btnUndo" class="icon-btn small" aria-label="Отменить последнее действие" title="Отменить последнее действие" disabled>
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14 4 9l5-5"/><path d="M4 9h9a7 7 0 0 1 0 14H8"/></svg>
+        </button>
+        <div class="spacer"></div>
+        <button id="btnSend" class="send-btn" disabled aria-label="Отправить">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+        </button>
+        <button id="btnStop" class="send-btn stop" hidden aria-label="Остановить">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+        </button>
+      </div>
+    </div>
+    <p class="disclaimer">Свой ключ · свои лимиты. Ответы могут содержать ошибки.</p>
+  </footer>
+</div>
+
+<!-- ================= drawer ================= -->
+<div id="drawer" class="drawer" hidden>
+  <div class="drawer-backdrop" data-close-drawer></div>
+  <aside class="drawer-panel">
+    <div class="drawer-head">
+      <div class="drawer-title">Чаты</div>
+      <button id="btnNewDrawer" class="icon-btn" aria-label="Новый чат">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+      </button>
+    </div>
+    <div class="search-wrap">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <input id="search" type="search" placeholder="Поиск по чатам" autocomplete="off">
+    </div>
+    <div id="chatList" class="chat-list"></div>
+    <div id="backupNote" class="backup-note" hidden>
+      <span id="backupText">Резервная копия не создавалась</span>
+      <button id="btnBackupDrawer" type="button">Скачать</button>
+    </div>
+    <div class="drawer-foot">
+      <button id="btnSettings" class="drawer-link">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>
+        Настройки
+      </button>
+      <div class="drawer-ver">Deep Chat · неофициальный клиент</div>
+    </div>
+  </aside>
+</div>
+
+<!-- ================= author's desk ================= -->
+<div id="desk" class="desk" hidden>
+  <header class="desk-head">
+    <button id="deskBack" class="icon-btn" aria-label="Назад">
+      <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5 8 12l7 7"/></svg>
+    </button>
+    <div class="topbar-center">
+      <div class="brand" id="deskTitle">Авторский стол</div>
+      <div class="model-pill" id="deskSub"><span>сетка инструментов</span></div>
+    </div>
+    <button id="btnMode" class="icon-btn" aria-label="Режим стола" title="Режим: погружение / редактирование" hidden>👁</button>
+    <button id="deskMenuBtn" class="icon-btn" aria-label="Меню стола">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg>
+    </button>
+  </header>
+  <div id="deskBody" class="desk-body"></div>
+</div>
+
+<!-- ================= settings sheet ================= -->
+<div id="settings" class="sheet" hidden>
+  <div class="sheet-backdrop" data-close-sheet></div>
+  <div class="sheet-panel" role="dialog" aria-modal="true" aria-label="Настройки">
+    <div class="sheet-head">
+      <h2>Настройки</h2>
+      <button class="icon-btn" data-close-sheet aria-label="Закрыть">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
+
+    <div class="sheet-body">
+      <section class="field">
+        <label for="skKey">API-ключ</label>
+        <div class="input-row">
+          <input id="skKey" type="password" placeholder="sk-…" autocomplete="off" spellcheck="false">
+          <button id="btnEye" class="icon-btn small" aria-label="Показать ключ">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+        </div>
+        <p class="hint">Ключ лежит только в памяти этого браузера и уходит напрямую в API. Получить: platform.deepseek.com → API keys.</p>
+      </section>
+
+      <section class="field">
+        <label for="skBase">Базовый URL API</label>
+        <input id="skBase" type="text" placeholder="https://api.deepseek.com/v1" spellcheck="false" autocomplete="off">
+        <div class="presets">
+          <button type="button" data-base="https://api.deepseek.com/v1">DeepSeek</button>
+          <button type="button" data-base="https://openrouter.ai/api/v1">OpenRouter</button>
+          <button type="button" data-base="/api">Прокси ПК</button>
+        </div>
+        <p class="hint">К адресу допишется <code>/chat/completions</code>. Если браузер ругается на CORS — см. «Прокси» в README.</p>
+      </section>
+
+      <section class="field">
+        <label for="skModel">Модель</label>
+        <input id="skModel" type="text" list="modelList" placeholder="deepseek-chat" spellcheck="false" autocomplete="off">
+        <datalist id="modelList">
+          <option value="deepseek-chat"></option>
+          <option value="deepseek-reasoner"></option>
+          <option value="openai/gpt-4o-mini"></option>
+          <option value="anthropic/claude-3.5-sonnet"></option>
+        </datalist>
+      </section>
+
+      <section class="field">
+        <label for="skTemp">Температура · <span id="tempVal">0.75</span></label>
+        <input id="skTemp" type="range" min="0" max="2" step="0.05" value="0.75">
+        <p class="hint">Для историй хороши 0.8–1.1; 0 — строго и предсказуемо, 2 — хаос.</p>
+      </section>
+
+      <section class="field">
+        <label for="skMax">Максимум токенов в ответе</label>
+        <input id="skMax" type="number" min="64" max="8192" step="64" inputmode="numeric">
+      </section>
+
+      <section class="field">
+        <label for="skSys">Системный промпт</label>
+        <textarea id="skSys" rows="3" placeholder="Необязательно: «Ты — рассказчик в стиле…»"></textarea>
+        <div class="preset-chips" id="presetChips">
+          <button type="button" data-preset="story">📖 Рассказчик</button>
+          <button type="button" data-preset="screen">🎬 Сценарист</button>
+          <button type="button" data-preset="rp">🎲 Ведущий РП</button>
+          <button type="button" data-preset="char">🎭 Персонаж</button>
+          <button type="button" data-preset="editor">✂️ Редактор</button>
+          <button type="button" data-preset="clear">Очистить</button>
+        </div>
+      </section>
+
+      <section class="field">
+        <label>Тема</label>
+        <div class="theme-grid" id="themeGrid">
+          <button type="button" class="theme-opt" data-theme="dark" aria-pressed="true">
+            <span class="theme-swatch dark"></span>Тёмная
+          </button>
+          <button type="button" class="theme-opt" data-theme="oled" aria-pressed="false">
+            <span class="theme-swatch oled"></span>OLED
+          </button>
+          <button type="button" class="theme-opt" data-theme="light" aria-pressed="false">
+            <span class="theme-swatch light"></span>Светлая
+          </button>
+          <button type="button" class="theme-opt" data-theme="sepia" aria-pressed="false">
+            <span class="theme-swatch sepia"></span>Сепия
+          </button>
+          <button type="button" class="theme-opt" data-theme="midnight" aria-pressed="false">
+            <span class="theme-swatch midnight"></span>Полночь
+          </button>
+          <button type="button" class="theme-opt" data-theme="forest" aria-pressed="false">
+            <span class="theme-swatch forest"></span>Лес
+          </button>
+          <button type="button" class="theme-opt" data-theme="crimson" aria-pressed="false">
+            <span class="theme-swatch crimson"></span>Багрянец
+          </button>
+        </div>
+        <p class="hint">Тёмные темы — для ночи, Полночь/Лес/Багрянец — цветные акценты. Сепия — тёплая «бумага» для долгого письма.</p>
+      </section>
+
+      <div class="sep"></div>
+
+      <section class="field">
+        <label>Интерфейс стола</label>
+        <div id="uiToggles" class="ui-toggles"></div>
+      </section>
+
+      <section class="field">
+        <label for="skConceal">Система скрытия</label>
+        <label class="check">
+          <input id="skConceal" type="checkbox">
+          <span>Скрытые локации, персонажи и связи</span>
+        </label>
+        <p class="hint">Модель сама решает, что открыть игроку. В режиме «Погружение» правки — только через модель.</p>
+      </section>
+
+      <section class="field">
+        <label for="skMenuMode">Меню сообщения</label>
+        <select id="skMenuMode">
+          <option value="long">Долгое нажатие</option>
+          <option value="double">Двойной тап</option>
+        </select>
+      </section>
+
+      <section class="field">
+        <label for="skSmooth">Плавный вывод</label>
+        <label class="check">
+          <input id="skSmooth" type="checkbox">
+          <span>Печатать ответ постепенно, без рывков</span>
+        </label>
+        <select id="skSmoothSpeed">
+          <option value="40">Медленно · 40 симв/с</option>
+          <option value="80">Обычно · 80 симв/с</option>
+          <option value="140">Быстро · 140 симв/с</option>
+        </select>
+        <p class="hint">Если модель отдаёт текст рывками, включите — вывод станет ровным. При отставании скорость автоматически растёт.</p>
+      </section>
+
+      <section class="field">
+        <label>Память и сохранность</label>
+        <div class="storage-card">
+          <div class="row"><span>Хранилище</span><b id="storageMode">проверка…</b></div>
+          <div class="row"><span>Защита от очистки</span><span id="storageBadge" class="badge">проверка…</span></div>
+          <div class="row"><span>Занято</span><b id="storageUsage">—</b></div>
+          <div class="bar"><i id="storageBar"></i></div>
+          <p class="hint" id="storageHint">Чаты хранятся на устройстве. Резервная копия — единственная гарантия на годы.</p>
+        </div>
+        <div class="row-btns">
+          <button id="btnBackup" class="btn primary">Скачать копию</button>
+          <button id="btnImport" class="btn">Импорт</button>
+        </div>
+        <input id="importFile" type="file" accept="application/json,.json" hidden>
+      </section>
+
+      <section class="field">
+        <label>Длинные истории</label>
+        <label class="check">
+          <input id="skAutoTrim" type="checkbox">
+          <span>Сжимать контекст автоматически</span>
+        </label>
+        <div class="input-row" style="align-items:center;gap:10px">
+          <input id="skMaxCtx" type="number" min="4000" max="131072" step="1000" inputmode="numeric" style="max-width:120px">
+          <span class="hint" style="margin:0">токенов контекста</span>
+        </div>
+        <p class="hint">Когда переписка перерастает окно, старые сообщения не отправляются в запрос, но остаются в истории. Так роман не упирается в ошибку 400.</p>
+      </section>
+
+      <div class="row-btns">
+        <button id="btnTest" class="btn">Проверить ключ</button>
+        <button id="btnInstall" class="btn hidden">Установить</button>
+      </div>
+      <p id="testResult" class="test-result"></p>
+
+      <button id="btnUpdate" class="btn block">Обновить приложение</button>
+      <p class="hint">Если после обновления что-то не появилось — нажмите кнопку выше: она сбрасывает кэш и перезагружает приложение.</p>
+
+      <div class="sep"></div>
+      <div class="row-btns">
+        <button id="btnExportMd" class="btn">Экспорт .md</button>
+        <button id="btnExportJson" class="btn">Экспорт .json</button>
+      </div>
+      <button id="btnClearAll" class="btn danger">Удалить все чаты</button>
+      <p class="about">Deep Chat <span id="appVersion">v1.2.1</span> · свой ключ, свои лимиты.<br>Не связан с DeepSeek. Данные не покидают устройство.</p>
+    </div>
+  </div>
+</div>
+
+<!-- ================= chat actions ================= -->
+<div id="chatMenu" class="sheet" hidden>
+  <div class="sheet-backdrop" data-close-menu></div>
+  <div class="sheet-panel small" role="dialog" aria-modal="true" aria-label="Действия с чатом">
+    <div class="sheet-head"><h2 id="menuTitle">Чат</h2></div>
+    <div class="sheet-body">
+      <button id="btnRename" class="btn">Переименовать</button>
+      <button id="btnDeleteChat" class="btn danger">Удалить чат</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast" hidden></div>
+
+<!-- ================= generic editor ================= -->
+<div id="deskEditor" class="sheet" hidden>
+  <div class="sheet-backdrop" data-close-editor></div>
+  <div class="sheet-panel" role="dialog" aria-modal="true" aria-label="Редактор">
+    <div class="sheet-head">
+      <h2 id="editorTitle">Запись</h2>
+      <button class="icon-btn" data-close-editor aria-label="Закрыть">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
+    <div class="sheet-body" id="editorBody"></div>
+  </div>
+</div>
+
+<!-- ================= desk menu ================= -->
+<div id="deskMenu" class="sheet" hidden>
+  <div class="sheet-backdrop" data-close-deskmenu></div>
+  <div class="sheet-panel small" role="dialog" aria-modal="true" aria-label="Меню стола">
+    <div class="sheet-head"><h2>Авторский стол</h2></div>
+    <div class="sheet-body">
+      <button id="btnDeskExport" class="btn">Экспорт стола (.json)</button>
+      <button id="btnDeskImport" class="btn">Импорт стола</button>
+      <button id="btnDeskJournal" class="btn">Журнал правок</button>
+      <button id="btnDeskClear" class="btn danger">Очистить стол</button>
+      <input id="deskImportFile" type="file" accept="application/json,.json" hidden>
+    </div>
+  </div>
+</div>
+
+<script>
+  // file:// — модули и service worker не работают, подсказываем что делать
+  if (location.protocol === 'file:') {
+    document.getElementById('fileWarn').hidden = false;
+    document.getElementById('app').style.display = 'none';
+  }
+</script>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

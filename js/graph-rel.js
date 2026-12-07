@@ -1,0 +1,155 @@
+/**
+ * Граф связей персонажей: рендер + перетаскивание узлов.
+ * Вынесен отдельно, чтобы не раздувать app.js.
+ */
+
+export function relationsSectionHtml(desk, escapeHtml) {
+  const graph = desk.relView === 'graph';
+  const relsAll = desk.relations || [];
+  const relations = relsAll.filter((r) => !immersion || !r.hidden);
+  const immersion = !!(desk.concealEnabled && desk.mode === 'immersion');
+  const chars = (desk.characters || []).filter((c) => !immersion || !c.hidden);
+
+  const list = relations.length
+    ? '<div class="list">' + relations.map((r) => {
+      const nm = (id) => chars.find((c) => c.id === id)?.name || '—';
+      return '<div class="card"><div class="card-main">'
+        + '<div class="card-title">' + escapeHtml(nm(r.from)) + ' → ' + escapeHtml(nm(r.to)) + '</div>'
+        + '<div class="card-meta">' + escapeHtml(r.label || '') + '</div>'
+        + '</div><div class="card-actions">'
+        + '<button class="icon-btn small" data-a="relvis" data-id="' + r.id + '">' + (r.hidden ? '🙈' : '👁') + '</button>'
+        + '<button class="icon-btn small" data-a="reldel" data-id="' + r.id + '">🗑</button>'
+        + '</div></div>';
+    }).join('') + '</div>'
+    : '<p class="tool-hint">Связей пока нет: союзники, враги, долги.</p>';
+
+  return `
+    <div class="tool-bar"><h3 class="tool-title" style="margin:0">Связи</h3>
+      <div class="seg" style="margin-left:6px">
+        <button data-a="relview" data-v="list" aria-pressed="${!graph}">Список</button>
+        <button data-a="relview" data-v="graph" aria-pressed="${graph}">Граф</button>
+      </div>
+      <div class="spacer-v"></div>
+      <div class="seg" role="group" aria-label="Режим графа связей">
+        <button data-a="relmode" data-v="view" aria-pressed="${(desk.relMode || 'view') !== 'edit'}">Просмотр</button>
+        <button data-a="relmode" data-v="edit" aria-pressed="${desk.relMode === 'edit'}">Правка</button>
+      </div>
+      <button class="mini-btn" data-a="rellabels">названия: ${desk.relLabels === false ? 'выкл' : 'вкл'}</button>
+      <button class="mini-btn" data-a="relnew">＋ связь</button></div>
+    ${graph ? graphHtml(desk, escapeHtml) : list}
+  `;
+}
+
+export function graphHtml(desk, escapeHtml) {
+  const chars = desk.characters || [];
+  if (!chars.length) return '<div class="empty">Добавьте персонажей, чтобы увидеть граф связей.</div>';
+
+  const nodes = chars.map((c, i) => {
+    const a = (i / Math.max(1, chars.length)) * Math.PI * 2 - Math.PI / 2;
+    return {
+      ...c,
+      px: Number.isFinite(c.relX) ? c.relX : 500 + Math.cos(a) * 250,
+      py: Number.isFinite(c.relY) ? c.relY : 320 + Math.sin(a) * 210,
+    };
+  });
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const cam = desk.relCam || { x: 0, y: 0, w: 1000, h: 640 };
+
+  const edges = relations.map((r) => {
+    const a = byId.get(r.from);
+    const b = byId.get(r.to);
+    if (!a || !b) return '';
+    const mx = (a.px + b.px) / 2;
+    const my = (a.py + b.py) / 2;
+    return `<line x1="${a.px}" y1="${a.py}" x2="${b.px}" y2="${b.py}" data-rf="${a.id}" data-rt="${b.id}" class="mg-edge"/>`
+      + (desk.relLabels !== false && r.label ? `<text x="${mx}" y="${my - 8}" data-rlf="${a.id}" data-rlt="${b.id}" class="mg-label">${escapeHtml(r.label)}</text>` : '');
+  }).join('');
+
+  const glyphs = nodes.map((n) => {
+    const fill = n.color ? ` style="fill:${escapeHtml(n.color)}"` : '';
+    return `<g class="mg-node" data-rnode="${n.id}">
+      <circle cx="${n.px}" cy="${n.py}" r="26"${fill}/>
+      ${n.emoji ? `<text x="${n.px}" y="${n.py + 9}" class="mg-emoji">${escapeHtml(n.emoji)}</text>` : ''}
+      <text x="${n.px}" y="${n.py + 46}" class="mg-name">${escapeHtml(n.name || '—')}</text>
+    </g>`;
+  }).join('');
+
+  return `<svg id="relGraph" viewBox="${cam.x} ${cam.y} ${cam.w} ${cam.h}" preserveAspectRatio="xMidYMid meet" class="mg-svg">
+    <defs><pattern id="rgGrid" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M 40 0 L 0 0 0 40" fill="none" stroke="var(--line-soft)" stroke-width="1"/></pattern></defs>
+    <rect x="-50000" y="-50000" width="100000" height="100000" fill="url(#rgGrid)"/>
+    <g class="mg-edges">${edges}</g><g class="mg-nodes">${glyphs}</g></svg>
+    <p class="tool-hint">Тяните узлы пальцем, два пальца — масштаб.</p>`;
+}
+
+function toSvg(svg, e) {
+  const rect = svg.getBoundingClientRect();
+  const vb = svg.viewBox.baseVal;
+  return {
+    x: vb.x + ((e.clientX - rect.left) / rect.width) * vb.width,
+    y: vb.y + ((e.clientY - rect.top) / rect.height) * vb.height,
+  };
+}
+
+/** Перетаскивание узлов графа связей. */
+export function bindRelationDrag({ body, getChat, getDesk, save, render, blocked }) {
+  let drag = null;
+
+  body.addEventListener('pointerdown', (e) => {
+    if (blocked && blocked()) return;
+    const g = e.target.closest('[data-rnode]');
+    if (!g) return;
+    drag = { id: g.dataset.rnode, moved: false, x: e.clientX, y: e.clientY, svg: g.closest('svg') };
+    e.preventDefault();
+  });
+
+  document.addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    if (!drag.moved && Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 5) return;
+    drag.moved = true;
+    const { x, y } = toSvg(drag.svg, e);
+    const g = drag.svg.querySelector(`[data-rnode="${drag.id}"]`);
+    if (!g) return;
+    const c = g.querySelector('circle');
+    const em = g.querySelector('.mg-emoji');
+    const nm = g.querySelector('.mg-name');
+    if (c) { c.setAttribute('cx', x); c.setAttribute('cy', y); }
+    if (em) { em.setAttribute('x', x); em.setAttribute('y', y + 9); }
+    if (nm) { nm.setAttribute('x', x); nm.setAttribute('y', y + 46); }
+
+    drag.svg.querySelectorAll('line[data-rf]').forEach((ln) => {
+      if (ln.dataset.rf !== drag.id && ln.dataset.rt !== drag.id) return;
+      const circle = (id) => drag.svg.querySelector(`[data-rnode="${id}"] circle`);
+      const a = circle(ln.dataset.rf);
+      const b = circle(ln.dataset.rt);
+      if (!a || !b) return;
+      const ax = a.getAttribute('cx'); const ay = a.getAttribute('cy');
+      const bx = b.getAttribute('cx'); const by = b.getAttribute('cy');
+      ln.setAttribute('x1', ax); ln.setAttribute('y1', ay);
+      ln.setAttribute('x2', bx); ln.setAttribute('y2', by);
+      const lb = drag.svg.querySelector(`text[data-rlf="${ln.dataset.rf}"][data-rlt="${ln.dataset.rt}"]`);
+      if (lb) {
+        lb.setAttribute('x', (Number(ax) + Number(bx)) / 2);
+        lb.setAttribute('y', (Number(ay) + Number(by)) / 2 - 8);
+      }
+    });
+
+    drag.px = x;
+    drag.py = y;
+  }, { passive: true });
+
+  document.addEventListener('pointerup', () => {
+    if (!drag) return;
+    const d = drag;
+    drag = null;
+    if (!d.moved) return;
+    const chat = getChat();
+    const desk = getDesk(chat);
+    const ch = desk?.characters.find((c) => c.id === d.id);
+    if (ch) {
+      ch.relX = Math.round(d.px);
+      ch.relY = Math.round(d.py);
+      save(chat);
+      render();
+    }
+  }, { passive: true });
+}

@@ -1,0 +1,9 @@
+﻿.tmp-chrome/
+node_modules/
+.tmp-debug/
+.tmp-downloads/
+*.bak
+*.bak2
+tools/
+backups/
+.tmp-*/

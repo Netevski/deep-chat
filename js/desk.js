@@ -1,0 +1,1279 @@
+/**
+ * Авторский стол — модель данных, кубики и логика контекста.
+ * Чистые функции без DOM: их удобно тестировать отдельно.
+ */
+import { estimateTokens } from './context.js';
+
+export const DESK_VERSION = 1;
+
+export const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+
+/* ------------------------------ структура ------------------------------ */
+
+export const LORE_CATEGORIES = ['персонаж', 'место', 'фракция', 'предмет', 'правило', 'событие'];
+
+export const ASSISTANT_PRESETS = {
+  coauthor: 'Ты — соавтор автора. Помогаешь придумывать сюжетные повороты, сцены, реплики и детали мира. Отвечаешь конкретно, вариантами, без общих слов. Не переписываешь чужие тексты без просьбы.',
+  editor: 'Ты — литературный редактор. Находишь слабые места: провисания темпа, штампы, нелогичности, «сказал» вместо действия. Показываешь конкретные правки и переписанный фрагмент. Сохраняешь авторский голос.',
+  gm: 'Ты — ведущий ролевой игры и хранитель мира. Следишь за каноном лорбука и инвентаря, предлагаешь последствия решений игрока. Не играешь за игрока.',
+};
+
+export const QUICK_ACTIONS = [
+  { id: 'variants', label: '3 варианта', prompt: 'Предложи три разных варианта развития текущей сцены: коротко, по одному абзацу, с разными последствиями.' },
+  { id: 'cut', label: 'Сократить', prompt: 'Сократи последний фрагмент на 30–40%, сохранив смысл, голос и самые сильные детали. Покажи результат и коротко объясни, что убрал.' },
+  { id: 'logic', label: 'Проверить логику', prompt: 'Проверь последнюю сцену на логические дыры, несостыковки с лорбуком и провисания темпа. Список замечаний и конкретные правки.' },
+  { id: 'npc', label: 'Придумать NPC', prompt: 'Придумай второстепенного персонажа для этой сцены: имя, роль, цель, тайна, манера речи. Пять строк максимум.' },
+  { id: 'place', label: 'Описать место', prompt: 'Опиши локацию, где происходит действие: три-четыре предложения, через детали и ощущения, без штампов.' },
+];
+
+function statsArray(input) {
+  if (!input) return [];
+  if (Array.isArray(input)) {
+    return input.filter((x) => x && (x.k || x.key)).map((x) => ({ k: String(x.k ?? x.key), v: String(x.v ?? x.value ?? '') }));
+  }
+  if (typeof input === 'object') {
+    return Object.entries(input).filter(([k]) => k).map(([k, v]) => ({ k: String(k), v: String(v ?? '') }));
+  }
+  return [];
+}
+
+export const BASE_SLOTS = [
+  { id: 'head', name: 'Голова', maxCount: 1, maxWeight: 0 },
+  { id: 'torso', name: 'Торс', maxCount: 2, maxWeight: 0 },
+  { id: 'hands', name: 'Руки', maxCount: 2, maxWeight: 0 },
+  { id: 'legs', name: 'Ноги', maxCount: 2, maxWeight: 0 },
+  { id: 'belt', name: 'Пояс', maxCount: 3, maxWeight: 0 },
+  { id: 'back', name: 'Спина / рюкзак', maxCount: 6, maxWeight: 0 },
+  { id: 'held', name: 'В руках', maxCount: 2, maxWeight: 0 },
+];
+
+export function defaultDesk() {
+  return {
+    v: DESK_VERSION,
+    notebook: [],
+    notes: [],
+    lore: { mode: 'simple', entries: [] },
+    characters: [],
+    activeCharacter: null,
+    characterEnabled: true,
+    quests: [],
+    inventoryFilter: '',
+    world: { enabled: true, date: '', time: '', weather: '' },
+    relations: [],
+    relView: 'list',
+    relMode: 'view',
+    hud: { money: true, time: true, location: true },
+    mode: 'edit',
+    synergy: { questDates: true, mapWeather: true, charInventory: true },
+    inventory: {
+      enabled: false,
+      money: { enabled: false, name: 'золото', amount: 0 },
+      weight: { enabled: false, limit: 20 },
+      slotsEnabled: true,
+      slotLimits: { count: true, weight: false },
+      slots: JSON.parse(JSON.stringify(BASE_SLOTS)),
+      tagColors: {},
+      items: [],
+    },
+    map: {
+      enabled: true,
+      view: 'list',
+      move: 'ask',
+      mode: 'view',
+      nodes: [],
+      edges: [],
+      current: null,
+      moveConfirm: true,
+    },
+    rng: { min: 1, max: 100, step: 1, count: 1, modifier: 0, advantage: 'none', log: [], last: null },
+    assistant: {
+      apiKey: '', baseUrl: '', model: '', useMainKey: false, prompt: ASSISTANT_PRESETS.coauthor,
+      seeHistory: true, historyLimit: 20, messages: [], customActions: [], configured: false,
+      perms: { lore: 'manual', notes: 'manual', inv: 'manual', char: 'manual', map: 'manual' },
+    },
+    perms: { lore: 'ask', inv: 'ask', notes: 'ask', map: 'auto', char: 'ask' },
+    journal: [],
+    pending: [],
+  };
+}
+
+/** Дозаполняет стол, сохранённый старой версией или частично. */
+export function normalizeDesk(raw) {
+  const base = defaultDesk();
+  if (!raw || typeof raw !== 'object') return base;
+
+  const d = {
+    ...base,
+    ...raw,
+    lore: { ...base.lore, ...(raw.lore || {}) },
+    inventory: {
+      ...base.inventory,
+      ...(raw.inventory || {}),
+      money: { ...base.inventory.money, ...((raw.inventory || {}).money || {}) },
+      weight: { ...base.inventory.weight, ...((raw.inventory || {}).weight || {}) },
+    },
+    rng: { ...base.rng, ...(raw.rng || {}) },
+    characters: Array.isArray(raw.characters) ? raw.characters : [],
+    activeCharacter: raw.activeCharacter || null,
+    characterEnabled: raw.characterEnabled !== false,
+    map: { ...base.map, ...(raw.map || {}) },
+    assistant: { ...base.assistant, ...(raw.assistant || {}) },
+    perms: { ...base.perms, ...(raw.perms || {}) },
+  };
+
+  for (const key of ['notebook', 'notes']) {
+    d[key] = Array.isArray(raw[key]) ? raw[key].filter((x) => x && typeof x === 'object') : [];
+  }
+  d.lore.entries = Array.isArray(d.lore.entries) ? d.lore.entries.filter((x) => x && typeof x === 'object') : [];
+  d.inventory.items = Array.isArray(d.inventory.items) ? d.inventory.items.filter((x) => x && typeof x === 'object') : [];
+  d.assistant.messages = Array.isArray(d.assistant.messages) ? d.assistant.messages.filter((m) => m && m.role && typeof m.content === 'string') : [];
+  d.assistant.customActions = Array.isArray(d.assistant.customActions) ? d.assistant.customActions : [];
+  d.journal = Array.isArray(d.journal) ? d.journal : [];
+  d.pending = Array.isArray(d.pending) ? d.pending : [];
+  d.rng.log = Array.isArray(d.rng.log) ? d.rng.log.slice(0, 50) : [];
+
+  // миграция старого одиночного персонажа
+  if (raw.character && typeof raw.character === 'object' && !d.characters.length) {
+    const legacy = raw.character;
+    if (legacy.name || legacy.description || (legacy.stats || []).length || (legacy.abilities || []).length) {
+      d.characters = [{ id: uid(), name: legacy.name || '', description: legacy.description || '', stats: legacy.stats || [], abilities: legacy.abilities || [] }];
+      d.activeCharacter = d.characters[0].id;
+    }
+  }
+  d.characters = d.characters.map((c) => ({
+    hidden: !!c.hidden,
+    id: c.id || uid(),
+    name: String(c.name || ''),
+    description: String(c.description || ''),
+    money: { name: String(c.money?.name || 'золото'), amount: Number(c.money?.amount) || 0 },
+    weightLimit: Number.isFinite(Number(c.weightLimit)) && Number(c.weightLimit) > 0 ? Number(c.weightLimit) : 0,
+    stats: Array.isArray(c.stats) ? c.stats.filter((x) => x && x.k) : [],
+    abilities: Array.isArray(c.abilities)
+      ? c.abilities.filter((x) => x && x.id).map((a) => ({ ...a, tags: Array.isArray(a.tags) ? a.tags : [] }))
+      : [],
+  }));
+  if (!d.characters.some((c) => c.id === d.activeCharacter)) {
+    d.activeCharacter = d.characters[0]?.id || null;
+  }
+  d.map.nodes = Array.isArray(d.map.nodes) ? d.map.nodes.filter((n) => n && n.id).map((n) => ({ ...n, hidden: !!n.hidden, seen: n.seen !== false })) : [];
+  d.map.edges = Array.isArray(d.map.edges) ? d.map.edges.filter((e) => e && e.from && e.to) : [];
+
+  if (!Array.isArray(d.inventory.slots) || !d.inventory.slots.length) {
+    d.inventory.slots = JSON.parse(JSON.stringify(BASE_SLOTS));
+  }
+  d.inventory.tagColors = (d.inventory.tagColors && typeof d.inventory.tagColors === 'object') ? d.inventory.tagColors : {};
+  d.inventory.items.forEach((it) => {
+    if (!Array.isArray(it.tags)) it.tags = [];
+    if (typeof it.owner !== 'string') it.owner = '';
+    if (!Array.isArray(it.stats)) it.stats = [];
+    if (typeof it.slot !== 'string') it.slot = '';
+  });
+
+  d.synergy = { ...base.synergy, ...(d.synergy || {}) };
+  d.quests = Array.isArray(d.quests) ? d.quests.filter((q) => q && q.id) : [];
+  d.world = { ...base.world, ...(d.world || {}) };
+  d.relations = Array.isArray(d.relations) ? d.relations.filter((r) => r && r.from && r.to).map((r) => ({ ...r, hidden: !!r.hidden })) : [];
+  d.assistant.perms = { ...base.assistant.perms, ...((d.assistant || {}).perms || {}) };
+  d.characters.forEach((c) => {
+    if (typeof c.voice !== 'string') c.voice = '';
+  });
+  d.map.nodes.forEach((n) => {
+    if (typeof n.color !== 'string') n.color = '';
+    if (typeof n.emoji !== 'string') n.emoji = '';
+  });
+  if (!d.lore.mode) d.lore.mode = 'simple';
+    d.mode = d.mode === 'immersion' ? 'immersion' : 'edit';
+  d.map.mode = d.map.mode === 'edit' ? 'edit' : 'view';
+  d.relMode = d.relMode === 'edit' ? 'edit' : 'view';
+  d.concealEnabled = !!d.concealEnabled;
+return d;
+}
+
+/* -------------------------------- кубики -------------------------------- */
+
+/** "2d6+3" → {count:2, sides:6, modifier:3}; null если не разобрать. */
+export function parseDice(notation) {
+  const s = String(notation || '').trim().toLowerCase().replace(/\s+/g, '');
+  if (!s) return null;
+  const m = s.match(/^(\d{0,3})d(\d{1,4})([+-]\d{1,3})?$/);
+  if (!m) return null;
+  const count = m[1] === '' ? 1 : Number(m[1]);
+  const sides = Number(m[2]);
+  const modifier = m[3] ? Number(m[3]) : 0;
+  if (!count || count > 100 || !sides || sides > 1000) return null;
+  return { count, sides, modifier };
+}
+
+export function formatRoll({ count, sides, modifier }) {
+  return `${count}d${sides}${modifier ? (modifier > 0 ? `+${modifier}` : modifier) : ''}`;
+}
+
+export function rollDice(notation) {
+  const parsed = parseDice(notation);
+  if (!parsed) return { ok: false, error: `Не понял формулу «${notation}». Примеры: d20, 2d6+3, 1d100.` };
+
+  const rolls = [];
+  for (let i = 0; i < parsed.count; i++) rolls.push(1 + Math.floor(Math.random() * parsed.sides));
+  const sum = rolls.reduce((a, b) => a + b, 0);
+  const total = sum + parsed.modifier;
+
+  return {
+    ok: true,
+    notation: formatRoll(parsed),
+    rolls,
+    modifier: parsed.modifier,
+    total,
+    detail: `${formatRoll(parsed)} = [${rolls.join(', ')}]${parsed.modifier ? (parsed.modifier > 0 ? ` + ${parsed.modifier}` : ` − ${Math.abs(parsed.modifier)}`) : ''} = ${total}`,
+  };
+}
+
+/** Целое в диапазоне с шагом, возможно несколько чисел. */
+export function rollInt({ min = 1, max = 100, step = 1, count = 1, modifier = 0, advantage = 'none' } = {}) {
+  const lo = Number(min);
+  const hi = Number(max);
+  const st = Math.max(1, Number(step) || 1);
+  const n = Math.max(1, Math.min(20, Number(count) || 1));
+  if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi < lo) {
+    return { ok: false, error: 'Максимум должен быть больше минимума.' };
+  }
+
+  const draw = () => {
+    const span = Math.floor((hi - lo) / st);
+    return lo + Math.floor(Math.random() * (span + 1)) * st;
+  };
+
+  let values = [];
+  if (advantage === 'high' || advantage === 'low') {
+    const a = draw();
+    const b = draw();
+    values = [advantage === 'high' ? Math.max(a, b) : Math.min(a, b)];
+  } else {
+    for (let i = 0; i < n; i++) values.push(draw());
+  }
+
+  const sum = values.reduce((x, y) => x + y, 0) + Number(modifier || 0);
+  return {
+    ok: true,
+    values,
+    modifier: Number(modifier || 0),
+    total: sum,
+    detail: `${values.join(', ')}${modifier ? (modifier > 0 ? ` + ${modifier}` : ` − ${Math.abs(modifier)}`) : ''} = ${sum}`,
+  };
+}
+
+export function pickRandom(list) {
+  const arr = (Array.isArray(list) ? list : String(list || '').split('\n'))
+    .map((s) => String(s).trim())
+    .filter(Boolean);
+  if (!arr.length) return { ok: false, error: 'Список пуст.' };
+  const index = Math.floor(Math.random() * arr.length);
+  return { ok: true, choice: arr[index], index, pool: arr.length };
+}
+
+/* ------------------------------- контекст ------------------------------- */
+
+function entryLine(e, advanced) {
+  const head = advanced
+    ? `### ${e.name}${e.category ? ` (${e.category})` : ''}${e.tags ? ` [${e.tags}]` : ''}`
+    : `### ${e.name}`;
+  return `${head}\n${e.text || ''}`.trim();
+}
+
+function pickLoreEntries(lore, { budgetTokens, recentText }) {
+  const visible = lore.entries.filter((e) => !e.hidden);
+  const total = visible.reduce((a, e) => a + estimateTokens(entryLine(e, lore.mode === 'advanced')), 0);
+  if (total <= budgetTokens) return { entries: visible, trimmed: 0 };
+
+  const hay = String(recentText || '').toLowerCase();
+  const pinned = visible.filter((e) => e.pinned);
+  const matched = visible.filter((e) => !e.pinned && hay.includes(String(e.name || '').toLowerCase()));
+
+  const selected = [];
+  let used = 0;
+  for (const e of [...pinned, ...matched]) {
+    const t = estimateTokens(entryLine(e, lore.mode === 'advanced'));
+    if (used + t > budgetTokens && selected.length) break;
+    used += t;
+    selected.push(e);
+  }
+  return { entries: selected, trimmed: visible.length - selected.length };
+}
+
+export function buildDeskContext(desk, { loreBudget = 6000, recentText = '', enabled = {} } = {}) {
+  const parts = [];
+  const d = normalizeDesk(desk);
+
+  // Лорбук
+  if (enabled.lore !== false && d.lore.entries.length) {
+    const { entries, trimmed } = pickLoreEntries(d.lore, { budgetTokens: loreBudget, recentText });
+    if (entries.length) {
+      parts.push(
+        '[ЛОРБУК — канон мира. Не противоречь ему]\n' +
+        entries.map((e) => entryLine(e, d.lore.mode === 'advanced')).join('\n\n') +
+        (trimmed ? `\n\n(ещё ${trimmed} записей не поместились в контекст)` : '')
+      );
+    }
+  }
+
+  // Записки автора
+  if (enabled.notes !== false && d.notes.length) {
+    const list = d.notes
+      .slice()
+      .sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0))
+      .map((n) => `- ${n.title || 'Без названия'}: ${n.text || ''}`.trim());
+    parts.push(`[ЗАПИСКИ АВТОРА — пожелания к стилю и сюжету]\n${list.join('\n')}`);
+  }
+
+  // Персонажи
+  if (enabled.character !== false && d.characterEnabled && d.characters.length) {
+    const active = d.characters.find((c) => c.id === d.activeCharacter) || d.characters[0];
+    const lines = [];
+    if (active.name) lines.push(`Активный персонаж: ${active.name}${active.hidden ? ' [скрыт от игрока]' : ''}`);
+    if (active.description) lines.push(active.description);
+    if (active.stats.length) {
+      lines.push(`Характеристики: ${active.stats.map((s) => `${s.k}: ${s.v}`).join(', ')}`);
+    }
+    for (const a of active.abilities) {
+      const meta = (a.stats || []).map((s) => `${s.k}: ${s.v}`).join(', ');
+      lines.push(`- Способность «${a.name}»${meta ? ` (${meta})` : ''}: ${a.text || ''}`);
+    }
+    if (active.voice) lines.push(`Пример речи (подражай стилю): «${active.voice}»`);
+    const others = d.characters.filter((c) => c.id !== active.id).map((c) => (c.name || '') + (c.hidden ? ' [скрыт от игрока]' : '')).filter(Boolean);
+    if (others.length) lines.push(`Другие персонажи в истории: ${others.join(', ')}`);
+    if (d.relations.length) {
+      const name = (id) => d.characters.find((c) => c.id === id)?.name || '';
+      const rel = d.relations
+        .map((r) => `${name(r.from)} → ${name(r.to)}: ${r.label}${r.hidden ? ' [скрыта от игрока]' : ''}`)
+        .filter((s) => !s.startsWith(' →'));
+      if (rel.length) lines.push(`Связи: ${rel.join('; ')}`);
+    }
+    parts.push(`[ПЕРСОНАЖ]\n${lines.join('\n')}`);
+  }
+
+  // Квесты
+  if (enabled.quests !== false && d.quests.length) {
+    const list = d.quests.map((q) => `- [${q.done ? 'x' : ' '}] ${q.title}${q.text ? `: ${q.text}` : ''}${d.synergy.questDates && q.due ? ` (срок: ${q.due})` : ''}`);
+    parts.push(`[КВЕСТЫ]\n${list.join('\n')}`);
+  }
+
+  // Мир: время и погода
+  if (enabled.world !== false && d.world.enabled && (d.world.date || d.world.time || d.world.weather)) {
+    const hereNode = d.synergy.mapWeather ? d.map.nodes.find((n) => n.id === d.map.current) : null;
+    const w = [d.world.date, hereNode?.time || d.world.time, hereNode?.weather || d.world.weather].filter(Boolean).join(' · ');
+    parts.push(`[МИР] Сейчас: ${w}. Учитывай время суток и погоду в описаниях.`);
+  }
+
+  // Инвентарь (только если включён)
+  if (enabled.inv !== false && d.inventory.enabled && (d.inventory.items.length || d.inventory.money.enabled)) {
+    const scope = d.synergy.charInventory ? d.inventory.items.filter((x) => (x.owner || '') === (d.activeCharacter || '')) : d.inventory.items;
+    const lines = scope.map((it) => {
+      const qty = Number(it.qty) || 1;
+      const qtyText = qty > 1 ? ` ×${qty}` : '';
+      let w = '';
+      if (d.inventory.weight.enabled && it.weight) {
+        const unit = Number(it.weight) || 0;
+        w = qty > 1
+          ? ` (${unit} кг за штуку, итого ${(unit * qty).toFixed(1)} кг)`
+          : ` (${unit} кг)`;
+      }
+      const stats = (it.stats || []).map((s) => `${s.k}: ${s.v}`).join(', ');
+      const tags = (it.tags || []).map((t) => t.name || t).filter(Boolean).join(', ');
+      return `- ${it.name}${qtyText}${w}${it.text ? `: ${it.text}` : ''}${stats ? ` | ТТХ: ${stats}` : ''}${tags ? ` [теги: ${tags}]` : ''}`;
+    });
+
+    if (d.inventory.money.enabled) {
+      const active = d.characters.find((c) => c.id === d.activeCharacter);
+      const money = (d.synergy.charInventory && active) ? active.money : d.inventory.money;
+      lines.push(`- Деньги: ${money?.name || d.inventory.money.name} — ${money?.amount || 0}`);
+    }
+    if (d.inventory.weight.enabled) {
+      const total = scope.reduce((a, it) => a + (Number(it.weight) || 0) * (Number(it.qty) || 1), 0);
+      const active = d.characters.find((c) => c.id === d.activeCharacter);
+      const limit = (d.synergy.charInventory && active && active.weightLimit) ? active.weightLimit : d.inventory.weight.limit;
+      lines.push(`- Общий вес: ${total.toFixed(1)} из ${limit} кг`);
+    }
+    if (d.inventory.slotsEnabled) {
+      for (const slot of d.inventory.slots) {
+        const inside = d.inventory.items.filter((it) => it.slot === slot.id);
+        if (!inside.length) continue;
+        const lim = [];
+        if (slot.maxCount) lim.push(`до ${slot.maxCount} шт`);
+        if (slot.maxWeight) lim.push(`до ${slot.maxWeight} кг`);
+        lines.push(`- Слот «${slot.name}»${lim.length ? ` (${lim.join(', ')})` : ''}: ${inside.map((i) => i.name).join(', ')}`);
+      }
+    }
+
+    parts.push(
+      '[ИНВЕНТАРЬ ПЕРСОНАЖА]\n' +
+      'Вес указан ЗА ОДНУ единицу (за штуку), не суммарный.\n' +
+      'Деньги меняй только инструментом money_change (delta), не добавляй «монеты» предметом.\n' +
+      lines.join('\n')
+    );
+  }
+
+  // Карта мира
+  if (enabled.map !== false && d.map.enabled && d.map.nodes.length) {
+    const byId = new Map(d.map.nodes.map((n) => [n.id, n]));
+    const here = byId.get(d.map.current);
+    const neighbours = (id) => d.map.edges
+      .filter((e) => e.from === id || e.to === id)
+      .map((e) => byId.get(e.from === id ? e.to : e.from))
+      .filter(Boolean)
+      .map((n) => n.name);
+
+    const shown = d.map.nodes.slice(0, 40).map((n) => {
+      const links = neighbours(n.id);
+      const mark = n.id === d.map.current ? ' ← персонаж здесь' : '';
+      const notes = n.note ? ` — ${n.note}` : '';
+      return `- ${n.name}${n.hidden ? ' [скрыта от игрока]' : ''}${mark}${links.length ? ` [пути: ${links.join(', ')}]` : ''}${notes}`;
+    });
+
+    parts.push(
+      `[КАРТА МИРА]\nТекущая локация: ${here ? here.name : 'не задана'}\n` +
+      `${shown.join('\n')}\n` +
+      'Новые места добавляй через add_location, пути — link_locations, переход — move_to. Не телепортируй персонажа без пути.'
+    );
+  }
+
+  if (d.concealEnabled) {
+    parts.push(
+      '[СКРЫТИЕ]\nСущности с пометкой [скрыто/скрыт/скрыта от игрока] не видны игроку в режиме погружения. ' +
+      'Управляй видимостью инструментами hide_entity и reveal_entity (kind: location | character | relation). ' +
+      'Прячь то, что герой ещё не должен знать, и открывай, когда тайна раскрывается. Текущий режим игрока: ' +
+      (d.mode === 'immersion' ? 'погружение (правки только через тебя)' : 'редактирование (игрок видит всё)') + '.'
+    );
+  }
+
+  // Правила случайности
+  parts.push(
+    '[СЛУЧАЙНОСТЬ]\nБроски кубиков и случайный выбор делай ТОЛЬКО инструментами roll_dice и pick_random. ' +
+    'Результат броска — канон, не переигрывай его.'
+  );
+
+  const text = parts.join('\n\n');
+  return { text, tokens: estimateTokens(text), parts };
+}
+
+/* ------------------------------ права и журнал ------------------------------ */
+
+export function snapshotArea(desk, area) {
+  const d = normalizeDesk(desk);
+  if (area === 'lore') return JSON.parse(JSON.stringify(d.lore.entries));
+  if (area === 'inv') return JSON.parse(JSON.stringify({ items: d.inventory.items, money: d.inventory.money, slots: d.inventory.slots }));
+  if (area === 'notes') return JSON.parse(JSON.stringify(d.notes));
+  if (area === 'map') return JSON.parse(JSON.stringify({ nodes: d.map.nodes, edges: d.map.edges, current: d.map.current }));
+  if (area === 'char') return JSON.parse(JSON.stringify({ characters: d.characters, activeCharacter: d.activeCharacter }));
+  if (area === 'quests') return JSON.parse(JSON.stringify(d.quests));
+  if (area === 'world') return JSON.parse(JSON.stringify(d.world));
+  return null;
+}
+
+export function restoreArea(desk, area, snapshot) {
+  if (area === 'lore') desk.lore.entries = JSON.parse(JSON.stringify(snapshot));
+  else if (area === 'inv') {
+    desk.inventory.items = JSON.parse(JSON.stringify(snapshot.items || []));
+    if (snapshot.money) desk.inventory.money = { ...desk.inventory.money, ...snapshot.money };
+    if (snapshot.slots) desk.inventory.slots = JSON.parse(JSON.stringify(snapshot.slots));
+  } else if (area === 'notes') desk.notes = JSON.parse(JSON.stringify(snapshot));
+  else if (area === 'quests') {
+    desk.quests = JSON.parse(JSON.stringify(snapshot));
+  } else if (area === 'world') {
+    desk.world = JSON.parse(JSON.stringify(snapshot));
+  } else if (area === 'char') {
+    desk.characters = JSON.parse(JSON.stringify(snapshot.characters || []));
+    desk.activeCharacter = snapshot.activeCharacter || null;
+  } else if (area === 'map') {
+    desk.map.nodes = JSON.parse(JSON.stringify(snapshot.nodes || []));
+    desk.map.edges = JSON.parse(JSON.stringify(snapshot.edges || []));
+    desk.map.current = snapshot.current || null;
+  }
+}
+
+export function pushJournal(desk, { area, summary, snapshot }) {
+  desk.journal.unshift({ id: uid(), ts: Date.now(), area, summary, snapshot, undone: false });
+  if (desk.journal.length > 40) desk.journal.length = 40;
+}
+
+/* ---------------------------- инструменты модели ---------------------------- */
+
+const SCHEMAS = {
+  hide_entity: {
+    type: 'function',
+    function: {
+      name: 'hide_entity',
+      description: 'Скрыть от игрока локацию, персонажа или связь. Используй, когда факт должен оставаться тайной.',
+      parameters: { type: 'object', properties: {
+        kind: { type: 'string', enum: ['location', 'character', 'relation'] },
+        name: { type: 'string', description: 'Название локации или имя персонажа' },
+        from: { type: 'string' }, to: { type: 'string' },
+      }, required: ['kind'] },
+    },
+  },
+  reveal_entity: {
+    type: 'function',
+    function: {
+      name: 'reveal_entity',
+      description: 'Открыть игроку ранее скрытую локацию, персонажа или связь.',
+      parameters: { type: 'object', properties: {
+        kind: { type: 'string', enum: ['location', 'character', 'relation'] },
+        name: { type: 'string' },
+        from: { type: 'string' }, to: { type: 'string' },
+      }, required: ['kind'] },
+    },
+  },
+
+  lore_delete: {
+    type: 'function',
+    function: {
+      name: 'lore_delete',
+      description: 'Удалить запись лорбука по названию. Используй, когда факт устарел или ошибочен.',
+      parameters: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
+    },
+  },
+  note_delete: {
+    type: 'function',
+    function: {
+      name: 'note_delete',
+      description: 'Удалить авторскую записку по заголовку.',
+      parameters: { type: 'object', properties: { title: { type: 'string' } }, required: ['title'] },
+    },
+  },
+  inv_delete: {
+    type: 'function',
+    function: {
+      name: 'inv_delete',
+      description: 'Удалить предмет из инвентаря по названию.',
+      parameters: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
+    },
+  },
+  quest_delete: {
+    type: 'function',
+    function: {
+      name: 'quest_delete',
+      description: 'Удалить квест по названию.',
+      parameters: { type: 'object', properties: { title: { type: 'string' } }, required: ['title'] },
+    },
+  },
+  character_delete: {
+    type: 'function',
+    function: {
+      name: 'character_delete',
+      description: 'Удалить персонажа по имени.',
+      parameters: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
+    },
+  },
+  location_delete: {
+    type: 'function',
+    function: {
+      name: 'location_delete',
+      description: 'Удалить локацию с карты по названию (вместе с её путями).',
+      parameters: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
+    },
+  },
+  relation_delete: {
+    type: 'function',
+    function: {
+      name: 'relation_delete',
+      description: 'Удалить связь между персонажами.',
+      parameters: { type: 'object', properties: { from: { type: 'string' }, to: { type: 'string' } }, required: ['from', 'to'] },
+    },
+  },
+
+  roll_dice: {
+    type: 'function',
+    function: {
+      name: 'roll_dice',
+      description: 'Бросить кубики. Используй для проверок, атак, случайных исходов. Формат: d20, 2d6+3, 1d100.',
+      parameters: {
+        type: 'object',
+        properties: {
+          notation: { type: 'string', description: 'Формула броска, например 2d6+3' },
+          reason: { type: 'string', description: 'Короткое пояснение, зачем бросок' },
+        },
+        required: ['notation'],
+      },
+    },
+  },
+  pick_random: {
+    type: 'function',
+    function: {
+      name: 'pick_random',
+      description: 'Случайно выбрать один вариант из списка. Используй, когда нужен непредвзятый выбор.',
+      parameters: {
+        type: 'object',
+        properties: {
+          options: { type: 'array', items: { type: 'string' }, description: 'Варианты выбора' },
+          reason: { type: 'string' },
+        },
+        required: ['options'],
+      },
+    },
+  },
+  add_lore: {
+    type: 'function',
+    function: {
+      name: 'add_lore',
+      description: 'Добавить или обновить запись в лорбуке (канон мира).',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: 'Название записи' },
+          text: { type: 'string', description: 'Описание' },
+          category: { type: 'string', description: 'персонаж, место, фракция, предмет, правило или событие' },
+          tags: { type: 'string', description: 'Теги через запятую' },
+        },
+        required: ['name', 'text'],
+      },
+    },
+  },
+  add_note: {
+    type: 'function',
+    function: {
+      name: 'add_note',
+      description: 'Добавить записку автора (пожелание к стилю или сюжету).',
+      parameters: {
+        type: 'object',
+        properties: { title: { type: 'string' }, text: { type: 'string' } },
+        required: ['title', 'text'],
+      },
+    },
+  },
+  inv_change: {
+    type: 'function',
+    function: {
+      name: 'inv_change',
+      description: 'Изменить инвентарь: добавить, обновить или убрать предмет. Для денег используй money_change, а не предмет «монеты».',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['add', 'update', 'remove'] },
+          name: { type: 'string' },
+          qty: { type: 'number', description: 'Количество (по умолчанию 1)' },
+          text: { type: 'string', description: 'Обычное описание предмета' },
+          weight: { type: 'number', description: 'Вес ОДНОЙ единицы (за штуку), не сумма по всем' },
+          stats: { type: 'object', description: 'ТТХ: произвольные пары ключ-значение, например {"урон":"2d6","редкость":"редкий"}' },
+          slot: { type: 'string', description: 'Название слота' },
+          tags: { type: 'array', items: { type: 'string' }, description: 'Теги предмета' },
+        },
+        required: ['action', 'name'],
+      },
+    },
+  },
+  money_change: {
+    type: 'function',
+    function: {
+      name: 'money_change',
+      description: 'Изменить баланс денег персонажа на delta (отрицательная — трата). Баланс не может уйти в минус: если денег не хватает, операция отклоняется.',
+      parameters: {
+        type: 'object',
+        properties: {
+          delta: { type: 'number', description: 'На сколько изменить баланс: -15 — потратить, +30 — получить' },
+          reason: { type: 'string', description: 'За что: ночлег, награда, взятка' },
+        },
+        required: ['delta'],
+      },
+    },
+  },
+  add_location: {
+    type: 'function',
+    function: {
+      name: 'add_location',
+      description: 'Добавить локацию на карту мира (или обновить существующую).',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string' },
+          text: { type: 'string', description: 'Описание локации' },
+          note: { type: 'string', description: 'Что или кто здесь находится' },
+        },
+        required: ['name'],
+      },
+    },
+  },
+  link_locations: {
+    type: 'function',
+    function: {
+      name: 'link_locations',
+      description: 'Создать путь между двумя локациями.',
+      parameters: {
+        type: 'object',
+        properties: {
+          from: { type: 'string', description: 'Название локации-начала' },
+          to: { type: 'string', description: 'Название локации-конца' },
+          label: { type: 'string', description: 'Чем соединены: дорога, дверь, портал' },
+        },
+        required: ['from', 'to'],
+      },
+    },
+  },
+  move_to: {
+    type: 'function',
+    function: {
+      name: 'move_to',
+      description: 'Переместить персонажа в локацию по её названию.',
+      parameters: {
+        type: 'object',
+        properties: { node: { type: 'string', description: 'Название локации' } },
+        required: ['node'],
+      },
+    },
+  },
+  add_slot: {
+    type: 'function',
+    function: {
+      name: 'add_slot',
+      description: 'Добавить новый слот инвентаря (например «седельные сумки») с лимитами.',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string' },
+          maxCount: { type: 'number', description: 'Максимум предметов, 0 — без лимита' },
+          maxWeight: { type: 'number', description: 'Максимум кг, 0 — без лимита' },
+        },
+        required: ['name'],
+      },
+    },
+  },
+  weight_limit: {
+    type: 'function',
+    function: {
+      name: 'weight_limit',
+      description: 'Изменить максимальный переносимый вес персонажа.',
+      parameters: {
+        type: 'object',
+        properties: { limit: { type: 'number', description: 'Новый лимит в кг' } },
+        required: ['limit'],
+      },
+    },
+  },
+  quest_add: {
+    type: 'function',
+    function: {
+      name: 'quest_add',
+      description: 'Добавить квест или цель в журнал заданий.',
+      parameters: {
+        type: 'object',
+        properties: { title: { type: 'string' }, text: { type: 'string' } },
+        required: ['title'],
+        properties2: undefined,
+      },
+    },
+  },
+  quest_done: {
+    type: 'function',
+    function: {
+      name: 'quest_done',
+      description: 'Отметить квест выполненным по названию.',
+      parameters: { type: 'object', properties: { title: { type: 'string' } }, required: ['title'] },
+    },
+  },
+  world_set: {
+    type: 'function',
+    function: {
+      name: 'world_set',
+      description: 'Установить дату, время суток или погоду в мире.',
+      parameters: {
+        type: 'object',
+        properties: { date: { type: 'string' }, time: { type: 'string' }, weather: { type: 'string' } },
+        required: [],
+      },
+    },
+  },
+  character_add: {
+    type: 'function',
+    function: {
+      name: 'character_add',
+      description: 'Добавить нового персонажа в историю (герой, NPC, спутник).',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string' },
+          description: { type: 'string' },
+          stats: { type: 'object', description: 'Характеристики: {"Сила":"7","Раса":"эльф"}' },
+        },
+        required: ['name'],
+      },
+    },
+  },
+  character_update: {
+    type: 'function',
+    function: {
+      name: 'character_update',
+      description: 'Обновить существующего персонажа по имени: описание или характеристики.',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string' },
+          description: { type: 'string' },
+          stats: { type: 'object' },
+        },
+        required: ['name'],
+      },
+    },
+  },
+};
+
+/** Набор инструментов с учётом прав: при 'manual' запись недоступна. */
+export function toolDefinitions(desk, { assistant = false, enabled = {} } = {}) {
+  const d = normalizeDesk(desk);
+  const on = (key) => enabled[key] !== false;
+  const tools = [];
+  const perms = assistant ? { ...d.perms, ...(d.assistant.perms || {}) } : d.perms;
+
+  if (on('dice')) tools.push(SCHEMAS.roll_dice, SCHEMAS.pick_random);
+  if (on('lore') && perms.lore !== 'manual') tools.push(SCHEMAS.add_lore);
+  if (on('notes') && perms.notes !== 'manual') tools.push(SCHEMAS.add_note);
+
+  if (on('inv') && d.inventory.enabled && perms.inv !== 'manual') {
+    tools.push(SCHEMAS.inv_change);
+    if (d.inventory.money.enabled) tools.push(SCHEMAS.money_change);
+    if (d.inventory.slotsEnabled) tools.push(SCHEMAS.add_slot);
+    if (d.inventory.weight.enabled) tools.push(SCHEMAS.weight_limit);
+  }
+
+  if (on('map') && d.map.enabled && d.map.move !== 'manual') {
+    const mode = d.map.move || 'ask';
+    if (mode !== 'move') tools.push(SCHEMAS.add_location, SCHEMAS.link_locations);
+    tools.push(SCHEMAS.move_to);
+  }
+
+  if (on('character') && perms.char !== 'manual') {
+    tools.push(SCHEMAS.character_add, SCHEMAS.character_update);
+  }
+
+  if (on('quests') && perms.quests !== 'manual') {
+    tools.push(SCHEMAS.quest_add, SCHEMAS.quest_done);
+  }
+
+  if (on('world') && d.world.enabled && perms.world !== 'manual') {
+    tools.push(SCHEMAS.world_set);
+  }
+
+
+  if (on('lore') && d.lore.on && perms.lore !== 'manual') tools.push(SCHEMAS.lore_delete);
+  if (on('notes') && perms.notes !== 'manual') tools.push(SCHEMAS.note_delete);
+  if (on('inv') && d.inventory.enabled && perms.inv !== 'manual') tools.push(SCHEMAS.inv_delete);
+  if (on('quests') && perms.quests !== 'manual') tools.push(SCHEMAS.quest_delete);
+  if (on('character') && perms.char !== 'manual') tools.push(SCHEMAS.character_delete, SCHEMAS.relation_delete);
+  if (on('map') && d.map.enabled && (d.map.move || 'ask') !== 'manual') tools.push(SCHEMAS.location_delete);
+
+
+  if (d.concealEnabled) tools.push(SCHEMAS.hide_entity, SCHEMAS.reveal_entity);
+
+  return tools;
+}
+
+function findLore(desk, name) {
+  const key = String(name || '').trim().toLowerCase();
+  return desk.lore.entries.find((e) => String(e.name || '').trim().toLowerCase() === key);
+}
+
+function slotIdByName(desk, name) {
+  const key = String(name || '').trim().toLowerCase();
+  if (!key) return '';
+  const slot = desk.inventory.slots.find((s) => s.name.toLowerCase() === key);
+  return slot ? slot.id : '';
+}
+
+function findItem(desk, name) {
+  const key = String(name || '').trim().toLowerCase();
+  return desk.inventory.items.find((e) => String(e.name || '').trim().toLowerCase() === key);
+}
+
+/** Чистое применение операции к столу (без журнала и подтверждений). */
+export function applyOp(desk, op) {
+  const d = desk;
+
+  if (op.kind === 'add_lore') {
+    const { name, text, category = '', tags = '' } = op.args;
+    const existing = findLore(d, name);
+    if (existing) {
+      existing.text = text;
+      if (category) existing.category = category;
+      if (tags) existing.tags = tags;
+      existing.updatedAt = Date.now();
+      return { ok: true, area: 'lore', summary: `Лорбук: обновлена запись «${name}»`, data: existing };
+    }
+    const entry = {
+      id: uid(), name: String(name).trim(), text: String(text || ''), category, tags: String(tags || ''),
+      hidden: false, pinned: false, updatedAt: Date.now(),
+    };
+    d.lore.entries.push(entry);
+    return { ok: true, area: 'lore', summary: `Лорбук: добавлена запись «${name}»`, data: entry };
+  }
+
+  if (op.kind === 'add_note') {
+    const note = { id: uid(), title: String(op.args.title || 'Без названия'), text: String(op.args.text || ''), pinned: false, updatedAt: Date.now() };
+    d.notes.push(note);
+    return { ok: true, area: 'notes', summary: `Записки: добавлена «${note.title}»`, data: note };
+  }
+
+  if (op.kind === 'money_change') {
+    const inv = d.inventory;
+    if (!inv.money.enabled) return { ok: false, error: 'Система денег выключена.' };
+    const delta = Number(op.args.delta);
+    if (!Number.isFinite(delta) || delta === 0) return { ok: false, error: 'Нужна ненулевая сумма delta.' };
+    const active = d.synergy.charInventory ? d.characters.find((c) => c.id === d.activeCharacter) : null;
+    const holder = active ? (active.money = active.money || { name: 'золото', amount: 0 }) : inv.money;
+    const cur = Number(holder.amount) || 0;
+    const next = cur + delta;
+    if (next < 0) return { ok: false, error: 'Недостаточно денег: ' + cur + ', нужно ' + Math.abs(delta) + '.' };
+    holder.amount = next;
+    return { ok: true, area: 'inv', summary: 'Деньги' + (active ? ' ' + active.name : '') + ': ' + (delta > 0 ? '+' : '') + delta + ' → ' + next, data: { amount: next } };
+  }
+
+  if (op.kind === 'weight_limit') {
+    if (!d.inventory.weight.enabled) return { ok: false, error: 'Система веса выключена.' };
+    const limit = Number(op.args.limit);
+    if (!Number.isFinite(limit) || limit <= 0) return { ok: false, error: 'Лимит должен быть больше нуля.' };
+    const active = d.synergy.charInventory ? d.characters.find((c) => c.id === d.activeCharacter) : null;
+    if (active) { active.weightLimit = limit; return { ok: true, area: 'inv', summary: 'Лимит веса ' + active.name + ': ' + limit + ' кг' }; }
+    d.inventory.weight.limit = limit;
+    return { ok: true, area: 'inv', summary: 'Лимит веса: ' + limit + ' кг' };
+  }
+
+  if (op.kind === 'add_location') {
+    const name = String(op.args.name || '').trim();
+    if (!name) return { ok: false, error: 'Нужно название локации.' };
+    const existing = d.map.nodes.find((n) => n.name.toLowerCase() === name.toLowerCase());
+    if (existing) {
+      if (op.args.text) existing.text = String(op.args.text);
+      if (op.args.note) existing.note = String(op.args.note);
+      return { ok: true, area: 'map', summary: 'Карта: обновлена «' + name + '»', data: existing };
+    }
+    const node = { id: uid(), name, text: String(op.args.text || ''), note: String(op.args.note || ''), createdAt: Date.now(), seen: false };
+    d.map.nodes.push(node);
+    if (!d.map.current) d.map.current = node.id;
+    return { ok: true, area: 'map', summary: 'Карта: добавлена «' + name + '»', data: node };
+  }
+
+  if (op.kind === 'link_locations') {
+    const find = (n) => d.map.nodes.find((x) => x.name.toLowerCase() === String(n || '').trim().toLowerCase());
+    const a = find(op.args.from);
+    const b = find(op.args.to);
+    if (!a || !b) return { ok: false, error: 'Одна из локаций не найдена.' };
+    if (a.id === b.id) return { ok: false, error: 'Нельзя связать локацию с самой собой.' };
+    const exists = d.map.edges.some((e) => (e.from === a.id && e.to === b.id) || (e.from === b.id && e.to === a.id));
+    if (exists) return { ok: true, area: 'map', summary: 'Карта: путь уже есть' };
+    const edge = { id: uid(), from: a.id, to: b.id, label: String(op.args.label || '') };
+    d.map.edges.push(edge);
+    return { ok: true, area: 'map', summary: 'Карта: путь «' + a.name + '» ↔ «' + b.name + '»', data: edge };
+  }
+
+  if (op.kind === 'move_to') {
+    const name = String(op.args.node || '').trim().toLowerCase();
+    const node = d.map.nodes.find((n) => n.name.toLowerCase() === name);
+    if (!node) return { ok: false, error: 'Локация «' + op.args.node + '» не найдена.' };
+    d.map.current = node.id;
+    node.seen = true;
+    return { ok: true, area: 'map', summary: 'Переход: «' + node.name + '»', data: node };
+  }
+
+  if (op.kind === 'add_slot') {
+    const name = String(op.args.name || '').trim();
+    if (!name) return { ok: false, error: 'Нужно название слота.' };
+    if (d.inventory.slots.some((s) => s.name.toLowerCase() === name.toLowerCase())) {
+      return { ok: false, error: 'Слот «' + name + '» уже есть.' };
+    }
+    const slot = { id: uid(), name, maxCount: Number(op.args.maxCount) || 0, maxWeight: Number(op.args.maxWeight) || 0 };
+    d.inventory.slots.push(slot);
+    return { ok: true, area: 'inv', summary: 'Инвентарь: новый слот «' + name + '»', data: slot };
+  }
+
+
+  if (op.kind === 'lore_delete') {
+    const key = String(op.args.name || '').trim().toLowerCase();
+    const before = d.lore.entries.length;
+    d.lore.entries = d.lore.entries.filter((e) => String(e.name || '').toLowerCase() !== key);
+    if (d.lore.entries.length === before) return { ok: false, error: 'Запись «' + op.args.name + '» не найдена.' };
+    return { ok: true, area: 'lore', summary: 'Лорбук: удалено «' + op.args.name + '»' };
+  }
+
+  if (op.kind === 'note_delete') {
+    const key = String(op.args.title || '').trim().toLowerCase();
+    const before = d.notes.length;
+    d.notes = d.notes.filter((n) => String(n.title || '').toLowerCase() !== key);
+    if (d.notes.length === before) return { ok: false, error: 'Записка не найдена.' };
+    return { ok: true, area: 'notes', summary: 'Записка удалена: ' + op.args.title };
+  }
+
+  if (op.kind === 'inv_delete') {
+    const key = String(op.args.name || '').trim().toLowerCase();
+    const before = d.inventory.items.length;
+    d.inventory.items = d.inventory.items.filter((i) => String(i.name || '').toLowerCase() !== key);
+    if (d.inventory.items.length === before) return { ok: false, error: 'Предмет не найден.' };
+    return { ok: true, area: 'inv', summary: 'Инвентарь: удалён «' + op.args.name + '»' };
+  }
+
+  if (op.kind === 'quest_delete') {
+    const key = String(op.args.title || '').trim().toLowerCase();
+    const before = d.quests.length;
+    d.quests = d.quests.filter((q) => String(q.title || '').toLowerCase() !== key);
+    if (d.quests.length === before) return { ok: false, error: 'Квест не найден.' };
+    return { ok: true, area: 'quests', summary: 'Квест удалён: ' + op.args.title };
+  }
+
+  if (op.kind === 'character_delete') {
+    const key = String(op.args.name || '').trim().toLowerCase();
+    const ch = d.characters.find((c) => String(c.name || '').toLowerCase() === key);
+    if (!ch) return { ok: false, error: 'Персонаж не найден.' };
+    d.characters = d.characters.filter((c) => c.id !== ch.id);
+    if (d.activeCharacter === ch.id) d.activeCharacter = d.characters[0]?.id || null;
+    d.relations = d.relations.filter((r) => r.from !== ch.id && r.to !== ch.id);
+    return { ok: true, area: 'char', summary: 'Персонаж удалён: ' + ch.name };
+  }
+
+  if (op.kind === 'location_delete') {
+    const key = String(op.args.name || '').trim().toLowerCase();
+    const node = d.map.nodes.find((n) => String(n.name || '').toLowerCase() === key);
+    if (!node) return { ok: false, error: 'Локация не найдена.' };
+    d.map.nodes = d.map.nodes.filter((n) => n.id !== node.id);
+    d.map.edges = d.map.edges.filter((e) => e.from !== node.id && e.to !== node.id);
+    if (d.map.current === node.id) d.map.current = d.map.nodes[0]?.id || null;
+    return { ok: true, area: 'map', summary: 'Локация удалена: ' + node.name };
+  }
+
+  if (op.kind === 'relation_delete') {
+    const nm = (s) => String(s || '').trim().toLowerCase();
+    const a = d.characters.find((c) => String(c.name || '').toLowerCase() === nm(op.args.from));
+    const b = d.characters.find((c) => String(c.name || '').toLowerCase() === nm(op.args.to));
+    if (!a || !b) return { ok: false, error: 'Персонаж не найден.' };
+    const before = d.relations.length;
+    d.relations = d.relations.filter((r) => !((r.from === a.id && r.to === b.id) || (r.from === b.id && r.to === a.id)));
+    if (d.relations.length === before) return { ok: false, error: 'Связь не найдена.' };
+    return { ok: true, area: 'char', summary: 'Связь удалена: ' + a.name + ' — ' + b.name };
+  }
+
+
+  if (op.kind === 'hide_entity' || op.kind === 'reveal_entity') {
+    const hide = op.kind === 'hide_entity';
+    const kind = String(op.args.kind || '');
+    const nm = String(op.args.name || '').trim().toLowerCase();
+    if (kind === 'location') {
+      const node = d.map.nodes.find((n) => String(n.name || '').toLowerCase() === nm);
+      if (!node) return { ok: false, error: 'Локация не найдена.' };
+      node.hidden = hide;
+      return { ok: true, area: 'map', summary: (hide ? 'Скрыта' : 'Открыта') + ' локация: ' + node.name };
+    }
+    if (kind === 'character') {
+      const ch = d.characters.find((c) => String(c.name || '').toLowerCase() === nm);
+      if (!ch) return { ok: false, error: 'Персонаж не найден.' };
+      ch.hidden = hide;
+      return { ok: true, area: 'char', summary: (hide ? 'Скрыт' : 'Открыт') + ' персонаж: ' + ch.name };
+    }
+    if (kind === 'relation') {
+      const f = String(op.args.from || '').trim().toLowerCase();
+      const tt = String(op.args.to || '').trim().toLowerCase();
+      const a = d.characters.find((c) => String(c.name || '').toLowerCase() === f);
+      const b = d.characters.find((c) => String(c.name || '').toLowerCase() === tt);
+      if (!a || !b) return { ok: false, error: 'Персонаж не найден.' };
+      const rel = d.relations.find((r) => (r.from === a.id && r.to === b.id) || (r.from === b.id && r.to === a.id));
+      if (!rel) return { ok: false, error: 'Связь не найдена.' };
+      rel.hidden = hide;
+      return { ok: true, area: 'char', summary: (hide ? 'Скрыта' : 'Открыта') + ' связь: ' + a.name + ' — ' + b.name };
+    }
+    return { ok: false, error: 'Неизвестный тип сущности.' };
+  }
+
+  if (op.kind === 'quest_add') {
+    const title = String(op.args.title || '').trim();
+    if (!title) return { ok: false, error: 'Нужно название квеста.' };
+    const q = { id: uid(), title, text: String(op.args.text || ''), due: String(op.args.due || ''), done: false, ts: Date.now() };
+    d.quests.push(q);
+    return { ok: true, area: 'quests', summary: `Квест: ${title}`, data: q };
+  }
+
+  if (op.kind === 'quest_done') {
+    const key = String(op.args.title || '').trim().toLowerCase();
+    const q = d.quests.find((x) => x.title.toLowerCase() === key);
+    if (!q) return { ok: false, error: `Квест «${op.args.title}» не найден.` };
+    q.done = true;
+    return { ok: true, area: 'quests', summary: `Квест выполнен: ${q.title}` };
+  }
+
+  if (op.kind === 'world_set') {
+    if (op.args.date !== undefined) d.world.date = String(op.args.date);
+    if (op.args.time !== undefined) d.world.time = String(op.args.time);
+    if (op.args.weather !== undefined) d.world.weather = String(op.args.weather);
+    return { ok: true, area: 'world', summary: 'Мир: обновлено время/погода' };
+  }
+
+  if (op.kind === 'character_add') {
+    const name = String(op.args.name || '').trim();
+    if (!name) return { ok: false, error: 'Нужно имя персонажа.' };
+    if (d.characters.some((c) => c.name.toLowerCase() === name.toLowerCase())) {
+      return { ok: false, error: `Персонаж «${name}» уже есть в истории.` };
+    }
+    const ch = { id: uid(), name, description: String(op.args.description || ''), stats: statsArray(op.args.stats), abilities: [] };
+    d.characters.push(ch);
+    if (!d.activeCharacter) d.activeCharacter = ch.id;
+    return { ok: true, area: 'char', summary: `Персонаж: добавлен «${name}»`, data: ch };
+  }
+
+  if (op.kind === 'character_update') {
+    const key = String(op.args.name || '').trim().toLowerCase();
+    const ch = d.characters.find((c) => c.name.toLowerCase() === key);
+    if (!ch) return { ok: false, error: `Персонаж «${op.args.name}» не найден.` };
+    if (op.args.description !== undefined) ch.description = String(op.args.description);
+    if (op.args.stats !== undefined) ch.stats = statsArray(op.args.stats);
+    return { ok: true, area: 'char', summary: `Персонаж: обновлён «${ch.name}»`, data: ch };
+  }
+
+  if (op.kind === 'inv_change') {
+    const { action, name } = op.args;
+    if (action === 'remove') {
+      const item = findItem(d, name);
+      if (!item) return { ok: false, error: `Предмет «${name}» не найден.` };
+      d.inventory.items = d.inventory.items.filter((x) => x !== item);
+      return { ok: true, area: 'inv', summary: `Инвентарь: убран «${name}»`, data: null };
+    }
+    if (action === 'update') {
+      const item = findItem(d, name);
+      if (!item) return { ok: false, error: `Предмет «${name}» не найден.` };
+      if (op.args.qty !== undefined) item.qty = Number(op.args.qty) || 0;
+      if (op.args.text !== undefined) item.text = String(op.args.text);
+      if (op.args.weight !== undefined) item.weight = Number(op.args.weight) || 0;
+      if (op.args.stats !== undefined) item.stats = statsArray(op.args.stats);
+      if (op.args.slot !== undefined) item.slot = slotIdByName(d, op.args.slot);
+      item.updatedAt = Date.now();
+      return { ok: true, area: 'inv', summary: `Инвентарь: изменён «${name}»`, data: item };
+    }
+    // add
+    const existing = findItem(d, name);
+    if (existing) {
+      existing.qty = (Number(existing.qty) || 1) + (Number(op.args.qty) || 1);
+      existing.updatedAt = Date.now();
+      return { ok: true, area: 'inv', summary: `Инвентарь: «${name}» ×${existing.qty}`, data: existing };
+    }
+    const item = {
+      id: uid(), name: String(name).trim(), qty: Number(op.args.qty) || 1,
+      text: String(op.args.text || ''), weight: Number(op.args.weight) || 0,
+      stats: statsArray(op.args.stats), slot: slotIdByName(d, op.args.slot), updatedAt: Date.now(),
+    };
+    d.inventory.items.push(item);
+    return { ok: true, area: 'inv', summary: `Инвентарь: добавлен «${name}»`, data: item };
+  }
+
+  return { ok: false, error: 'Неизвестная операция.' };
+}
+
+/** Ожидающая подтверждения правка (режим «спрашивать»). */
+export function queuePending(desk, op) {
+  const d = desk;
+  const item = { id: uid(), ts: Date.now(), kind: op.kind, args: op.args, summary: describeOp(op) };
+  d.pending.push(item);
+  return item;
+}
+
+export function describeOp(op) {
+  if (op.kind === 'add_lore') return `Лорбук: ${op.args.name}`;
+  if (op.kind === 'add_note') return `Записки: ${op.args.title}`;
+  if (op.kind === 'money_change') return `Деньги: ${Number(op.args.delta) > 0 ? '+' : ''}${op.args.delta}`;
+  if (op.kind === 'inv_change') {
+    const map = { add: 'добавить', update: 'изменить', remove: 'убрать' };
+    return `Инвентарь: ${map[op.args.action] || op.args.action} «${op.args.name}»`;
+  }
+  return 'Правка стола';
+}
+
+/** Выполняет вызов инструмента. Возвращает результат для модели. */
+export function runToolCall(desk, name, args) {
+  const d = desk;
+
+  if (name === 'roll_dice') {
+    const res = rollDice(args?.notation);
+    if (res.ok) {
+      d.rng.log.unshift({ id: uid(), ts: Date.now(), notation: res.notation, detail: res.detail, total: res.total, by: 'ИИ' });
+      d.rng.log = d.rng.log.slice(0, 50);
+      d.rng.last = { notation: res.notation, detail: res.detail, total: res.total };
+    }
+    return res;
+  }
+
+  if (name === 'pick_random') {
+    const res = pickRandom(args?.options);
+    if (res.ok) {
+      d.rng.log.unshift({ id: uid(), ts: Date.now(), notation: `выбор из ${res.pool}`, detail: res.choice, by: 'ИИ' });
+      d.rng.log = d.rng.log.slice(0, 50);
+    }
+    return res;
+  }
+
+
+
+  if (name === 'hide_entity' || name === 'reveal_entity') return applyOp(d, { kind: name, args: args || {} });
+  if (name === 'lore_delete') return applyOp(d, { kind: 'lore_delete', args: args || {} });
+  if (name === 'note_delete') return applyOp(d, { kind: 'note_delete', args: args || {} });
+  if (name === 'inv_delete') return applyOp(d, { kind: 'inv_delete', args: args || {} });
+  if (name === 'quest_delete') return applyOp(d, { kind: 'quest_delete', args: args || {} });
+  if (name === 'character_delete') return applyOp(d, { kind: 'character_delete', args: args || {} });
+  if (name === 'location_delete') return applyOp(d, { kind: 'location_delete', args: args || {} });
+  if (name === 'relation_delete') return applyOp(d, { kind: 'relation_delete', args: args || {} });
+  if (name === 'add_lore') return applyOp(d, { kind: 'add_lore', args: args || {} });
+  if (name === 'add_note') return applyOp(d, { kind: 'add_note', args: args || {} });
+  if (name === 'inv_change') return applyOp(d, { kind: 'inv_change', args: args || {} });
+  if (name === 'money_change') return applyOp(d, { kind: 'money_change', args: args || {} });
+  if (name === 'add_location') return applyOp(d, { kind: 'add_location', args: args || {} });
+  if (name === 'link_locations') return applyOp(d, { kind: 'link_locations', args: args || {} });
+  if (name === 'move_to') return applyOp(d, { kind: 'move_to', args: args || {} });
+  if (name === 'add_slot') return applyOp(d, { kind: 'add_slot', args: args || {} });
+  if (name === 'weight_limit') return applyOp(d, { kind: 'weight_limit', args: args || {} });
+  if (name === 'character_add') return applyOp(d, { kind: 'character_add', args: args || {} });
+  if (name === 'quest_add') return applyOp(d, { kind: 'quest_add', args: args || {} });
+  if (name === 'quest_done') return applyOp(d, { kind: 'quest_done', args: args || {} });
+  if (name === 'world_set') return applyOp(d, { kind: 'world_set', args: args || {} });
+  if (name === 'character_update') return applyOp(d, { kind: 'character_update', args: args || {} });
+
+  return { ok: false, error: `Неизвестный инструмент «${name}».` };
+}
+
+/** Разбор аргументов от модели (она присылает строку JSON). */
+export function safeParseArgs(raw) {
+  if (!raw) return {};
+  if (typeof raw === 'object') return raw;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return {};
+  }
+}
+
+/* ------------------------------- помощник ------------------------------- */
+
+export function assistantEnabled(desk, settings) {
+  const d = normalizeDesk(desk);
+  if (!d.assistant.configured) return false;
+  if (d.assistant.useMainKey) return !!settings.apiKey;
+  return !!d.assistant.apiKey;
+}
+
+export function buildAssistantPayload({ desk, settings, chatMessages, enabled = {} }) {
+  const d = normalizeDesk(desk);
+  const as = d.assistant;
+
+  const system = [
+    as.prompt?.trim() || ASSISTANT_PRESETS.coauthor,
+    '',
+    '[Ты — помощник автора в отдельной вкладке «Авторский стол». Твои ответы НЕ видит основная модель и не попадают в историю. Не считай себя персонажем истории.]',
+  ].join('\n');
+
+  const deskCtx = buildDeskContext(d, { enabled });
+  const parts = [{ role: 'system', content: `${system}\n\n${deskCtx.text}` }];
+
+  if (as.seeHistory && Array.isArray(chatMessages) && chatMessages.length) {
+    const limit = Math.max(2, Number(as.historyLimit) || 20);
+    const tail = chatMessages
+      .filter((m) => m.content && !m.error)
+      .slice(-limit)
+      .map((m) => `${m.role === 'user' ? 'Автор' : 'Основная модель'}: ${m.content}`)
+      .join('\n\n');
+    if (tail) parts.push({ role: 'system', content: `[ПОСЛЕДНИЕ СООБЩЕНИЯ ОСНОВНОГО ЧАТА]\n${tail}` });
+  }
+
+  for (const m of as.messages) {
+    if (!m.content) continue;
+    parts.push({ role: m.role === 'user' ? 'user' : 'assistant', content: m.content });
+  }
+
+  return { messages: parts, deskTokens: deskCtx.tokens };
+}

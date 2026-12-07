@@ -1,0 +1,4624 @@
+import {
+  loadSettings, saveSettings, saveCurrent, loadCurrent,
+  initChats, saveChats, removeChat, clearChats,
+  ensurePersistent, storageInfo, formatBytes, getMeta, setMeta, uid,
+} from './store.js';
+import { streamChat, checkConnection } from './api.js';
+import { renderMarkdown } from './markdown.js';
+import { buildPayload, estimateTokens } from './context.js';
+import { relationsSectionHtml, bindRelationDrag } from './graph-rel.js';
+import { invHtml as invToolHtml } from './inv-ui.js';
+import {
+  normalizeDesk, defaultDesk, buildDeskContext, toolDefinitions, runToolCall, safeParseArgs,
+  queuePending, snapshotArea, restoreArea, pushJournal, applyOp, describeOp,
+  assistantEnabled, buildAssistantPayload, ASSISTANT_PRESETS, QUICK_ACTIONS, LORE_CATEGORIES,
+  rollInt, rollDice, pickRandom, parseDice,
+} from './desk.js';
+
+/* ------------------------------- helpers ------------------------------- */
+const APP_VERSION = '1.20.1';
+const BOOT_TS = Date.now();
+const dicePlayed = new Map();
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+
+const el = {
+  scroller: $('#scroller'),
+  welcome: $('#welcome'),
+  messages: $('#messages'),
+  hud: $('#hud'),
+  minimap: $('#minimap'),
+  statusChips: $('#statusChips'),
+  chips: $('#chips'),
+  input: $('#input'),
+  btnSend: $('#btnSend'),
+  btnStop: $('#btnStop'),
+  btnThink: $('#btnThink'),
+  btnNew: $('#btnNew'),
+  btnNewDrawer: $('#btnNewDrawer'),
+  btnDrawer: $('#btnDrawer'),
+  btnModel: $('#btnModel'),
+  modelName: $('#modelName'),
+  drawer: $('#drawer'),
+  chatList: $('#chatList'),
+  search: $('#search'),
+  btnSettings: $('#btnSettings'),
+  settings: $('#settings'),
+  chatMenu: $('#chatMenu'),
+  menuTitle: $('#menuTitle'),
+  toast: $('#toast'),
+  backupNote: $('#backupNote'),
+  backupText: $('#backupText'),
+};
+
+const THEME_COLORS = {
+  dark: '#0b0d14', oled: '#000000', light: '#f2f5fb', sepia: '#f6ebd4',
+  midnight: '#060a18', forest: '#06120c', crimson: '#15070b',
+};
+
+const PROMPT_PRESETS = {
+  story: 'Ты — опытный рассказчик. Пишешь живую художественную прозу на русском: конкретные детали, ритм, диалоги, никаких канцеляризмов. Держишь единый голос персонажей и не пересказываешь уже написанное. Объём — по запросу, без воды.',
+  screen: 'Ты — сценарист. Пишешь сцены в формате: место и время, действие, реплики. Каждая сцена двигает конфликт. Предлагай 2–3 варианта развития, если это уместно. Без закадровых объяснений.',
+  rp: 'Ты — ведущий текстовой ролевой игры. Ведёшь мир, описываешь локации и последствия решений игрока. В конце хода даёшь 2–4 варианта действий и короткий вопрос «что делаешь?». Не играешь за игрока, не описываешь его мысли и речь. Соблюдаешь правила мира и помнишь детали.',
+  char: 'Ты — персонаж этой истории. Отвечаешь от первого лица, только своими словами и действиями, в своём характере и манере речи. Не описываешь мысли других персонажей и не выходишь из роли. Если чего-то не знаешь — не знаешь и по сюжету.',
+  editor: 'Ты — литературный редактор. Указываешь на слабые места: провисания темпа, штампы, нелогичности, «сказал» вместо действия. Предлагаешь конкретные правки и показываешь переписанный фрагмент. Сохраняешь авторский голос.',
+};
+
+const settings0 = loadSettings();
+let settings = settings0;
+let chats = [];
+let currentId = loadCurrent();
+let busy = false;
+let abort = null;
+let menuChatId = null;
+const expandedFolders = new Set();
+let deferredPrompt = null;
+
+const trimWarned = new Set();
+const isTouch = matchMedia('(hover: none)').matches;
+
+function currentChat() {
+  return chats.find((c) => c.id === currentId) || null;
+}
+
+function activeModel() {
+  return settings.deepThink ? 'deepseek-reasoner' : settings.model || 'deepseek-chat';
+}
+
+function clamp(n, a, b) {
+  return Math.min(b, Math.max(a, n));
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function timeLabel(ts) {
+  const d = new Date(ts);
+  const now = new Date();
+  if (d.toDateString() === now.toDateString()) {
+    return d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+  }
+  const y = new Date(now);
+  y.setDate(now.getDate() - 1);
+  if (d.toDateString() === y.toDateString()) return 'вчера';
+  return d.toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' });
+}
+
+let toastTimer = null;
+function toast(text, ms = 2400) {
+  el.toast.textContent = text;
+  el.toast.hidden = false;
+  requestAnimationFrame(() => el.toast.classList.add('show'));
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    el.toast.classList.remove('show');
+    setTimeout(() => { el.toast.hidden = true; }, 220);
+  }, ms);
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); } catch { /* ignore */ }
+    ta.remove();
+  }
+}
+
+function download(filename, text, type) {
+  const blob = new Blob([text], { type: `${type};charset=utf-8` });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+function safeName(s) {
+  return (s || 'chat').replace(/[\\/:*?"<>|\n\r]+/g, ' ').trim().slice(0, 60) || 'chat';
+}
+
+function dateStamp() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+/* -------------------------------- тема -------------------------------- */
+
+function applyTheme(theme, { save = false } = {}) {
+  const t = THEME_COLORS[theme] ? theme : 'dark';
+  document.documentElement.dataset.theme = t;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', THEME_COLORS[t]);
+  $$('.theme-opt').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.theme === t)));
+  if (save) {
+    settings.theme = t;
+    saveSettings(settings);
+  }
+}
+
+/* ------------------------------ сохранение ------------------------------ */
+
+function saveChat(chat) {
+  if (!chat) return;
+  saveChats(chats, chat).catch((e) => console.warn('save failed', e));
+}
+
+function persist(chat = currentChat()) {
+  saveCurrent(currentId);
+  saveChat(chat);
+}
+
+let draftTimer = null;
+function saveDraftSoon() {
+  const chat = currentChat();
+  if (!chat) return;
+  clearTimeout(draftTimer);
+  draftTimer = setTimeout(() => {
+    chat.draft = el.input.value;
+    saveChat(chat);
+  }, 500);
+}
+
+/* ------------------------------- рендеринг ------------------------------- */
+
+function scrollToBottom(smooth = false) {
+  el.scroller.scrollTo({ top: el.scroller.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
+}
+
+function nearBottom() {
+  const s = el.scroller;
+  return s.scrollHeight - s.scrollTop - s.clientHeight < 140;
+}
+
+function reasoningHtml(m) {
+  const open = m.pending ? true : !!m.reasoningOpen;
+  const secs = m.ms ? Math.max(1, Math.round(m.ms / 1000)) : null;
+  const label = m.pending ? 'Размышляет…' : 'Размышления';
+  const dur = !m.pending && secs ? ` · ${secs} с` : '';
+  return (
+    `<div class="reasoning" data-open="${open}">` +
+    '<button class="reasoning-head" type="button" data-toggle-reasoning>' +
+    '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>' +
+    `<span class="rl">${label}</span><span class="rd">${dur}</span>` +
+    '</button>' +
+    `<div class="reasoning-body">${renderMarkdown(m.reasoning).replace(/^<div class="md">|<\/div>$/g, '')}</div>` +
+    '</div>'
+  );
+}
+
+function toolEventInfo(ev) {
+  const a = ev.args || {};
+  const out = ev.out || {};
+  const pending = out.status === 'pending_confirmation';
+  const failed = out.ok === false;
+  const detail = pending ? 'ждёт подтверждения' : failed ? (out.error || 'ошибка') : (out.detail || out.choice || out.summary || '');
+  const map = {
+    roll_dice: ['🎲', 'Бросок ' + (a.notation || '')],
+    pick_random: ['🎲', 'Случайный выбор'],
+    add_lore: ['📚', 'Лорбук: ' + (a.name || '')],
+    add_note: ['🗒️', 'Записка: ' + (a.title || '')],
+    inv_change: ['🎒', 'Инвентарь: ' + (a.action || '') + ' ' + (a.name || '')],
+    money_change: ['💰', 'Деньги: ' + (Number(a.delta) > 0 ? '+' : '') + (a.delta ?? '')],
+    weight_limit: ['⚖️', 'Лимит веса: ' + (a.limit ?? '') + ' кг'],
+    add_slot: ['👝', 'Слот: ' + (a.name || '')],
+    add_location: ['🗺️', 'Локация: ' + (a.name || '')],
+    link_locations: ['🛤️', 'Путь: ' + (a.from || '') + ' → ' + (a.to || '')],
+    move_to: ['🧭', 'Переход: ' + (a.node || '')],
+    character_add: ['🧝', 'Персонаж: ' + (a.name || '')],
+    character_update: ['🧝', 'Персонаж (правка): ' + (a.name || '')],
+    quest_add: ['🎯', 'Квест: ' + (a.title || '')],
+    quest_done: ['✅', 'Квест выполнен: ' + (a.title || '')],
+    world_set: ['🌍', 'Мир: время/погода'],
+  };
+  const [icon, label] = map[ev.name] || ['🛠️', ev.name];
+  return { icon, label, detail, failed, pending };
+}
+
+const seenEvents = new Set();
+
+function toolEventChip(ev, enter) {
+  const info = toolEventInfo(ev);
+  let fresh = false;
+  if (ev.name === 'roll_dice' && (ev.ts || 0) >= BOOT_TS) {
+    const now = Date.now();
+    const until = dicePlayed.get(ev.id);
+    if (until === undefined) { dicePlayed.set(ev.id, now + 1600); fresh = true; }
+    else if (now < until) fresh = true;
+  }
+  const anim = fresh ? ' anim-dice' : '';
+  const enterCls = enter ? ' ev-in' : '';
+  return '<div class="tool-ev' + (info.failed ? ' failed' : '') + (info.pending ? ' pending' : '') + (ev.name === 'roll_dice' ? ' dice' : '') + anim + enterCls + '">'
+    + '<span class="ev-icon">' + info.icon + '</span>'
+    + '<span class="ev-label">' + escapeHtml(info.label) + '</span>'
+    + (info.detail ? '<span class="ev-detail">' + escapeHtml(String(info.detail)) + '</span>' : '')
+    + '</div>';
+}
+
+function toolEventsHtml(events) {
+  return '<div class="tool-events">' + events.map((ev) => {
+    const info = toolEventInfo(ev);
+    return `<div class="tool-ev${info.failed ? ' failed' : ''}${info.pending ? ' pending' : ''}${ev.name === 'roll_dice' ? ' dice' : ''}">
+      <span class="ev-icon">${info.icon}</span>
+      <span class="ev-label">${escapeHtml(info.label)}</span>
+      ${info.detail ? `<span class="ev-detail">${escapeHtml(String(info.detail))}</span>` : ''}
+    </div>`;
+  }).join('') + '</div>';
+}
+
+function msgMenuHtml(m, isLast) {
+  const total = (m.versions && m.versions.length) || 1;
+  const cur = Math.min(total, (m.vIndex || 0) + 1);
+  return `<div class="msg-menu" data-last="${isLast ? '1' : '0'}">
+    <button class="mm-btn" type="button" data-vprev="${m.id}" title="Предыдущий ответ" ${total < 2 ? 'disabled' : ''}>‹</button>
+    <span class="mm-count">${cur} / ${total}</span>
+    <button class="mm-btn" type="button" data-vnext="${m.id}" title="Следующий ответ" ${total < 2 ? 'disabled' : ''}>›</button>
+    <div class="mm-spacer"></div>
+    <button class="mm-btn" type="button" data-copy-msg title="Копировать">📄</button>
+    <button class="mm-btn" type="button" data-delmsg title="Удалить сообщение"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M9 7V5h6v2M7 7l1 13h8l1-13"/></svg></button>
+    <button class="mm-btn" type="button" data-regen title="Сгенерировать ещё ответ">🔁</button>
+  </div>`;
+}
+
+function aiBodyHtml(m) {
+  if (m.error) {
+    return (
+      '<div class="err-card"><b>Не удалось получить ответ</b>' +
+      `${escapeHtml(m.error)}` +
+      (m.errorHint ? `<div class="err-hint">${escapeHtml(m.errorHint)}</div>` : '') +
+      '<button type="button" data-retry>Повторить</button></div>'
+    );
+  }
+  const content = m._display !== undefined ? m._display : (m.content || '');
+  const evs = (m.events || []).filter((e) => e && e.visible !== false && Number.isFinite(e.at) && e.at <= content.length);
+
+  if (evs.length) {
+    let out = '';
+    let prev = 0;
+    for (const ev of evs) {
+      const at = Math.max(prev, Math.min(content.length, ev.at));
+      if (at > prev) out += renderMarkdown(content.slice(prev, at));
+      const enter = !seenEvents.has(ev.id) && (ev.ts || 0) >= BOOT_TS;
+      if (enter) seenEvents.add(ev.id);
+      out += toolEventChip(ev, enter);
+      prev = at;
+    }
+    if (prev < content.length) out += renderMarkdown(content.slice(prev));
+    if (!out) out = renderMarkdown(content);
+    if (m.pending && !m.content) out += '<div class="typing"><i></i><i></i><i></i></div>';
+    return out;
+  }
+
+  if (!content && m.pending) return '<div class="typing"><i></i><i></i><i></i></div>';
+  if (!content) return '';
+  return renderMarkdown(content);
+}
+
+function messageNode(m, isLast) {
+  const node = document.createElement('div');
+  node.dataset.id = m.id;
+
+  if (m.role === 'user') {
+    node.className = 'msg msg-user';
+    const b = document.createElement('div');
+    b.className = 'bubble';
+    if (m.color) b.style.color = m.color;
+    b.textContent = m.content;
+    node.appendChild(b);
+    return node;
+  }
+
+  node.className = 'msg msg-ai';
+  if (m.color) node.style.color = m.color;
+  const head = document.createElement('div');
+  head.className = 'ai-head';
+  head.innerHTML = '<span class="dot"></span><span>Deep Chat</span>';
+  node.appendChild(head);
+
+  if (m.reasoning) node.insertAdjacentHTML('beforeend', reasoningHtml(m));
+
+  const body = document.createElement('div');
+  body.className = 'ai-body';
+  body.innerHTML = aiBodyHtml(m);
+  node.appendChild(body);
+
+
+  if (settings.ui?.journal !== false && m.events && m.events.length && !m.pending) {
+    const info = m.events.map((ev) => toolEventInfo(ev));
+    const sum = document.createElement('div');
+    sum.className = 'turn-sum';
+    sum.innerHTML = info.map((i) => '<span class="tsum">' + i.icon + ' ' + escapeHtml(i.label) + (i.detail ? ': ' + escapeHtml(String(i.detail)) : '') + '</span>').join('')
+      + '<button class="mini-btn" data-journal-open="1">Журнал</button>';
+    node.appendChild(sum);
+  }
+
+  if (!m.pending && m.content && !m.error) {
+    const wrap = document.createElement('div');
+    wrap.innerHTML = msgMenuHtml({ ...m, last: !!isLast });
+    node.appendChild(wrap.firstElementChild);
+  }
+
+  return node;
+}
+
+function pendingCardsHtml(desk) {
+  if (!desk?.pending?.length) return '';
+  return desk.pending
+    .map((p) => (
+      `<div class="pending-card" data-pid="${p.id}">` +
+      '<div class="pc-title">ИИ просит разрешение</div>' +
+      `<div class="pc-body">${escapeHtml(p.summary || describeOp(p))}</div>` +
+      '<div class="pending-actions">' +
+      `<button type="button" class="ok" data-paccept="${p.id}">Принять</button>` +
+      `<button type="button" data-preject="${p.id}">Отклонить</button>` +
+      '</div></div>'
+    ))
+    .join('');
+}
+
+function renderMessages() {
+  const chat = currentChat();
+  const msgs = chat ? chat.messages : [];
+  el.welcome.hidden = msgs.length > 0;
+  el.messages.innerHTML = '';
+
+  const lastAiId = [...msgs].reverse().find((m) => m.role === 'assistant')?.id;
+  const frag = document.createDocumentFragment();
+  msgs.forEach((m) => frag.appendChild(messageNode(m, m.id === lastAiId)));
+
+  const cards = pendingCardsHtml(deskOf(chat));
+  if (cards) {
+    const wrap = document.createElement('div');
+    wrap.innerHTML = cards;
+    while (wrap.firstChild) frag.appendChild(wrap.firstChild);
+  }
+
+  el.messages.appendChild(frag);
+}
+
+function updateMessageNode(m) {
+  const node = el.messages.querySelector(`[data-id="${m.id}"]`);
+  if (!node) return;
+
+  const chat = currentChat();
+  const msgs = chat ? chat.messages : [];
+  const isLast = [...msgs].reverse().find((x) => x.role === 'assistant')?.id === m.id;
+
+  let rbox = node.querySelector('.reasoning');
+  if (m.reasoning) {
+    if (!rbox) {
+      const head = node.querySelector('.ai-head');
+      if (head) head.insertAdjacentHTML('afterend', reasoningHtml(m));
+      rbox = node.querySelector('.reasoning');
+    } else {
+      const rb = rbox.querySelector('.reasoning-body');
+      if (rb) {
+        const html = renderMarkdown(m.reasoning).replace(/^<div class="md">|<\/div>$/g, '');
+        if (rb.innerHTML !== html) rb.innerHTML = html;
+      }
+      const rl = rbox.querySelector('.rl');
+      if (rl) rl.textContent = m.pending ? 'Размышляет…' : 'Размышления';
+      const rd = rbox.querySelector('.rd');
+      if (rd) rd.textContent = !m.pending && m.ms ? `· ${Math.max(1, Math.round(m.ms / 1000))} с` : '';
+      if (!m.pending && m.reasoningOpen === undefined) rbox.dataset.open = 'false';
+    }
+  }
+
+  const body = node.querySelector('.ai-body');
+  if (body) {
+    const html = aiBodyHtml(m);
+    if (body.innerHTML !== html) body.innerHTML = html;
+  }
+
+  let actions = node.querySelector('.msg-menu');
+  const wantActions = !m.pending && !!m.content && !m.error;
+  if (wantActions) {
+    if (!actions) node.insertAdjacentHTML('beforeend', msgMenuHtml({ ...m, last: !!isLast }));
+    else if (actions.dataset.last !== String(!!isLast)) {
+      const tmp = document.createElement('div');
+      tmp.innerHTML = msgMenuHtml({ ...m, last: !!isLast });
+      actions.replaceWith(tmp.firstElementChild);
+    }
+  } else if (actions) {
+    actions.remove();
+  }
+}
+
+function renderAll({ keepScroll = false } = {}) {
+  const stick = keepScroll ? nearBottom() : false;
+  renderMessages();
+  renderChatList();
+  updateModelPill();
+  updateSendState();
+  updateUndoState();
+  updateUsageLabel();
+  applyLocationTint();
+  updateHud(currentChat());
+  renderMinimap(currentChat());
+  renderStatusChips(currentChat());
+  if (!keepScroll) scrollToBottom(false);
+  else if (stick) scrollToBottom(false);
+}
+
+function renderChatList() {
+  const q = (el.search.value || '').trim().toLowerCase();
+  const list = [...chats]
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    .filter((c) => {
+      if (!q) return true;
+      if ((c.title || '').toLowerCase().includes(q)) return true;
+      return c.messages.some((m) => (m.content || '').toLowerCase().includes(q));
+    });
+
+  el.chatList.innerHTML = '';
+
+  if (!list.length) {
+    el.chatList.innerHTML = `<div class="chat-empty">${q ? 'Ничего не найдено' : 'Пока нет чатов.<br>Задайте первый вопрос — он появится здесь.'}</div>`;
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  const seenFolders = new Set();
+  for (const c of list) {
+    if (c.folderId) {
+      if (seenFolders.has(c.folderId)) continue;
+      seenFolders.add(c.folderId);
+      const kids = list.filter((x) => x.folderId === c.folderId);
+      const open = expandedFolders.has(c.folderId);
+      const frow = document.createElement('div');
+      frow.className = 'chat-row folder-row';
+      frow.dataset.folder = c.folderId;
+      frow.innerHTML = '<span class="folder-icon">' + (open ? '📂' : '📁') + '</span>' +
+        '<div class="cr-main"><div class="cr-title"></div><div class="cr-time">' + kids.length + ' ветки</div></div>';
+      frow.querySelector('.cr-title').textContent = c.folderTitle || c.title || 'Ветки';
+      frag.appendChild(frow);
+      if (!open) continue;
+      for (const k of kids) frag.appendChild(chatRowEl(k));
+      continue;
+    }
+    frag.appendChild(chatRowEl(c));
+  }
+  el.chatList.appendChild(frag);
+}
+
+function chatRowEl(c) {
+  const row = document.createElement('div');
+  row.className = 'chat-row child' + (c.id === currentId ? ' active' : '');
+  row.dataset.id = c.id;
+  row.innerHTML =
+    '<div class="cr-main"><div class="cr-title"></div><div class="cr-time"></div></div>' +
+    '<button class="icon-btn cr-more" type="button" data-more aria-label="Действия">' +
+    '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg>' +
+    '</button>';
+  $('.cr-title', row).textContent = c.title || 'Новый чат';
+  $('.cr-time', row).textContent = timeLabel(c.updatedAt || c.createdAt || Date.now());
+  return row;
+}
+
+function updateModelPill() {
+  el.modelName.textContent = activeModel();
+  el.btnThink.setAttribute('aria-pressed', settings.deepThink ? 'true' : 'false');
+}
+
+function updateSendState() {
+  el.btnSend.disabled = busy;
+  el.btnSend.hidden = busy;
+  el.btnStop.hidden = !busy;
+}
+
+function autoGrow() {
+  el.input.style.height = 'auto';
+  el.input.style.height = Math.min(el.input.scrollHeight, 168) + 'px';
+}
+
+/* -------------------------------- чаты -------------------------------- */
+
+function createChat() {
+  const c = {
+    id: uid(), title: 'Новый чат', createdAt: Date.now(), updatedAt: Date.now(),
+    messages: [], draft: '', desk: defaultDesk(),
+  };
+  chats.unshift(c);
+  currentId = c.id;
+  persist(c);
+  return c;
+}
+
+function openChat(id) {
+  if (busy) return;
+  const prev = currentChat();
+  if (prev) {
+    prev.draft = el.input.value;
+    saveChat(prev);
+  }
+  currentId = id;
+  const chat = currentChat();
+  el.input.value = chat?.draft || '';
+  autoGrow();
+  saveCurrent(currentId);
+  renderAll();
+  updateSendState();
+  closeDrawer();
+}
+
+async function sendAnother() {
+  if (busy) return;
+  if (!settings.apiKey) { toast('Сначала укажите API-ключ'); openSettings(); return; }
+  const chat = ensureChat();
+  const seed = chat.messages.length ? '' : 'Начни сцену по материалам авторского стола. Напиши атмосферное открытие истории.';
+  const asst = {
+    id: uid(), role: 'assistant', content: '', reasoning: '', events: [],
+    ts: Date.now(), pending: true, startedAt: Date.now(), model: activeModel(),
+  };
+  if (chat.desk) asst.deskBase = cloneDesk(chat.desk);
+  if (seed) asst.seed = seed;
+  chat.messages.push(asst);
+  chat.updatedAt = Date.now();
+  saveChat(chat);
+  renderAll();
+  scrollToBottom(true);
+  await runCompletion(chat, asst);
+}
+
+function ensureChat() {
+  return currentChat() || createChat();
+}
+
+async function sendMessage(rawText) {
+  const text = (rawText ?? el.input.value).trim();
+  if (busy) return;
+  if (!text) { await sendAnother(); return; }
+
+  if (!settings.apiKey) {
+    toast('Сначала укажите API-ключ');
+    openSettings();
+    return;
+  }
+
+  const chat = ensureChat();
+  chat.messages.push({ id: uid(), role: 'user', content: text, ts: Date.now() });
+  if (chat.messages.filter((m) => m.role === 'user').length === 1) {
+    chat.title = text.length > 52 ? `${text.slice(0, 52).trim()}…` : text;
+  }
+  chat.updatedAt = Date.now();
+  chat.draft = '';
+
+  const asst = {
+    id: uid(), role: 'assistant', content: '', reasoning: '', events: [],
+    ts: Date.now(), pending: true, startedAt: Date.now(), model: activeModel(),
+  };
+  if (chat.desk) asst.deskBase = cloneDesk(chat.desk);
+  chat.messages.push(asst);
+
+  el.input.value = '';
+  autoGrow();
+  saveChat(chat);
+  renderAll();
+  scrollToBottom(true);
+
+  await runCompletion(chat, asst);
+}
+
+function cloneDesk(d) {
+  if (!d) return d;
+  try { return structuredClone(d); } catch { return JSON.parse(JSON.stringify(d)); }
+}
+
+function buildHistory(chat, uptoIndex) {
+  return chat.messages
+    .slice(0, uptoIndex)
+    .filter((m) => !m.error && (m.content || '').trim())
+    .map((m) => ({ role: m.role === 'user' ? 'user' : 'assistant', content: m.content }));
+}
+
+async function runCompletion(chat, asst) {
+  busy = true;
+  updateSendState();
+  abort = new AbortController();
+
+  const desk = deskOf(chat);
+  const idx = chat.messages.indexOf(asst);
+  const history = buildHistory(chat, idx < 0 ? chat.messages.length : idx);
+  if (asst.seed && !history.length) history.push({ role: 'user', content: asst.seed });
+  const deskCtx = buildDeskContext(desk, {
+    loreBudget: 6000,
+    recentText: history.slice(-3).map((m) => m.content).join('\n'),
+    enabled: settings.tools,
+  });
+  const systemPrompt = [settings.systemPrompt, chat.summary ? `[РАНЕЕ В ИСТОРИИ]\n${chat.summary}` : '', deskCtx.text].filter((x) => x && x.trim()).join('\n\n');
+
+  const built = buildPayload(history, {
+    systemPrompt,
+    maxContext: Number(settings.maxContext) || 64000,
+    reserveOutput: Number(settings.maxTokens) || 4096,
+    autoTrim: settings.autoTrim !== false,
+  });
+
+  if (built.dropped > 0 && !trimWarned.has(chat.id)) {
+    trimWarned.add(chat.id);
+    toast(`Окно контекста: первые ${built.dropped} сообщений не отправлены (история сохранена)`, 5200);
+  }
+
+  const smoothOn = settings.smoothOutput === true;
+  const smoothSpeed = Number(settings.smoothSpeed) || 80;
+  let shown = 0;
+  let revealRaf = 0;
+  let flushFast = false;
+  let revealResolve = null;
+  let lastTick = performance.now();
+
+  const revealDone = smoothOn ? new Promise((res) => { revealResolve = res; }) : null;
+
+  const paintRevealed = () => {
+    asst._display = (asst.content || '').slice(0, Math.floor(shown));
+    updateMessageNode(asst);
+  };
+
+  const revealTick = () => {
+    const now = performance.now();
+    const dt = Math.min(0.12, (now - lastTick) / 1000);
+    lastTick = now;
+    const len = (asst.content || '').length;
+    if (len > shown) {
+      const backlog = len - shown;
+      const rate = smoothSpeed * (1 + backlog / 600) * (flushFast ? 3 : 1);
+      shown = Math.min(len, shown + rate * dt);
+      paintRevealed();
+    }
+    if (flushFast && shown >= len) {
+      shown = len;
+      paintRevealed();
+      if (revealResolve) { revealResolve(); revealResolve = null; }
+      return;
+    }
+    revealRaf = requestAnimationFrame(revealTick);
+  };
+
+  if (smoothOn) {
+    asst._smooth = true;
+    lastTick = performance.now();
+    revealRaf = requestAnimationFrame(revealTick);
+  }
+
+  const model = activeModel();
+  const tools = /reasoner/i.test(model) ? [] : toolDefinitions(desk, { enabled: settings.tools });
+  const messages = built.messages.slice();
+  let lastPaint = 0;
+  let raf = 0;
+  let lastSave = 0;
+
+  const paint = () => {
+    raf = 0;
+    const now = Date.now();
+    if (now - lastPaint < 60) return;
+    lastPaint = now;
+    updateMessageNode(asst);
+  };
+  const schedulePaint = () => {
+    if (!raf) raf = requestAnimationFrame(paint);
+    const now = Date.now();
+    if (now - lastSave > 2000) {
+      lastSave = now;
+      saveChat(chat);
+    }
+  };
+
+  try {
+    for (let round = 0; round < 4; round++) {
+      const res = await streamChat(
+        {
+          baseUrl: settings.baseUrl,
+          apiKey: settings.apiKey,
+          model,
+          messages,
+          temperature: /reasoner/i.test(model) ? undefined : settings.temperature,
+          maxTokens: Number(settings.maxTokens) || 4096,
+          tools,
+        },
+        (d) => {
+          if (d.reasoning) {
+            asst.reasoning += d.reasoning;
+            if (!asst.reasoningMs) asst.reasoningMs = Date.now() - asst.startedAt;
+          }
+          if (d.content) asst.content += d.content;
+          asst.pending = true;
+          if (!smoothOn) schedulePaint();
+        },
+        abort.signal
+      );
+
+      if (!tools.length || !res.toolCalls?.length) break;
+
+      messages.push({ role: 'assistant', content: res.content || '', tool_calls: res.toolCalls });
+      asst.events = Array.isArray(asst.events) ? asst.events : [];
+      for (const tc of res.toolCalls) {
+        const evName = tc.function?.name || tc.name;
+        const evArgs = safeParseArgs(tc.function?.arguments ?? tc.arguments);
+        const out = execToolCall(tc, chat, desk);
+        const ev = { id: uid(), name: evName, args: evArgs, out, ts: Date.now(), at: (asst.content || '').length, visible: false };
+        const slot = asst.events.filter((x) => x.visible === false).length;
+        asst.events.push(ev);
+        setTimeout(() => {
+          ev.visible = true;
+          const c = currentChat();
+          if (c && c.id === chat.id) updateMessageNode(asst);
+        }, 320 + slot * 420);
+        messages.push({
+          role: 'tool',
+          tool_call_id: tc.id || `call_${round}_${Math.random().toString(36).slice(2, 7)}`,
+          content: JSON.stringify(out),
+        });
+      }
+      saveChat(chat);
+      renderMessages();
+    }
+
+    if (!asst.content && !asst.reasoning) {
+      asst.error = 'Модель вернула пустой ответ.';
+      asst.errorHint = 'Попробуйте переформулировать запрос или сменить модель в настройках.';
+    }
+  } catch (e) {
+    if (e.name === 'AbortError') {
+      asst.stopped = true;
+      if (!asst.content) asst.content = 'Ответ остановлен.';
+    } else {
+      asst.error = e.message || 'Неизвестная ошибка';
+      asst.errorHint = e.hint || '';
+    }
+  } finally {
+    if (smoothOn) {
+      flushFast = true;
+      if (shown < (asst.content || '').length) {
+        await Promise.race([revealDone, new Promise((r) => setTimeout(r, 2500))]);
+      }
+      cancelAnimationFrame(revealRaf);
+      asst._display = undefined;
+      asst._smooth = false;
+    }
+    asst.pending = false;
+    asst.ms = asst.ms || Date.now() - asst.startedAt;
+    if (!asst.versions || !asst.versions.length) {
+      asst.versions = [{ content: asst.content, reasoning: asst.reasoning || '', desk: cloneDesk(chat.desk) }];
+      asst.vIndex = 0;
+    }
+    busy = false;
+    abort = null;
+    chat.updatedAt = Date.now();
+    try {
+      const inTok = estimateTokens([settings.systemPrompt || '', ...messages.map((m) => m.content || '')].join('\n'));
+      const outTok = estimateTokens(asst.content || '') + estimateTokens(asst.reasoning || '');
+      chat.usage = chat.usage || { in: 0, out: 0 };
+      chat.usage.in += inTok;
+      chat.usage.out += outTok;
+    } catch { /* ignore */ }
+    saveChat(chat);
+    updateMessageNode(asst);
+    renderChatList();
+    updateSendState();
+    maybeSummarize(chat);
+  }
+}
+
+function stopStreaming() {
+  if (abort) abort.abort();
+}
+
+function deskConfigOf(d) {
+  if (!d) return null;
+  return {
+    perms: cloneDesk(d.perms),
+    hud: cloneDesk(d.hud),
+    synergy: cloneDesk(d.synergy),
+    mode: d.mode,
+    relView: d.relView,
+    relLabels: d.relLabels,
+    loreOn: d.lore?.on,
+    characterEnabled: d.characterEnabled,
+    map: {
+      enabled: d.map?.enabled, view: d.map?.view, move: d.map?.move,
+      labels: d.map?.labels, cam: cloneDesk(d.map?.cam),
+    },
+    inventory: {
+      enabled: d.inventory?.enabled,
+      slotsEnabled: d.inventory?.slotsEnabled,
+      money: { enabled: d.inventory?.money?.enabled, name: d.inventory?.money?.name },
+      weight: { enabled: d.inventory?.weight?.enabled, limit: d.inventory?.weight?.limit },
+      tagColors: cloneDesk(d.inventory?.tagColors),
+    },
+    world: { enabled: d.world?.enabled },
+    rng: {
+      crit: d.rng?.crit, critSides: d.rng?.critSides, critValue: d.rng?.critValue,
+      sides: d.rng?.sides, count: d.rng?.count,
+    },
+    assistant: {
+      apiKey: d.assistant?.apiKey, useMainKey: d.assistant?.useMainKey, model: d.assistant?.model,
+      prompt: d.assistant?.prompt, seeHistory: d.assistant?.seeHistory, historyLimit: d.assistant?.historyLimit,
+      perms: cloneDesk(d.assistant?.perms), configured: d.assistant?.configured,
+    },
+    concealEnabled: d.concealEnabled,
+  };
+}
+
+function applyDeskConfig(d, cfg) {
+  if (!d || !cfg) return d;
+  if (cfg.perms) d.perms = { ...d.perms, ...cfg.perms };
+  if (cfg.hud) d.hud = { ...d.hud, ...cfg.hud };
+  if (cfg.synergy) d.synergy = { ...d.synergy, ...cfg.synergy };
+  if (cfg.mode) d.mode = cfg.mode;
+  if (cfg.relView) d.relView = cfg.relView;
+  if (cfg.relLabels !== undefined) d.relLabels = cfg.relLabels;
+  if (cfg.loreOn !== undefined) d.lore.on = cfg.loreOn;
+  if (cfg.characterEnabled !== undefined) d.characterEnabled = cfg.characterEnabled;
+  if (cfg.map) d.map = { ...d.map, ...cfg.map, cam: cfg.map.cam || d.map.cam };
+  if (cfg.inventory) {
+    d.inventory = {
+      ...d.inventory,
+      enabled: cfg.inventory.enabled,
+      slotsEnabled: cfg.inventory.slotsEnabled,
+      money: { ...d.inventory.money, ...cfg.inventory.money },
+      weight: { ...d.inventory.weight, ...cfg.inventory.weight },
+      tagColors: cfg.inventory.tagColors || d.inventory.tagColors,
+    };
+  }
+  if (cfg.world) d.world = { ...d.world, enabled: cfg.world.enabled };
+  if (cfg.rng) d.rng = { ...d.rng, ...cfg.rng };
+  if (cfg.assistant) d.assistant = { ...d.assistant, ...cfg.assistant, messages: d.assistant.messages };
+  if (cfg.concealEnabled !== undefined) d.concealEnabled = cfg.concealEnabled;
+  return d;
+}
+
+function restoreDeskForGeneration(chat, snapshot, helperMessages) {
+  const cfg = deskConfigOf(chat.desk);
+  chat.desk = cloneDesk(snapshot);
+  applyDeskConfig(chat.desk, cfg);
+  if (helperMessages) chat.desk.assistant.messages = cloneDesk(helperMessages);
+  saveChat(chat);
+}
+
+async function regenerate(asstId) {
+  if (busy) return;
+  const chat = currentChat();
+  if (!chat) return;
+  const idx = chat.messages.findIndex((m) => m.id === asstId);
+  if (idx < 0) return;
+  const msg = chat.messages[idx];
+  if (msg.pending) return;
+
+  snapshotChat(chat, 'регенерация');
+  if (idx < chat.messages.length - 1) chat.messages = chat.messages.slice(0, idx + 1);
+
+  if (!Array.isArray(msg.versions) || !msg.versions.length) {
+    msg.versions = [{ content: msg.content || '', reasoning: msg.reasoning || '' }];
+    msg.vIndex = 0;
+  }
+
+  msg.events = [];
+  if (msg.deskBase) {
+    restoreDeskForGeneration(chat, msg.deskBase, chat.desk?.assistant?.messages);
+  }
+  const prev = msg.content;
+  msg.content = '';
+  msg.reasoning = '';
+  msg.pending = true;
+  msg.error = null;
+  msg.startedAt = Date.now();
+  chat.updatedAt = Date.now();
+  renderAll();
+  scrollToBottom(true);
+
+  await runCompletion(chat, msg);
+
+  if (msg.error) {
+    msg.content = prev;
+    msg.reasoning = msg.versions[msg.vIndex]?.reasoning || '';
+    msg.error = null;
+  } else {
+    msg.versions.push({ content: msg.content, reasoning: msg.reasoning || '', desk: cloneDesk(chat.desk) });
+    msg.vIndex = msg.versions.length - 1;
+  }
+  msg.pending = false;
+  saveChat(chat);
+  renderAll();
+  updateUndoState();
+  toast('Ответов: ' + msg.versions.length);
+}
+
+function switchVersion(id, dir) {
+  const chat = currentChat();
+  const msg = chat.messages.find((m) => m.id === id);
+  if (!msg || !msg.versions || msg.versions.length < 2) return;
+  const n = msg.versions.length;
+  msg.vIndex = ((msg.vIndex || 0) + dir + n) % n;
+  msg.content = msg.versions[msg.vIndex].content;
+  msg.reasoning = msg.versions[msg.vIndex].reasoning || '';
+  const vDesk = msg.versions[msg.vIndex].desk;
+  if (vDesk) restoreDeskForGeneration(chat, vDesk, chat.desk?.assistant?.messages);
+  msg.updatedAt = Date.now();
+  chat.updatedAt = Date.now();
+  saveChat(chat);
+  renderAll();
+}
+
+function continueStory() {
+  const chat = currentChat();
+  if (!chat || busy) return;
+  const last = [...chat.messages].reverse().find((m) => m.role === 'assistant' && m.content);
+  if (!last) {
+    toast('Продолжать пока нечего');
+    return;
+  }
+  sendMessage('Продолжи ровно с того места, где ты остановился. Не повторяй уже написанное, не начинай заново, не подводи итог.');
+}
+
+async function deleteChat(id) {
+  const c = chats.find((x) => x.id === id);
+  if (!c) return;
+  chats = chats.filter((x) => x.id !== id);
+  if (currentId === id) {
+    currentId = chats[0]?.id || null;
+    el.input.value = currentChat()?.draft || '';
+  }
+  await removeChat(c, chats);
+  saveCurrent(currentId);
+  renderAll();
+  toast('Чат удалён');
+}
+
+/* ============================== авторский стол ============================== */
+
+let deskView = 'grid';
+let deskRaf = 0;
+let asstAbort = null;
+let asstCfgDraft = null;
+
+const elDesk = () => $('#desk');
+const elDeskBody = () => $('#deskBody');
+
+const DESK_TITLES = {
+  grid: 'Авторский стол',
+  notebook: 'Блокнот',
+  notes: 'Записки автора',
+  lore: 'Лорбук',
+  inv: 'Инвентарь',
+  dice: 'Кубики',
+  character: 'Персонаж',
+  map: 'Карта мира',
+  quests: 'Квесты',
+  world: 'Мир',
+  cfg: 'Настройки стола',
+  assistant: 'ИИ-помощник',
+};
+
+function deskOf(chat = currentChat()) {
+  const d = deskOfRaw(chat);
+  if (d) {
+    d.concealEnabled = !!settings.conceal;
+    if (!settings.conceal) d.mode = 'edit';
+  }
+  return d;
+}
+
+function deskOfRaw(chat = currentChat()) {
+  if (!chat) return null;
+  if (!chat.desk) {
+    chat.desk = defaultDesk();
+    saveChat(chat);
+  }
+  return chat.desk;
+}
+
+function recentTextForLore() {
+  const chat = currentChat();
+  if (!chat) return '';
+  return chat.messages.slice(-3).map((m) => m.content || '').join('\n');
+}
+
+function openModeSheet() {
+  const chat = currentChat();
+  const desk = deskOf(chat);
+  if (!desk) return;
+  const mode = desk.mode === 'immersion' ? 'immersion' : 'edit';
+  const toolNames = window.__dcTools ? window.__dcTools() : [];
+  const concealTools = toolNames.filter((n) => n === 'hide_entity' || n === 'reveal_entity');
+  openSheetHtml('Режим стола',
+    '<div class="mode-sheet">'
+    + '<div class="seg" role="group">'
+    + '<button id="modeEdit" aria-pressed="' + (mode === 'edit') + '">Редактирование</button>'
+    + '<button id="modeImm" aria-pressed="' + (mode === 'immersion') + '">Погружение</button>'
+    + '</div>'
+    + '<p class="tool-hint">В погружении скрытые локации, персонажи и связи не видны, прямые правки запрещены — только через модель. В редактировании видно и можно всё.</p>'
+    + '<p class="tool-hint">Инструменты скрытия у модели: ' + (concealTools.length ? '<b class="ok-text">доступны</b>' : '<b class="warn-text">выключены</b>') + '</p>'
+    + '<label class="check"><input type="checkbox" id="modeConceal"' + (settings.conceal ? ' checked' : '') + '><span>Система скрытия включена</span></label>'
+    + '<p class="tool-hint">Если инструментов нет: проверьте, что «Система скрытия» включена и выбрана модель deepseek-chat (у reasoner инструменты отключены).</p>'
+    + '</div>');
+
+  document.getElementById('modeEdit')?.addEventListener('click', () => { desk.mode = 'edit'; saveChat(chat); closeEditor(); renderDesk(); renderAll(); });
+  document.getElementById('modeImm')?.addEventListener('click', () => { desk.mode = 'immersion'; saveChat(chat); closeEditor(); renderDesk(); renderAll(); });
+  document.getElementById('modeConceal')?.addEventListener('change', (e) => {
+    settings = { ...settings, conceal: e.target.checked };
+    saveSettings(settings);
+    closeEditor();
+    renderDesk();
+    renderAll();
+    toast(e.target.checked ? 'Система скрытия включена' : 'Система скрытия выключена');
+  });
+}
+
+function withViewTransition(fn) {
+  if (settings.ui?.viewTransitions === false || !document.startViewTransition) return fn();
+  try { document.startViewTransition(fn); } catch { fn(); }
+}
+
+function openDesk(tool = 'grid') {
+  if (!currentChat()) createChat();
+  deskView = tool;
+  elDesk().hidden = false;
+  elDesk().classList.remove('dragging');
+  elDesk().style.removeProperty('transform');
+  requestAnimationFrame(() => elDesk().classList.add('open'));
+  renderDesk();
+}
+
+function closeDesk() {
+  const d = elDesk();
+  d.classList.remove('open');
+  d.classList.remove('dragging');
+  d.style.removeProperty('transform');
+  deskView = 'grid';
+  setTimeout(() => {
+    if (!d.classList.contains('open')) d.hidden = true;
+  }, 280);
+}
+
+function deskBack() {
+  if (deskView !== 'grid') {
+    deskView = 'grid';
+    renderDesk();
+  } else {
+    closeDesk();
+  }
+}
+
+function scrollDeskBottom() {
+  const b = elDeskBody();
+  if (b) b.scrollTop = b.scrollHeight;
+}
+
+function renderDesk() {
+  const chat = currentChat() || ensureDeskChat();
+  const desk = deskOf(chat);
+  if (!desk) return;
+
+  $('#deskTitle').textContent = DESK_TITLES[deskView] || 'Авторский стол';
+  $('#deskSub').innerHTML = `<span>${escapeHtml(chat?.title || '')}</span>`;
+
+  const body = elDeskBody();
+  const top = body.scrollTop;
+  switch (deskView) {
+    case 'notebook': body.innerHTML = cardsToolHtml(desk, 'notebook'); break;
+    case 'notes': body.innerHTML = cardsToolHtml(desk, 'notes'); break;
+    case 'lore': body.innerHTML = loreHtml(desk); break;
+    case 'inv': body.innerHTML = invToolHtml(desk, escapeHtml, tagChips, settings.ui); break;
+    case 'dice': body.innerHTML = diceHtml(desk); break;
+    case 'character': body.innerHTML = characterHtml(desk); break;
+    case 'map': body.innerHTML = mapHtml(desk); break;
+    case 'quests': body.innerHTML = questsHtml(desk); break;
+    case 'world': body.innerHTML = worldHtml(desk); break;
+    case 'cfg': body.innerHTML = deskCfgHtml(desk); break;
+    case 'journal': body.innerHTML = journalHtml(desk); break;
+    case 'assistant': body.innerHTML = assistantHtml(desk); break;
+    default: body.innerHTML = gridHtml(desk);
+  }
+  body.classList.toggle('immersion', !!(settings.conceal && desk.mode === 'immersion'));
+  elDesk().dataset.mode = settings.conceal ? desk.mode : '';
+  const modeBtn = document.getElementById('btnMode');
+  if (modeBtn) {
+    modeBtn.hidden = !settings.conceal;
+    modeBtn.textContent = desk.mode === 'immersion' ? '🙈' : '👁';
+    modeBtn.title = desk.mode === 'immersion' ? 'Погружение — нажмите для редактирования' : 'Редактирование — нажмите для погружения';
+  }
+  if (deskView === 'assistant') scrollDeskBottom();
+  else body.scrollTop = top;
+  applyLocationTint();
+}
+
+/* ------------------------------- сетка ------------------------------- */
+
+const TILE_AREA = {
+  add_lore: 'lore', lore_delete: 'lore',
+  add_note: 'notes', note_delete: 'notes',
+  inv_change: 'inv', inv_delete: 'inv', money_change: 'inv', add_slot: 'inv', weight_limit: 'inv',
+  add_location: 'map', link_locations: 'map', move_to: 'map', location_delete: 'map',
+  character_add: 'character', character_update: 'character', character_delete: 'character', relation_delete: 'character',
+  quest_add: 'quests', quest_delete: 'quests', quest_done: 'quests',
+  world_set: 'world',
+  roll_dice: 'dice', pick_random: 'dice',
+};
+
+function tileBadges(desk, id) {
+  if (settings.ui?.badges === false) return '';
+  const out = [];
+  const pend = (desk.pending || []).filter((p) => TILE_AREA[p.kind] === id).length;
+  if (pend) out.push('<span class="tile-badge warn">' + pend + '</span>');
+
+  if (id === 'inv' && desk.inventory.enabled && desk.inventory.weight.enabled) {
+    const active = (desk.characters || []).find((c) => c.id === desk.activeCharacter);
+    const scope = desk.synergy?.charInventory
+      ? desk.inventory.items.filter((i) => (i.owner || '') === (active?.id || ''))
+      : desk.inventory.items;
+    const total = scope.reduce((a, i) => a + (Number(i.weight) || 0) * (Number(i.qty) || 1), 0);
+    const limit = (desk.synergy?.charInventory && active?.weightLimit) ? active.weightLimit : desk.inventory.weight.limit;
+    if (total > limit) out.push('<span class="tile-badge danger">перегруз</span>');
+  }
+
+  if (settings.conceal && desk.mode === 'edit') {
+    const hidden = id === 'map'
+      ? (desk.map.nodes || []).filter((n) => n.hidden).length
+      : id === 'character'
+        ? (desk.characters || []).filter((c) => c.hidden).length
+        : 0;
+    if (hidden) out.push('<span class="tile-badge muted">скрыто ' + hidden + '</span>');
+  }
+  return out.join('');
+}
+
+function gridHtml(desk) {
+  const ctx = buildDeskContext(desk, { recentText: recentTextForLore() });
+  const maxCtx = Number(settings.maxContext) || 64000;
+  const warn = ctx.tokens > maxCtx * 0.4;
+  const as = desk.assistant;
+  const asOn = assistantEnabled(desk, settings);
+  const activeChar = (desk.characters || []).find((c) => c.id === desk.activeCharacter) || (desk.characters || [])[0];
+  const here = (desk.map.nodes || []).find((n) => n.id === desk.map.current);
+  const lastLore = (desk.lore.entries || [])[0];
+  const doneQuests = (desk.quests || []).filter((q) => q.done).length;
+
+  const all = [
+    { t: 'lore', icon: '📚', name: 'Лорбук', sub: lastLore ? lastLore.name : `${desk.lore.entries.length} записей` },
+    { t: 'character', icon: '🧝', name: 'Персонажи', sub: activeChar ? `${desk.characters.length} · ${activeChar.name || 'без имени'}` : 'не заданы' },
+    { t: 'notes', icon: '🗒️', name: 'Записки', sub: `${desk.notes.length} · ИИ видит` },
+    { t: 'map', icon: '🗺️', name: 'Карта мира', sub: here ? `сейчас: ${here.name}` : (desk.map.nodes.length ? `${desk.map.nodes.length} локаций` : 'пусто') },
+    { t: 'quests', icon: '🎯', name: 'Квесты', sub: `${desk.quests.filter((q) => !q.done).length} активных${doneQuests ? ' · ' + doneQuests + ' готово' : ''}` },
+    { t: 'world', icon: '🌍', name: 'Мир', sub: [desk.world.date, here?.time || desk.world.time, here?.weather || desk.world.weather].filter(Boolean).join(' · ') || 'время не задано' },
+    { t: 'inv', icon: '🎒', name: 'Инвентарь', sub: desk.inventory.enabled ? `${desk.inventory.items.length} предметов` : 'выключен' },
+    { t: 'dice', icon: '🎲', name: 'Кубики', sub: desk.rng.log[0] ? desk.rng.log[0].detail : 'журнал пуст' },
+    { t: 'notebook', icon: '📓', name: 'Блокнот', sub: `${desk.notebook.length} записей · ИИ не видит` },
+    { t: 'assistant', icon: '💬', name: 'ИИ-помощник', sub: asOn ? `${as.messages.length} сообщений` : 'не настроен' },
+    { t: 'cfg', icon: '⚙️', name: 'Настройки стола', sub: 'инструменты и анимации' },
+  ];
+
+  const sections = [
+    { title: 'История', ids: ['lore', 'character', 'notes'] },
+    { title: 'Мир', ids: ['map', 'quests', 'world'] },
+    { title: 'Имущество', ids: ['inv'] },
+    { title: 'Инструменты', ids: ['dice', 'notebook', 'assistant', 'cfg'] },
+  ];
+
+  const tileHtml = (x) => `<button class="tile${x.t === 'inv' && !desk.inventory.enabled ? ' off' : ''}${x.t === 'assistant' && !asOn ? ' off' : ''}" data-a="tool" data-v="${x.t}">
+      <span class="tile-icon">${x.icon}</span>
+      <span class="tile-name">${x.name}</span>
+      <span class="tile-sub"${settings.ui?.previews === false ? ' hidden' : ''}>${escapeHtml(x.sub)}</span>
+      ${tileBadges(desk, x.t)}
+    </button>`;
+
+  const useSections = settings.ui?.deskSections !== false;
+  if (!useSections) {
+    const tiles = all.filter((x) => x.t === 'cfg' || toolVisible(x.t));
+    return '<div class="desk-grid">' + tiles.map(tileHtml).join('') + '</div>';
+  }
+
+  const blocks = sections.map((sec) => {
+    const tiles = sec.ids.map((id) => all.find((x) => x.t === id)).filter((x) => x && (x.t === 'cfg' || toolVisible(x.t)));
+    if (!tiles.length) return '';
+    return '<section class="grid-section"><h4 class="grid-title">' + sec.title + '</h4><div class="grid-tiles">' + tiles.map(tileHtml).join('') + '</div></section>';
+  }).join('');
+
+  return '<div class="desk-grid">' + blocks
+    + (warn ? '<p class="grid-warn">Контекст стола занимает ~' + Math.round(ctx.tokens / maxCtx * 100) + '% окна — часть может не попасть в запрос.</p>' : '')
+    + '</div>';
+}
+
+function cardsToolHtml(desk, kind) {
+  const items = desk[kind] || [];
+  const isNote = kind === 'notes';
+
+  const list = items.length
+    ? `<div class="list">${items.map((it) => `
+      <div class="card">
+        <div class="card-main">
+          <div class="card-title">${it.pinned ? '<span class="pin">📌</span>' : ''}${escapeHtml(it.title || 'Без названия')}</div>
+          <div class="card-text">${escapeHtml(it.text || '')}</div>
+        </div>
+        <div class="card-actions">
+          <button class="icon-btn small" data-a="pin" data-kind="${kind}" data-id="${it.id}" aria-label="Закрепить">📌</button>
+          <button class="icon-btn small" data-a="edit" data-kind="${kind}" data-id="${it.id}" aria-label="Изменить">✎</button>
+          <button class="icon-btn small" data-a="del" data-kind="${kind}" data-id="${it.id}" aria-label="Удалить">🗑</button>
+        </div>
+      </div>`).join('')}</div>`
+    : '<div class="empty">Пока пусто.</div>';
+
+  return `<div class="tool">
+    <p class="tool-hint">${isNote
+      ? 'Записки уходят в контекст модели: пожелания к стилю, сюжетные планы, «не убивай этого персонажа».'
+      : 'Личный блокнот. Не отправляется ни модели, ни помощнику — только вам.'}</p>
+    ${isNote ? `<p class="tool-hint">Права модели: <span class="seg"><button data-a="perm" data-area="notes" data-v="manual" aria-pressed="${desk.perms.notes === 'manual'}">вручную</button><button data-a="perm" data-area="notes" data-v="ask" aria-pressed="${desk.perms.notes === 'ask'}">спрашивать</button><button data-a="perm" data-area="notes" data-v="auto" aria-pressed="${desk.perms.notes === 'auto'}">свободно</button></span></p>` : ''}
+    <div class="tool-bar"><button class="btn primary" data-a="new" data-kind="${kind}" style="flex:0 0 auto;min-width:150px">＋ Добавить</button></div>
+    ${list}
+  </div>`;
+}
+
+/* -------------------------------- лорбук -------------------------------- */
+
+function loreHtml(desk) {
+  const lore = desk.lore;
+  const entries = lore.entries;
+
+  const list = entries.length
+    ? `<div class="list">${entries.map((e) => {
+      const meta = [e.category, e.tags, e.hidden ? 'скрыто из контекста' : ''].filter(Boolean).join(' · ');
+      return `<div class="card">
+        <div class="card-main">
+          <div class="card-title">${e.pinned ? '<span class="pin">📌</span>' : ''}${escapeHtml(e.name || 'Без названия')}</div>
+          <div class="card-text">${escapeHtml(e.text || '')}</div>
+          ${meta ? `<div class="card-meta">${escapeHtml(meta)}</div>` : ''}
+        </div>
+        <div class="card-actions">
+          <button class="icon-btn small" data-a="pin" data-kind="lore" data-id="${e.id}" aria-label="Закрепить">📌</button>
+          <button class="icon-btn small" data-a="edit" data-kind="lore" data-id="${e.id}" aria-label="Изменить">✎</button>
+          <button class="icon-btn small" data-a="del" data-kind="lore" data-id="${e.id}" aria-label="Удалить">🗑</button>
+        </div>
+      </div>`;
+    }).join('')}</div>`
+    : '<div class="empty">Пусто. Добавьте персонажей, места, правила мира — модель будет держать канон.</div>';
+
+  return `<div class="tool">
+    <div class="tool-bar">
+      <div class="seg" role="group" aria-label="Режим записей">
+        <button data-a="loremode" data-v="simple" aria-pressed="${lore.mode !== 'advanced'}">Простой</button>
+        <button data-a="loremode" data-v="advanced" aria-pressed="${lore.mode === 'advanced'}">Подробный</button>
+      </div>
+      <div class="spacer-v"></div>
+      <button class="btn primary" data-a="new" data-kind="lore" style="flex:0 0 auto;min-width:120px">＋ Запись</button>
+    </div>
+    <p class="tool-hint">Права модели:
+      <span class="seg" style="margin-left:4px">
+        <button data-a="perm" data-area="lore" data-v="manual" aria-pressed="${desk.perms.lore === 'manual'}">вручную</button>
+        <button data-a="perm" data-area="lore" data-v="ask" aria-pressed="${desk.perms.lore === 'ask'}">спрашивать</button>
+        <button data-a="perm" data-area="lore" data-v="auto" aria-pressed="${desk.perms.lore === 'auto'}">свободно</button>
+      </span>
+    </p>
+    ${list}
+    <button class="mini-btn" data-a="journal">Журнал правок (${desk.journal.length})</button>
+  </div>`;
+}
+
+/* ------------------------------- инвентарь ------------------------------- */
+
+/* --------------------------------- кубики --------------------------------- */
+
+function maybeCrit(desk, res) {
+  if (!res || !res.ok) return;
+  const crit = (desk.rng.crit) || { value: 20, sides: 20, style: 'flash' };
+  const parsed = parseDice(res.notation);
+  if (!parsed) return;
+  if (parsed.sides !== Number(crit.sides) || res.total !== Number(crit.value)) return;
+  const el = $('.dice-result');
+  if (el) {
+    el.classList.remove('crit-flash', 'crit-pulse', 'crit-shake');
+    void el.offsetWidth;
+    el.classList.add('crit-' + (crit.style || 'flash'));
+  }
+  if (navigator.vibrate && navigator.userActivation?.isActive) navigator.vibrate([20, 30, 20]);
+}
+
+function diceHtml(desk) {
+  const r = desk.rng;
+  const last = r.last;
+
+  const log = r.log.length
+    ? `<div class="list">${r.log.slice(0, 12).map((l) => `<div class="log-row"><span>${new Date(l.ts).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })}</span><b>${escapeHtml(l.detail)}</b></div>`).join('')}</div>`
+    : '<div class="empty">Журнал пуст.</div>';
+
+  return `<div class="tool">
+    <h3 class="tool-title">Кубики</h3>
+    <div class="dice-result">${last ? last.total : '—'}</div>
+    <div class="dice-detail">${last ? escapeHtml(last.detail) : 'нажмите «Бросить»'}</div>
+    ${(() => { const c = r.crit || { value: 20, sides: 20, style: 'flash' }; return `<div class="dice-row" style="align-items:flex-end">
+      <label>Эффект на<input id="critValue" type="number" value="${c.value}"></label>
+      <label>из d<input id="critSides" type="number" value="${c.sides}"></label>
+      <label>Стиль
+        <select id="critStyle">
+          <option value="flash"${c.style === 'flash' ? ' selected' : ''}>вспышка</option>
+          <option value="pulse"${c.style === 'pulse' ? ' selected' : ''}>пульс</option>
+          <option value="shake"${c.style === 'shake' ? ' selected' : ''}>тряска</option>
+        </select>
+      </label>
+    </div>`; })()}
+    <div class="tool-bar">
+      <input id="diceNotation" type="text" value="${escapeHtml(last?.notation || '1d20')}" placeholder="2d6+3" style="flex:1;min-width:110px">
+      <button class="btn primary" data-a="rolldice" style="flex:0 0 auto;min-width:110px">Бросить</button>
+    </div>
+    <div class="presets">
+      ${['d4', 'd6', 'd8', 'd10', 'd12', 'd20', 'd100', '2d6'].map((x) => `<button data-a="quickdice" data-v="${x}">${x}</button>`).join('')}
+    </div>
+    <div class="sep"></div>
+    <h3 class="tool-title">Генератор чисел</h3>
+    <div class="dice-row">
+      <label>Мин<input id="rngMin" type="number" value="${r.min}"></label>
+      <label>Макс<input id="rngMax" type="number" value="${r.max}"></label>
+      <label>Шаг<input id="rngStep" type="number" min="1" value="${r.step}"></label>
+    </div>
+    <div class="dice-row">
+      <label>Сколько<input id="rngCount" type="number" min="1" max="20" value="${r.count}"></label>
+      <label>Модиф.<input id="rngMod" type="number" value="${r.modifier}"></label>
+      <label>Режим
+        <select id="rngAdv">
+          <option value="none"${r.advantage === 'none' ? ' selected' : ''}>обычный</option>
+          <option value="high"${r.advantage === 'high' ? ' selected' : ''}>преимущество</option>
+          <option value="low"${r.advantage === 'low' ? ' selected' : ''}>помеха</option>
+        </select>
+      </label>
+    </div>
+    <button class="btn" data-a="rollnumber">Сгенерировать</button>
+    <div class="sep"></div>
+    <h3 class="tool-title">Случайный выбор</h3>
+    <textarea id="pickList" placeholder="По одному варианту в строке">${escapeHtml(r.pickList || '')}</textarea>
+    <button class="btn" data-a="pickrandom">Выбрать</button>
+    <div class="sep"></div>
+    <div class="tool-bar"><h3 class="tool-title" style="margin:0">Журнал</h3><div class="spacer-v"></div><button class="mini-btn" data-a="clearlog">Очистить</button></div>
+    ${log}
+  </div>`;
+}
+
+/* ------------------------------- помощник ------------------------------- */
+
+function assistantThreadHtml(desk) {
+  const as = desk.assistant;
+  if (!as.messages.length) {
+    return '<div class="empty">Помощник пока молчит. Спросите что-нибудь о сцене, персонажах или попросите варианты развития.</div>';
+  }
+  return `<div class="asst-thread">${as.messages.map((m) => {
+    if (m.role === 'user') {
+      return `<div class="asst-msg user">${escapeHtml(m.content)}</div>`;
+    }
+    const body = m.error
+      ? `<div class="err-card"><b>Ошибка</b>${escapeHtml(m.error)}</div>`
+      : m.pending && !m.content
+        ? '<div class="typing"><i></i><i></i><i></i></div>'
+        : renderMarkdown(m.content);
+    return `<div class="asst-msg ai${m.pending ? ' pending' : ''}" data-mid="${m.id}">${body}</div>`;
+  }).join('')}</div>`;
+}
+
+function assistantHtml(desk) {
+  const as = desk.assistant;
+  const on = assistantEnabled(desk, settings);
+
+  const header = `<div class="tool-bar">
+    <span class="hint">${on ? `Модель: ${escapeHtml(as.model || settings.model)}` : 'Не настроен'}</span>
+    <div class="spacer-v"></div>
+    <button class="mini-btn" data-a="asstcfg">Настройки</button>
+    ${as.messages.length ? '<button class="mini-btn" data-a="asstclear">Очистить</button>' : ''}
+  </div>`;
+
+  if (!on) {
+    return `<div class="tool">${header}
+      <div class="card"><div class="card-main">
+        <div class="card-title">Нужен отдельный ключ</div>
+        <div class="card-text">Помощник — вторая модель со своим промптом. Он видит материалы стола (кроме блокнота) и, по желанию, последние сообщения чата. Основная модель его ответов не видит.</div>
+      </div></div>
+      <button class="btn primary" data-a="asstcfg">Настроить помощника</button>
+    </div>`;
+  }
+
+  const custom = Array.isArray(as.customActions) ? as.customActions : [];
+  const chips = [...QUICK_ACTIONS, ...custom].map((q) => (
+    `<button data-a="qa" data-q="${escapeHtml(q.prompt)}">${escapeHtml(q.label)}</button>`
+  )).join('');
+
+  return `<div class="tool">
+    ${header}
+    ${assistantThreadHtml(desk)}
+    <div class="quick-row">${chips}<button data-a="qaadd">＋ своё</button></div>
+    <div class="asst-composer">
+      <textarea id="asstInput" rows="1" placeholder="Спросите помощника…"></textarea>
+      <button class="send-btn" data-a="asstsend" aria-label="Отправить">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+      </button>
+    </div>
+  </div>`;
+}
+
+/* -------------------------------- редактор -------------------------------- */
+
+function closeEditor() {
+  $('#deskEditor').hidden = true;
+}
+
+function openEditor({ title, fields, onSave }) {
+  $('#editorTitle').textContent = title;
+  const body = $('#editorBody');
+
+  body.innerHTML = fields.map((f) => {
+    if (f.type === 'textarea') {
+      return `<section class="field"><label>${escapeHtml(f.label)}</label><textarea data-k="${f.key}" rows="${f.rows || 5}" placeholder="${escapeHtml(f.placeholder || '')}">${escapeHtml(f.value ?? '')}</textarea></section>`;
+    }
+    if (f.type === 'select') {
+      return `<section class="field"><label>${escapeHtml(f.label)}</label><select data-k="${f.key}">${f.options.map((o) => `<option value="${escapeHtml(o)}"${o === f.value ? ' selected' : ''}>${escapeHtml(o)}</option>`).join('')}</select></section>`;
+    }
+    if (f.type === 'checkbox') {
+      return `<label class="check"><input type="checkbox" data-k="${f.key}"${f.value ? ' checked' : ''}><span>${escapeHtml(f.label)}</span></label>`;
+    }
+    if (f.type === 'password') {
+      return `<section class="field"><label>${escapeHtml(f.label)}</label><input type="password" data-k="${f.key}" value="${escapeHtml(f.value ?? '')}" placeholder="${escapeHtml(f.placeholder || '')}" autocomplete="off" spellcheck="false"></section>`;
+    }
+    if (f.type === 'number') {
+      return `<section class="field"><label>${escapeHtml(f.label)}</label><input type="number" data-k="${f.key}" value="${escapeHtml(String(f.value ?? ''))}" min="${f.min ?? ''}" max="${f.max ?? ''}" step="${f.step ?? ''}"></section>`;
+    }
+    return `<section class="field"><label>${escapeHtml(f.label)}</label><input type="text" data-k="${f.key}" value="${escapeHtml(f.value ?? '')}" placeholder="${escapeHtml(f.placeholder || '')}"></section>`;
+  }).join('') + '<div class="row-btns"><button class="btn primary" id="editorSave">Сохранить</button></div>';
+
+  $('#editorSave').onclick = () => {
+    const values = {};
+    $$('[data-k]', body).forEach((n) => {
+      values[n.dataset.k] = n.type === 'checkbox' ? n.checked : n.type === 'number' ? Number(n.value) : n.value;
+    });
+    onSave(values);
+    closeEditor();
+  };
+
+  $('#deskEditor').hidden = false;
+}
+
+function parseStats(text) {
+  return String(text || '')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const i = line.indexOf(':');
+      return i > 0
+        ? { k: line.slice(0, i).trim(), v: line.slice(i + 1).trim() }
+        : { k: line, v: '' };
+    });
+}
+
+function parseTagList(text) {
+  return String(text || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((part) => {
+      const i = part.lastIndexOf(':');
+      if (i > 0) {
+        const raw = part.slice(i + 1).trim();
+        if (/^#?[0-9a-f]{3,8}$/i.test(raw)) {
+          return { name: part.slice(0, i).trim(), color: raw.startsWith('#') ? raw : '#' + raw };
+        }
+      }
+      return { name: part, color: '' };
+    });
+}
+
+function tagText(item) {
+  return (item?.tags || []).map((t) => (typeof t === 'string' ? t : (t.color ? t.name + ':' + t.color : t.name))).join(', ');
+}
+
+function tagChips(item, escapeHtml) {
+  const tags = item?.tags || [];
+  if (!tags.length) return '';
+  return '<div class="tags">' + tags.map((t) => {
+    const name = typeof t === 'string' ? t : t.name;
+    const color = typeof t === 'string' ? '' : t.color;
+    return '<span class="tag"' + (color ? ' style="color:' + escapeHtml(color) + ';border-color:' + escapeHtml(color) + '"' : '') + '>' + escapeHtml(name) + '</span>';
+  }).join('') + '</div>';
+}
+
+function openEntryEditor(kind, id) {
+  const chat = currentChat();
+  const desk = deskOf(chat);
+  if (!desk) return;
+
+  const isLore = kind === 'lore';
+  const isInv = kind === 'inv';
+  const isNote = kind === 'notes';
+  const arr = isLore ? desk.lore.entries : isInv ? desk.inventory.items : desk[kind];
+  const item = arr.find((x) => x.id === id) || null;
+  const advanced = desk.lore.mode === 'advanced';
+
+  const fields = isLore
+    ? [
+      { key: 'name', label: 'Название', value: item?.name || '' },
+      ...(advanced ? [{ key: 'category', label: 'Категория', type: 'select', options: ['', ...LORE_CATEGORIES], value: item?.category || '' }] : []),
+      { key: 'text', label: 'Описание', type: 'textarea', rows: 6, value: item?.text || '' },
+      ...(advanced ? [
+        { key: 'tags', label: 'Теги через запятую', value: item?.tags || '' },
+        { key: 'hidden', label: 'Скрыть из контекста модели', type: 'checkbox', value: !!item?.hidden },
+      ] : []),
+    ]
+    : isInv
+      ? [
+        { key: 'name', label: 'Название', value: item?.name || '' },
+        { key: 'qty', label: 'Количество', type: 'number', min: 0, value: item?.qty ?? 1 },
+        { key: 'text', label: 'Описание', type: 'textarea', rows: 3, value: item?.text || '' },
+        {
+          key: 'stats',
+          label: 'ТТХ (по строке «ключ: значение»)',
+          type: 'textarea',
+          rows: 3,
+          placeholder: 'урон: 2d6\nредкость: редкий',
+          value: (item?.stats || []).map((s) => `${s.k}: ${s.v}`).join('\n'),
+        },
+        ...(desk.inventory.weight.enabled ? [{ key: 'weight', label: 'Вес за штуку, кг', type: 'number', step: '0.1', value: item?.weight ?? 0 }] : []),
+        ...(desk.inventory.slotsEnabled ? [{ key: 'slot', label: 'Слот', type: 'select', options: ['', ...(desk.inventory.slots || []).map((s) => s.name)], value: (desk.inventory.slots || []).find((s) => s.id === item?.slot)?.name || '' }] : []),
+        ...(desk.synergy?.charInventory ? [{ key: 'owner', label: 'Чей предмет', type: 'select', options: ['', ...(desk.characters || []).map((c) => c.name)], value: (desk.characters || []).find((c) => c.id === item?.owner)?.name || '' }] : []),
+        { key: 'tags', label: 'Теги через запятую (можно «тег:#ffcc00»)', type: 'text', value: (item?.tags || []).map((t) => (typeof t === 'string' ? t : (t.color ? t.name + ':' + t.color : t.name))).join(', ') },
+      ]
+      : [
+        { key: 'title', label: 'Заголовок', value: item?.title || '' },
+        { key: 'text', label: 'Текст', type: 'textarea', rows: 6, value: item?.text || '' },
+      ];
+
+  openEditor({
+    title: item ? 'Изменить' : isNote ? 'Новая записка' : isLore ? 'Новая запись' : 'Новый предмет',
+    fields,
+    onSave: (v) => {
+      if (item) {
+        if (isLore) { item.name = v.name || 'Без названия'; item.category = v.category || ''; item.tags = v.tags || ''; item.hidden = !!v.hidden; }
+        else if (isInv) {
+          item.name = v.name || 'Предмет';
+          item.qty = Number(v.qty) || 0;
+          item.weight = Number(v.weight) || 0;
+          item.stats = parseStats(v.stats);
+          item.tags = parseTagList(v.tags);
+          const slot = (desk.inventory.slots || []).find((s) => s.name === v.slot);
+          item.slot = slot ? slot.id : '';
+          item.owner = (desk.characters || []).find((c) => c.name === v.owner)?.id || '';
+        } else item.title = v.title || 'Без названия';
+        item.text = v.text || '';
+        item.updatedAt = Date.now();
+      } else {
+        if (isLore) desk.lore.entries.push({ id: uid(), name: v.name || 'Без названия', text: v.text || '', category: v.category || '', tags: v.tags || '', hidden: !!v.hidden, pinned: false, updatedAt: Date.now() });
+        else if (isInv) desk.inventory.items.push({
+          id: uid(), name: v.name || 'Предмет', qty: Number(v.qty) || 1, text: v.text || '',
+          weight: Number(v.weight) || 0, stats: parseStats(v.stats),
+          tags: parseTagList(v.tags),
+          owner: (desk.characters || []).find((c) => c.name === v.owner)?.id || '',
+          slot: (desk.inventory.slots || []).find((s) => s.name === v.slot)?.id || '',
+          updatedAt: Date.now(),
+        });
+        else desk[kind].push({ id: uid(), title: v.title || 'Без названия', text: v.text || '', pinned: false, updatedAt: Date.now() });
+      }
+      saveChat(chat);
+      renderDesk();
+    },
+  });
+}
+
+/* ------------------------------ журнал ------------------------------ */
+
+function openJournal() {
+  const desk = deskOf();
+  if (!desk) return;
+  const rows = desk.journal.length
+    ? `<div class="list">${desk.journal.map((j) => `
+      <div class="card">
+        <div class="card-main">
+          <div class="card-title">${escapeHtml(j.summary)}</div>
+          <div class="card-meta">${new Date(j.ts).toLocaleString('ru-RU')} · ${escapeHtml(j.area)}${j.undone ? ' · отменено' : ''}</div>
+        </div>
+        ${j.undone ? '' : `<button class="mini-btn" data-undo="${j.id}">Отменить</button>`}
+      </div>`).join('')}</div>`
+    : '<div class="empty">Пока никаких правок. Здесь появятся изменения лорбука и инвентаря — каждое можно отменить.</div>';
+
+  openSheetHtml('Журнал правок', rows);
+}
+
+function openSheetHtml(title, html) {
+  $('#editorTitle').textContent = title;
+  $('#editorBody').innerHTML = html;
+  $('#deskEditor').hidden = false;
+}
+
+/* ------------------------------ вызов инструментов ------------------------------ */
+
+function execToolCall(tc, chat, desk) {
+  const name = tc.function?.name || tc.name;
+  const args = safeParseArgs(tc.function?.arguments ?? tc.arguments);
+
+  const WRITE = ['add_lore', 'add_note', 'inv_change', 'money_change', 'add_slot', 'weight_limit', 'add_location', 'link_locations', 'move_to', 'character_add', 'character_update'];
+  if (!WRITE.includes(name)) {
+    const res = runToolCall(desk, name, args);
+    saveChat(chat);
+    return res;
+  }
+
+  const area = name === 'add_lore' ? 'lore'
+    : name === 'add_note' ? 'notes'
+    : ['add_location', 'link_locations', 'move_to'].includes(name) ? 'map'
+    : ['character_add', 'character_update'].includes(name) ? 'char'
+    : 'inv';
+
+  const mapMode = desk.map.move || 'ask';
+  if (name === 'move_to' && mapMode === 'manual') return { ok: false, error: 'Перемещение запрещено.' };
+  if (name === 'move_to' && mapMode === 'ask') {
+    const p = queuePending(desk, { kind: name, args });
+    saveChat(chat);
+    return { status: 'pending_confirmation', id: p.id, message: 'Перемещение ждёт подтверждения пользователя.' };
+  }
+
+  const mode = desk.perms[area] || 'ask';
+  if (mode === 'manual') return { ok: false, error: 'Пользователь запретил правки стола.' };
+
+  if (mode === 'ask') {
+    const p = queuePending(desk, { kind: name, args });
+    saveChat(chat);
+    return { status: 'pending_confirmation', id: p.id, message: 'Изменение ожидает подтверждения пользователя.' };
+  }
+
+  const snap = snapshotArea(desk, area);
+  const res = runToolCall(desk, name, args);
+  if (res.ok) pushJournal(desk, { area, summary: res.summary, snapshot: snap });
+  saveChat(chat);
+  return res;
+}
+
+function acceptPending(id) {
+  const chat = currentChat();
+  const desk = deskOf(chat);
+  const p = desk.pending.find((x) => x.id === id);
+  if (!p) return;
+  const area = p.kind === 'add_lore' ? 'lore'
+    : p.kind === 'add_note' ? 'notes'
+    : ['add_location', 'link_locations', 'move_to'].includes(p.kind) ? 'map'
+    : ['character_add', 'character_update'].includes(p.kind) ? 'char'
+    : 'inv';
+  const snap = snapshotArea(desk, area);
+  const res = runToolCall(desk, p.kind, p.args);
+  desk.pending = desk.pending.filter((x) => x.id !== id);
+  if (res.ok) pushJournal(desk, { area, summary: res.summary, snapshot: snap });
+  saveChat(chat);
+  renderAll();
+  renderDesk();
+  toast(res.ok ? 'Принято' : res.error || 'Не удалось');
+}
+
+function rejectPending(id) {
+  const chat = currentChat();
+  const desk = deskOf(chat);
+  desk.pending = desk.pending.filter((x) => x.id !== id);
+  saveChat(chat);
+  renderAll();
+  toast('Отклонено');
+}
+
+function undoJournalEntry(id) {
+  const chat = currentChat();
+  const desk = deskOf(chat);
+  const j = desk.journal.find((x) => x.id === id);
+  if (!j || j.undone) return;
+  restoreArea(desk, j.area, j.snapshot);
+  j.undone = true;
+  saveChat(chat);
+  renderDesk();
+  renderAll();
+  toast('Отменено');
+}
+
+/* ------------------------------- помощник ------------------------------- */
+
+function scheduleDeskPaint() {
+  if (deskRaf) return;
+  deskRaf = requestAnimationFrame(() => {
+    deskRaf = 0;
+    const as = deskOf()?.assistant;
+    const msg = as?.messages[as.messages.length - 1];
+    if (!msg) return;
+    const node = elDeskBody().querySelector(`[data-mid="${msg.id}"]`);
+    if (!node) return;
+    const md = node.querySelector('.md');
+    if (md) md.outerHTML = renderMarkdown(msg.content);
+    else node.innerHTML = renderMarkdown(msg.content);
+    scrollDeskBottom();
+  });
+}
+
+async function assistantSend(text) {
+  const chat = currentChat();
+  const desk = deskOf(chat);
+  if (!desk) return;
+  if (!assistantEnabled(desk, settings)) {
+    toast('Сначала настройте помощника');
+    openAssistantConfig();
+    return;
+  }
+  if (asstAbort) { toast('Дождитесь ответа'); return; }
+
+  const q = String(text || '').trim();
+  if (!q) return;
+
+  const as = desk.assistant;
+  as.messages.push({ id: uid(), role: 'user', content: q, ts: Date.now() });
+  const msg = { id: uid(), role: 'assistant', content: '', ts: Date.now(), pending: true };
+  as.messages.push(msg);
+  saveChat(chat);
+
+  const input = $('#asstInput');
+  if (input) input.value = '';
+  renderDesk();
+  scrollDeskBottom();
+
+  const built = buildAssistantPayload({ desk, settings, chatMessages: chat.messages, enabled: settings.tools });
+  const asTools = toolDefinitions(desk, { assistant: true, enabled: settings.tools });
+  const apiKey = as.useMainKey ? settings.apiKey : as.apiKey;
+  const baseUrl = as.baseUrl || settings.baseUrl;
+  const model = as.model || settings.model;
+
+  asstAbort = new AbortController();
+  try {
+    const msgs = built.messages.slice();
+    for (let round = 0; round < 3; round++) {
+      const res = await streamChat(
+        { baseUrl, apiKey, model, messages: msgs, temperature: 0.8, maxTokens: 2000, tools: asTools },
+        (d) => { if (d.content) { msg.content += d.content; scheduleDeskPaint(); } },
+        asstAbort.signal
+      );
+      if (!asTools.length || !res.toolCalls?.length) break;
+      msgs.push({ role: 'assistant', content: res.content || '', tool_calls: res.toolCalls });
+      for (const tc of res.toolCalls) {
+        const nm = tc.function?.name || tc.name;
+        const ar = safeParseArgs(tc.function?.arguments ?? tc.arguments);
+        const area = nm === 'add_lore' ? 'lore' : nm === 'add_note' ? 'notes'
+          : ['inv_change', 'money_change', 'add_slot', 'weight_limit'].includes(nm) ? 'inv'
+          : nm.startsWith('character') ? 'char' : 'map';
+        const mode = desk.assistant.perms?.[area] || 'manual';
+        let out;
+        if (mode === 'manual') out = { ok: false, error: 'Помощнику запрещено менять это.' };
+        else if (mode === 'ask') { const p = queuePending(desk, { kind: nm, args: ar }); out = { status: 'pending_confirmation', id: p.id }; }
+        else out = runToolCall(desk, nm, ar);
+        msgs.push({ role: 'tool', tool_call_id: tc.id || uid(), content: JSON.stringify(out) });
+        saveChat(chat);
+      }
+    }
+    if (!msg.content) msg.content = '_Пустой ответ._';
+  } catch (e) {
+    msg.error = e.name === 'AbortError' ? 'Остановлено' : (e.message || 'Ошибка');
+  } finally {
+    asstAbort = null;
+    msg.pending = false;
+    saveChat(chat);
+    if (deskView === 'assistant') renderDesk();
+    scrollDeskBottom();
+  }
+}
+
+function openAssistantConfig() {
+  const chat = currentChat();
+  const desk = deskOf(chat);
+  if (!desk) return;
+  const as = desk.assistant;
+
+  openEditor({
+    title: 'ИИ-помощник',
+    fields: [
+      { key: 'useMainKey', label: 'Использовать основной ключ и модель', type: 'checkbox', value: !!as.useMainKey },
+      { key: 'apiKey', label: 'Свой API-ключ (если не используется основной)', type: 'password', value: as.apiKey, placeholder: 'sk-…' },
+      { key: 'baseUrl', label: 'Свой базовый URL (необязательно)', value: as.baseUrl, placeholder: settings.baseUrl },
+      { key: 'model', label: 'Своя модель (необязательно)', value: as.model, placeholder: settings.model },
+      { key: 'prompt', label: 'Промпт помощника', type: 'textarea', rows: 6, value: as.prompt },
+      { key: 'seeHistory', label: 'Видит последние сообщения основного чата', type: 'checkbox', value: !!as.seeHistory },
+      { key: 'historyLimit', label: 'Сколько сообщений чата видит', type: 'number', min: 2, max: 200, value: as.historyLimit },
+      { key: 'permLore', label: 'Права помощника: лорбук', type: 'select', options: ['manual', 'ask', 'auto'], value: as.perms?.lore || 'manual' },
+      { key: 'permNotes', label: 'Права помощника: записки', type: 'select', options: ['manual', 'ask', 'auto'], value: as.perms?.notes || 'manual' },
+      { key: 'permInv', label: 'Права помощника: инвентарь', type: 'select', options: ['manual', 'ask', 'auto'], value: as.perms?.inv || 'manual' },
+      { key: 'permChar', label: 'Права помощника: персонажи', type: 'select', options: ['manual', 'ask', 'auto'], value: as.perms?.char || 'manual' },
+      { key: 'permMap', label: 'Права помощника: карта', type: 'select', options: ['manual', 'ask', 'auto'], value: as.perms?.map || 'manual' },
+      { key: 'permQuests', label: 'Права помощника: квесты', type: 'select', options: ['manual', 'ask', 'auto'], value: as.perms?.quests || 'manual' },
+      { key: 'permWorld', label: 'Права помощника: мир', type: 'select', options: ['manual', 'ask', 'auto'], value: as.perms?.world || 'manual' },
+    ],
+    onSave: (v) => {
+      as.useMainKey = !!v.useMainKey;
+      as.apiKey = (v.apiKey || '').trim();
+      as.baseUrl = (v.baseUrl || '').trim();
+      as.model = (v.model || '').trim();
+      as.prompt = v.prompt || ASSISTANT_PRESETS.coauthor;
+      as.seeHistory = !!v.seeHistory;
+      as.historyLimit = clamp(Number(v.historyLimit) || 20, 2, 200);
+      as.perms = {
+        lore: v.permLore || 'manual',
+        notes: v.permNotes || 'manual',
+        inv: v.permInv || 'manual',
+        char: v.permChar || 'manual',
+        map: v.permMap || 'manual',
+        quests: v.permQuests || 'manual',
+        world: v.permWorld || 'manual',
+      };
+      as.configured = as.useMainKey ? !!settings.apiKey : !!as.apiKey;
+      saveChat(chat);
+      renderDesk();
+      toast(as.configured ? 'Помощник настроен' : 'Нужен ключ или включите «основной ключ»');
+    },
+  });
+}
+
+function addCustomAction() {
+  const chat = currentChat();
+  const desk = deskOf(chat);
+  openEditor({
+    title: 'Своё быстрое действие',
+    fields: [
+      { key: 'label', label: 'Название на кнопке', value: '' },
+      { key: 'prompt', label: 'Что отправить помощнику', type: 'textarea', rows: 3, value: '' },
+    ],
+    onSave: (v) => {
+      if (!v.label || !v.prompt) return;
+      desk.assistant.customActions.push({ id: uid(), label: String(v.label).slice(0, 24), prompt: v.prompt });
+      saveChat(chat);
+      renderDesk();
+    },
+  });
+}
+
+/* ------------------------------ персонаж ------------------------------ */
+
+function toolVisible(id) {
+  return settings.tools?.[id] !== false;
+}
+
+function characterHtml(desk) {
+  const conceal = !!(settings.conceal && desk.mode === 'immersion');
+  const chars = (desk.characters || []).filter((c) => !conceal || !c.hidden);
+  const active = chars.find((c) => c.id === desk.activeCharacter) || chars[0] || null;
+
+  const list = chars.length
+    ? `<div class="list">${chars.map((c) => `
+      <div class="card char-card${c.id === active?.id ? ' active' : ''}" data-a="charswitch" data-id="${c.id}">
+        <span class="avatar"${c.color ? ` style="background:${escapeHtml(c.color)}"` : ''}>${escapeHtml(c.emoji || (c.name || '?').trim().charAt(0).toUpperCase())}</span>
+        <div class="card-main">
+          <div class="card-title">${c.id === active?.id ? '★ ' : ''}${escapeHtml(c.name || 'Без имени')}</div>
+          ${c.description ? `<div class="card-text">${escapeHtml(c.description)}</div>` : ''}
+          <div class="card-meta">${(() => {
+            const own = (desk.inventory.items || []).filter((i) => (i.owner || '') === c.id);
+            const w = own.reduce((a, i) => a + (Number(i.weight) || 0) * (Number(i.qty) || 1), 0);
+            const money = c.money ? `💰 ${c.money.amount} ` : '';
+            return money + (desk.inventory.enabled ? `🎒 ${own.length} · ⚖ ${w.toFixed(1)}${c.weightLimit ? '/' + c.weightLimit : ''}` : `${(c.abilities || []).length} способностей`);
+          })()}</div>
+        </div>
+        <div class="card-actions">
+          <button class="icon-btn small" data-a="charvis" data-id="${c.id}" aria-label="Скрыть/показать">${c.hidden ? '🙈' : '👁'}</button>
+          <button class="icon-btn small" data-a="charedit" data-id="${c.id}" aria-label="Изменить">✎</button>
+          <button class="icon-btn small" data-a="chardel" data-id="${c.id}" aria-label="Удалить">🗑</button>
+        </div>
+      </div>`).join('')}</div>`
+    : '<div class="empty">Персонажей пока нет. Добавьте героя — модель будет знать его имя, характер и способности.</div>';
+
+  const stats = active && (active.stats || []).length
+    ? `<div class="tags">${active.stats.map((s) => `<span class="tag">${escapeHtml(s.k)}: ${escapeHtml(s.v)}</span>`).join('')}</div>`
+    : '';
+
+  const abQ = String(desk.abQuery || '').toLowerCase();
+  const abList = active ? (active.abilities || []).filter((a) => !abQ || (a.name || '').toLowerCase().includes(abQ) || (a.text || '').toLowerCase().includes(abQ) || (a.tags || []).some((x) => String(x.name || x).toLowerCase().includes(abQ))) : [];
+  const abilities = active && abList.length
+    ? `<div class="list">${abList.map((a) => {
+      const meta = (a.stats || []).map((s) => `${escapeHtml(s.k)}: ${escapeHtml(s.v)}`).join(' · ');
+      return `<div class="card">
+        <div class="card-main">
+          <div class="card-title">${escapeHtml(a.name)}</div>
+          ${a.text ? `<div class="card-text">${escapeHtml(a.text)}</div>` : ''}
+          ${tagChips({ tags: a.tags }, escapeHtml)}
+          ${meta ? `<div class="card-meta">${meta}</div>` : ''}
+        </div>
+        <div class="card-actions">
+          <button class="icon-btn small" data-a="abedit" data-id="${a.id}" aria-label="Изменить">✎</button>
+          <button class="icon-btn small" data-a="abdel" data-id="${a.id}" aria-label="Удалить">🗑</button>
+        </div>
+      </div>`;
+    }).join('')}</div>`
+    : (active ? '<div class="empty">Способностей нет.</div>' : '');
+
+  return `<div class="tool">
+    <div class="tool-bar">
+      <button class="btn primary" data-a="charnew" style="flex:0 0 auto;min-width:150px">＋ персонаж</button>
+      <div class="spacer-v"></div>
+      <button class="mini-btn" data-a="chartoggle">${desk.characterEnabled ? 'Скрыть от ИИ' : 'Показать ИИ'}</button>
+    </div>
+    <p class="tool-hint">Права модели:
+      <span class="seg" style="margin-left:4px">
+        <button data-a="perm" data-area="char" data-v="manual" aria-pressed="${desk.perms.char === 'manual'}">вручную</button>
+        <button data-a="perm" data-area="char" data-v="ask" aria-pressed="${desk.perms.char === 'ask'}">спрашивать</button>
+        <button data-a="perm" data-area="char" data-v="auto" aria-pressed="${desk.perms.char === 'auto'}">свободно</button>
+      </span>
+    </p>
+    ${list}
+    ${active ? `<h3 class="tool-title">${escapeHtml(active.name || 'Персонаж')}</h3>
+      ${active.description ? `<p class="tool-hint">${escapeHtml(active.description)}</p>` : ''}
+      ${stats}
+      <div class="tool-bar"><h3 class="tool-title" style="margin:0">Способности</h3><div class="spacer-v"></div>
+      <input id="abSearch" type="search" placeholder="Поиск" value="${escapeHtml(desk.abQuery || '')}" style="width:120px">
+        <button class="mini-btn" data-a="abnew">＋ способность</button></div>
+      ${abilities}` : ''}
+
+    ${relationsSectionHtml(desk, escapeHtml)}
+    <p class="tool-hint">Активный персонаж попадает в контекст полностью; остальные — только по имени.</p>
+  </div>`;
+}
+
+function activeCharacter(desk) {
+  const chars = desk.characters || [];
+  return chars.find((c) => c.id === desk.activeCharacter) || chars[0] || null;
+}
+
+function openCharacterEditor(id) {
+  const chat = currentChat();
+  const desk = deskOf(chat);
+  const ch = (desk.characters || []).find((c) => c.id === id) || null;
+
+  openEditor({
+    title: ch ? 'Персонаж' : 'Новый персонаж',
+    fields: [
+      { key: 'name', label: 'Имя', value: ch?.name || '' },
+      { key: 'description', label: 'Описание', type: 'textarea', rows: 4, value: ch?.description || '' },
+      { key: 'voice', label: 'Голос: одна фраза-пример речи (необязательно)', type: 'text', value: ch?.voice || '', placeholder: '«Ты опоздал, и это тебя выдаёт»' },
+      { key: 'emoji', label: 'Эмодзи персонажа (для графа)', type: 'text', value: ch?.emoji || '', placeholder: '🧝' },
+      { key: 'color', label: 'Цвет узла (HEX)', type: 'text', value: ch?.color || '', placeholder: '#4d6bfe' },
+      {
+        key: 'stats',
+        label: 'Характеристики (по строке «ключ: значение»)',
+        type: 'textarea',
+        rows: 4,
+        placeholder: 'Сила: 7\nРаса: эльф\nСостояние: ранен',
+        value: (ch?.stats || []).map((s) => `${s.k}: ${s.v}`).join('\n'),
+      },
+    ],
+    onSave: (v) => {
+      if (!v.name) return;
+      if (ch) {
+        ch.name = v.name;
+        ch.description = v.description || '';
+        ch.voice = v.voice || '';
+        ch.emoji = v.emoji || '';
+        ch.color = v.color || '';
+        ch.stats = parseStats(v.stats);
+      } else {
+        const created = { id: uid(), name: v.name, description: v.description || '', voice: v.voice || '', emoji: v.emoji || '', color: v.color || '', stats: parseStats(v.stats), abilities: [] };
+        desk.characters.push(created);
+        desk.activeCharacter = created.id;
+      }
+      saveChat(chat);
+      renderDesk();
+    },
+  });
+}
+
+function openAbilityEditor(id) {
+  const chat = currentChat();
+  const desk = deskOf(chat);
+  const ch = activeCharacter(desk);
+  if (!ch) { toast('Сначала добавьте персонажа'); return; }
+  const ability = (ch.abilities || []).find((a) => a.id === id) || null;
+
+  openEditor({
+    title: ability ? 'Способность' : 'Новая способность',
+    fields: [
+      { key: 'name', label: 'Название', value: ability?.name || '' },
+      { key: 'text', label: 'Описание', type: 'textarea', rows: 3, value: ability?.text || '' },
+      { key: 'tags', label: 'Теги через запятую', type: 'text', value: (ability?.tags || []).map((x) => x.name || x).join(', ') },
+      {
+        key: 'stats',
+        label: 'ТТХ (по строке «ключ: значение»)',
+        type: 'textarea',
+        rows: 3,
+        placeholder: 'урон: 2d6\nрадиус: 5 м\nзаряды: 3',
+        value: (ability?.stats || []).map((s) => `${s.k}: ${s.v}`).join('\n'),
+      },
+    ],
+    onSave: (v) => {
+      if (!v.name) return;
+      if (ability) {
+        ability.name = v.name;
+        ability.text = v.text || '';
+        ability.stats = parseStats(v.stats);
+        ability.tags = parseTagList(v.tags);
+      } else {
+        ch.abilities.push({ id: uid(), name: v.name, text: v.text || '', stats: parseStats(v.stats), tags: parseTagList(v.tags) });
+      }
+      saveChat(chat);
+      renderDesk();
+    },
+  });
+}
+/* --------------------------------- карта --------------------------------- */
+
+function mapNodeName(desk, id) {
+  return desk.map.nodes.find((n) => n.id === id)?.name || '';
+}
+
+function mapGraphHtml(desk) {
+  const m = desk.map;
+  const conceal = !!(desk.concealEnabled && desk.mode === 'immersion');
+  const srcNodes = (m.nodes || []).filter((n) => !conceal || !n.hidden);
+  const nodes = srcNodes.map((n, i) => {
+    const angle = (i / Math.max(1, srcNodes.length)) * Math.PI * 2 - Math.PI / 2;
+    return {
+      ...n,
+      px: Number.isFinite(n.x) ? n.x : 500 + Math.cos(angle) * 250,
+      py: Number.isFinite(n.y) ? n.y : 320 + Math.sin(angle) * 210,
+    };
+  });
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const cam = m.cam || { x: 0, y: 0, w: 1000, h: 640 };
+
+  const edges = m.edges.map((e) => {
+    const a = byId.get(e.from);
+    const b = byId.get(e.to);
+    if (!a || !b) return '';
+    const mx = (a.px + b.px) / 2;
+    const my = (a.py + b.py) / 2;
+    return `<line x1="${a.px}" y1="${a.py}" x2="${b.px}" y2="${b.py}" data-from="${a.id}" data-to="${b.id}" class="mg-edge"/>`
+      + (m.labels !== false && e.label ? `<text x="${mx}" y="${my - 8}" data-lf="${a.id}" data-lt="${b.id}" class="mg-label">${escapeHtml(e.label)}</text>` : '');
+  }).join('');
+
+  const fogOn = settings.ui?.fog !== false;
+  const glyphs = nodes.map((n) => {
+    const cur = n.id === m.current;
+    const fog = fogOn && n.seen === false && !cur;
+    const fill = n.color ? ` style="fill:${escapeHtml(n.color)}"` : '';
+    return `<g class="mg-node${cur ? ' cur' : ''}${fog ? ' fog' : ''}" data-node="${n.id}">
+      <circle cx="${n.px}" cy="${n.py}" r="${cur ? 30 : 24}"${fill}/>
+      ${n.emoji ? `<text x="${n.px}" y="${n.py + 8}" class="mg-emoji">${escapeHtml(n.emoji)}</text>` : ''}
+      <text x="${n.px}" y="${n.py + 44}" class="mg-name">${fog ? '???' : escapeHtml(n.name)}</text>
+    </g>`;
+  }).join('');
+
+  return `<svg id="mapGraph" viewBox="${cam.x} ${cam.y} ${cam.w} ${cam.h}" preserveAspectRatio="xMidYMid meet" class="mg-svg">
+    <defs><pattern id="mgGrid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="var(--line-soft)" stroke-width="1"/>
+    </pattern></defs>
+    <rect x="-50000" y="-50000" width="100000" height="100000" fill="url(#mgGrid)"/>
+    <g class="mg-edges">${edges}</g>
+    <g class="mg-nodes">${glyphs}</g>
+  </svg>
+  <p class="tool-hint">Тяните узлы пальцем — положение запомнится. Тап по узлу — карточка локации.</p>`;
+}
+
+function mapHtml(desk) {
+  const m = desk.map;
+  const conceal = !!(desk.concealEnabled && desk.mode === 'immersion');
+  const nodesVisible = (m.nodes || []).filter((n) => !conceal || !n.hidden);
+  const here = m.nodes.find((n) => n.id === m.current);
+  const graph = m.view === 'graph';
+
+  if (!m.enabled) {
+    return `<div class="tool">
+      <div class="card"><div class="card-main">
+        <div class="card-title">Карта отключена</div>
+        <div class="card-text">Включите, чтобы вести географию мира: локации, пути, текущее положение.</div>
+      </div></div>
+      <button class="btn primary" data-a="maptoggle">Включить карту</button>
+    </div>`;
+  }
+
+  const nodes = m.nodes.length
+    ? `<div class="list">${nodesVisible.map((n) => {
+      const links = m.edges
+        .filter((e) => e.from === n.id || e.to === n.id)
+        .map((e) => mapNodeName(desk, e.from === n.id ? e.to : e.from))
+        .filter(Boolean);
+      return `<div class="card">
+        <div class="card-main">
+          <div class="card-title">${n.id === m.current ? '📍 ' : ''}${escapeHtml(n.name)}</div>
+          ${n.text ? `<div class="card-text">${escapeHtml(n.text)}</div>` : ''}
+          ${n.note ? `<div class="card-meta">${escapeHtml(n.note)}</div>` : ''}
+          <div class="card-meta">${links.length ? `пути: ${escapeHtml(links.join(', '))}` : 'путей нет'}</div>
+        </div>
+        <div class="card-actions">
+          ${n.id === m.current ? '' : `<button class="mini-btn" data-a="mapmove" data-id="${n.id}">Перейти</button>`}
+          <button class="icon-btn small" data-a="mapvis" data-id="${n.id}" aria-label="Скрыть/показать">${n.hidden ? '🙈' : '👁'}</button>
+          <button class="icon-btn small" data-a="mapedit" data-id="${n.id}" aria-label="Изменить">✎</button>
+          <button class="icon-btn small" data-a="mapdel" data-id="${n.id}" aria-label="Удалить">🗑</button>
+        </div>
+      </div>`;
+    }).join('')}</div>`
+    : '<div class="empty">Карта пуста. Добавьте первую локацию — дальше модель сможет строить пути.</div>';
+
+  return `<div class="tool">
+    <div class="tool-bar">
+      <div class="seg" role="group" aria-label="Вид карты">
+        <button data-a="mapview" data-v="graph" aria-pressed="${graph}">Граф</button>
+        <button data-a="mapview" data-v="list" aria-pressed="${!graph}">Список</button>
+      </div>
+      <div class="seg" role="group" aria-label="Режим графа">
+        <button data-a="mapmode" data-v="view" aria-pressed="${(desk.map.mode || 'view') !== 'edit'}">Просмотр</button>
+        <button data-a="mapmode" data-v="edit" aria-pressed="${desk.map.mode === 'edit'}">Правка</button>
+      </div>
+      <button class="mini-btn" data-a="maplabels">названия: ${desk.map.labels === false ? 'выкл' : 'вкл'}</button>
+      <div class="spacer-v"></div>
+      <button class="mini-btn" data-a="mapnew">＋ локация</button>
+      <button class="mini-btn" data-a="maplink">＋ путь</button>
+    </div>
+    <p class="tool-hint">Вы здесь: <b>${here ? escapeHtml(here.name) : 'не задано'}</b></p>
+    ${graph ? mapGraphHtml(desk) : nodes}
+    <p class="tool-hint">Права модели на карту: <select id="mapMove" style="max-width:230px"><option value="manual"${desk.map.move === 'manual' ? ' selected' : ''}>вручную</option><option value="move"${desk.map.move === 'move' ? ' selected' : ''}>только перемещение</option><option value="ask"${(desk.map.move || 'ask') === 'ask' ? ' selected' : ''}>с подтверждением</option><option value="auto"${desk.map.move === 'auto' ? ' selected' : ''}>полная свобода</option></select></p>
+    <p style="display:none"><span class="seg"><button data-a="perm" data-area="map" data-v="manual" aria-pressed="${desk.perms.map === 'manual'}">вручную</button><button data-a="perm" data-area="map" data-v="ask" aria-pressed="${desk.perms.map === 'ask'}">спрашивать</button><button data-a="perm" data-area="map" data-v="auto" aria-pressed="${desk.perms.map === 'auto'}">свободно</button></span></p>
+    <p class="tool-hint">ИИ создаёт локации и пути в режиме «${desk.perms.map === 'manual' ? 'вручную' : desk.perms.map === 'ask' ? 'спрашивать' : 'свободно'}», а перемещается только с вашего подтверждения.</p>
+    <button class="mini-btn" data-a="journal">Журнал правок (${desk.journal.length})</button>
+  </div>`;
+}
+
+function openNodeEditor(id) {
+  const chat = currentChat();
+  const desk = deskOf(chat);
+  const node = desk.map.nodes.find((n) => n.id === id) || null;
+
+  openEditor({
+    title: node ? 'Локация' : 'Новая локация',
+    fields: [
+      { key: 'name', label: 'Название', value: node?.name || '' },
+      { key: 'text', label: 'Описание', type: 'textarea', rows: 3, value: node?.text || '' },
+      { key: 'note', label: 'Что / кто здесь', type: 'textarea', rows: 2, value: node?.note || '' },
+      { key: 'emoji', label: 'Эмодзи узла', type: 'text', value: node?.emoji || '', placeholder: '🏰' },
+      { key: 'weather', label: 'Погода здесь (необязательно)', type: 'text', value: node?.weather || '', placeholder: 'шторм' },
+      { key: 'time', label: 'Время суток здесь (необязательно)', type: 'text', value: node?.time || '', placeholder: 'ночь' },
+      { key: 'color', label: 'Цвет узла (HEX)', type: 'text', value: node?.color || '', placeholder: '#4d6bfe' },
+    ],
+    onSave: (v) => {
+      if (!v.name) return;
+      if (node) {
+        node.name = v.name;
+        node.text = v.text || '';
+        node.note = v.note || '';
+        node.emoji = v.emoji || '';
+        node.weather = v.weather || '';
+        node.time = v.time || '';
+        node.color = v.color || '';
+      } else {
+        const created = { id: uid(), name: v.name, text: v.text || '', note: v.note || '', emoji: v.emoji || '', color: v.color || '', weather: v.weather || '', time: v.time || '', createdAt: Date.now(), seen: true };
+        desk.map.nodes.push(created);
+        if (!desk.map.current) desk.map.current = created.id;
+      }
+      saveChat(chat);
+      renderDesk();
+    },
+  });
+}
+
+function openLinkEditor() {
+  const chat = currentChat();
+  const desk = deskOf(chat);
+  if (desk.map.nodes.length < 2) {
+    toast('Нужно хотя бы две локации');
+    return;
+  }
+  const options = desk.map.nodes.map((n) => n.name);
+  openEditor({
+    title: 'Новый путь',
+    fields: [
+      { key: 'from', label: 'Откуда', type: 'select', options, value: options[0] },
+      { key: 'to', label: 'Куда', type: 'select', options, value: options[1] || options[0] },
+      { key: 'label', label: 'Чем соединены', value: 'дорога' },
+    ],
+    onSave: (v) => {
+      const res = runToolCall(desk, 'link_locations', v);
+      if (!res.ok) { toast(res.error || 'Не вышло'); return; }
+      saveChat(chat);
+      renderDesk();
+    },
+  });
+}
+
+function questCard(q) {
+  return `<div class="q-card${q.done ? ' done' : ''} swipe-card" data-swipe="quest:${q.id}" data-swipe-left="del" data-swipe-right="toggle">
+    <button class="q-check" data-a="qtoggle" data-id="${q.id}" aria-label="Переключить">${q.done ? '✓' : ''}</button>
+    <div class="q-body">
+      <div class="q-title">${escapeHtml(q.title)}</div>
+      ${q.text ? `<div class="q-text">${escapeHtml(q.text)}</div>` : ''}
+      ${q.due ? `<div class="q-due">⏳ ${escapeHtml(q.due)}</div>` : ''}
+      <div class="q-actions">
+        <button class="mini-btn" data-a="qedit" data-id="${q.id}">Изменить</button>
+        <button class="mini-btn" data-a="qdel" data-id="${q.id}">Удалить</button>
+      </div>
+    </div>
+  </div>`;
+}
+
+function questsHtml(desk) {
+  const active = desk.quests.filter((q) => !q.done);
+  const done = desk.quests.filter((q) => q.done);
+  const kanban = settings.ui?.kanban !== false;
+
+  const body = !desk.quests.length
+    ? '<div class="empty">Квестов нет. Добавьте цель — модель будет держать её в голове и предлагать шаги.</div>'
+    : kanban
+      ? `<div class="q-board">
+          <section class="q-col">
+            <h4 class="q-col-title">Активные <span class="q-count">${active.length}</span></h4>
+            ${active.length ? active.map(questCard).join('') : '<div class="q-empty">Пусто — можно выдохнуть.</div>'}
+          </section>
+          <section class="q-col">
+            <h4 class="q-col-title">Выполненные <span class="q-count">${done.length}</span></h4>
+            ${done.length ? done.map(questCard).join('') : '<div class="q-empty">Пока ничего.</div>'}
+          </section>
+        </div>`
+      : `<div class="list">${desk.quests.map((q) => `
+        <div class="card"><div class="card-main">
+          <div class="card-title">${q.done ? '✅' : '⬜'} ${escapeHtml(q.title)}</div>
+          ${q.text ? `<div class="card-text">${escapeHtml(q.text)}</div>` : ''}
+          ${q.due ? `<div class="card-meta">срок: ${escapeHtml(q.due)}</div>` : ''}
+        </div><div class="card-actions">
+          <button class="mini-btn" data-a="qtoggle" data-id="${q.id}">${q.done ? 'Вернуть' : 'Готово'}</button>
+          <button class="icon-btn small" data-a="qedit" data-id="${q.id}">✎</button>
+          <button class="icon-btn small" data-a="qdel" data-id="${q.id}">🗑</button>
+        </div></div>`).join('')}</div>`;
+
+  return `<div class="tool">
+    <div class="tool-bar">
+      <button class="btn primary" data-a="qnew" style="flex:0 0 auto;min-width:150px">＋ квест</button>
+      <div class="spacer-v"></div>
+      <span class="tool-hint">Активных: ${active.length}</span>
+    </div>
+    ${body}
+    <p class="tool-hint">Права модели: <span class="seg"><button data-a="perm" data-area="quests" data-v="manual" aria-pressed="${desk.perms.quests === 'manual'}">вручную</button><button data-a="perm" data-area="quests" data-v="ask" aria-pressed="${desk.perms.quests === 'ask'}">спрашивать</button><button data-a="perm" data-area="quests" data-v="auto" aria-pressed="${desk.perms.quests === 'auto'}">свободно</button></span></p>
+    <p class="tool-hint">Квесты уходят в контекст: модель знает цели и не забывает про них.</p>
+  </div>`;
+}
+
+function worldHtml(desk) {
+  const w = desk.world;
+  return `<div class="tool">
+    <label class="check">
+      <input type="checkbox" data-a="worldtoggle"${w.enabled ? ' checked' : ''}>
+      <span>Передавать время и погоду модели</span>
+    </label>
+    <div class="world-timeline" role="group" aria-label="Время суток">
+      ${['утро', 'день', 'вечер', 'ночь'].map((p) => `<button class="phase${(desk.world.time || '').toLowerCase().includes(p) ? ' on' : ''}" data-a="worldtime" data-v="${p}">${p}</button>`).join('')}
+    </div>
+    ${desk.world.weather ? `<p class="tool-hint">Погода: ${escapeHtml(desk.world.weather)}</p>` : ''}
+    <section class="field"><label>Дата в мире</label>
+      <input id="worldDate" type="text" value="${escapeHtml(w.date)}" placeholder="12 число Месяца Пепла"></section>
+    <section class="field"><label>Время суток</label>
+      <input id="worldTime" type="text" value="${escapeHtml(w.time)}" placeholder="вечер"></section>
+    <section class="field"><label>Погода</label>
+      <input id="worldWeather" type="text" value="${escapeHtml(w.weather)}" placeholder="холодный дождь"></section>
+    <p class="tool-hint">Права модели: <span class="seg"><button data-a="perm" data-area="world" data-v="manual" aria-pressed="${desk.perms.world === 'manual'}">вручную</button><button data-a="perm" data-area="world" data-v="ask" aria-pressed="${desk.perms.world === 'ask'}">спрашивать</button><button data-a="perm" data-area="world" data-v="auto" aria-pressed="${desk.perms.world === 'auto'}">свободно</button></span></p>
+    <p class="tool-hint">Модель получит блок «[МИР] Сейчас: …» и будет учитывать его в описаниях.</p>
+  </div>`;
+}
+
+/* ---------------------------- настройки стола ---------------------------- */
+
+const TOOL_LABELS = [
+  ['notebook', 'Блокнот'],
+  ['notes', 'Записки'],
+  ['lore', 'Лорбук'],
+  ['character', 'Персонаж'],
+  ['inv', 'Инвентарь'],
+  ['map', 'Карта'],
+  ['quests', 'Квесты'],
+  ['world', 'Мир'],
+  ['dice', 'Кубики'],
+  ['assistant', 'Помощник'],
+];
+
+function applyAnim() {
+  document.documentElement.dataset.anim = settings.animations || 'full';
+}
+
+function setNarrator(on) {
+  settings.narrator = on;
+  const all = Object.fromEntries(TOOL_LABELS.map(([id]) => [id, !on || id === 'notebook' || id === 'notes' || id === 'lore' || id === 'assistant']));
+  settings.tools = all;
+  saveSettings(settings);
+}
+
+function journalHtml(desk) {
+  const list = (desk.journal || []).length
+    ? '<div class="list">' + desk.journal.map((j) => `<div class="card"><div class="card-main">
+        <div class="card-title">${escapeHtml(j.area)} · ${escapeHtml(j.summary || '')}</div>
+        <div class="card-meta">${new Date(j.ts).toLocaleTimeString('ru-RU')}${j.undone ? ' · отменено' : ''}</div>
+      </div><div class="card-actions">
+        ${j.undone ? '' : '<button class="mini-btn" data-a="undoentry" data-id="' + j.id + '">Отменить</button>'}
+      </div></div>`).join('') + '</div>'
+    : '<div class="empty">Пока пусто: здесь появятся все правки стола с возможностью отмены.</div>';
+
+  return '<div class="tool"><div class="tool-bar"><h3 class="tool-title" style="margin:0">Журнал правок</h3></div>' + list + '</div>';
+}
+
+function deskCfgHtml(desk) {
+  const tools = TOOL_LABELS.map(([id, label]) => (
+    `<label class="check"><input type="checkbox" data-tool="${id}"${toolVisible(id) ? ' checked' : ''}><span>${label}</span></label>`
+  )).join('');
+
+  return `<div class="tool">
+    <label class="check">
+      <input type="checkbox" data-a="narrator"${settings.narrator ? ' checked' : ''}>
+      <span><b>Режим рассказчика</b><br><span class="tool-hint">Прячет персонажа, инвентарь, карту и кубики. Блокнот, записки, лорбук и помощник остаются.</span></span>
+    </label>
+    <div class="sep"></div>
+    ${settings.conceal ? `<h3 class="tool-title">Режим</h3>
+    <div class="seg" role="group">
+      <button data-a="setmode" data-v="edit" aria-pressed="${desk.mode !== 'immersion'}">Редактирование</button>
+      <button data-a="setmode" data-v="immersion" aria-pressed="${desk.mode === 'immersion'}">Погружение</button>
+    </div>
+    <p class="tool-hint">В погружении скрытые локации, персонажи и связи не видны, а прямые правки запрещены — только через модель. В редактировании видно и можно всё.</p>` : ''}
+    <h3 class="tool-title">Информационный уголок</h3>
+    <label class="check"><input type="checkbox" data-hud="money"${desk.hud.money ? ' checked' : ''}><span>Деньги</span></label>
+    <label class="check"><input type="checkbox" data-hud="time"${desk.hud.time ? ' checked' : ''}><span>Время и погода</span></label>
+    <label class="check"><input type="checkbox" data-hud="location"${desk.hud.location ? ' checked' : ''}><span>Текущая локация</span></label>
+    <div class="sep"></div>
+    <h3 class="tool-title">Синергии</h3>
+    <label class="check"><input type="checkbox" data-syn="questDates"${desk.synergy.questDates ? ' checked' : ''}><span>Квесты со сроком (дата из «Мира»)</span></label>
+    <label class="check"><input type="checkbox" data-syn="mapWeather"${desk.synergy.mapWeather ? ' checked' : ''}><span>У каждой локации свои время и погода</span></label>
+    <label class="check"><input type="checkbox" data-syn="charInventory"${desk.synergy.charInventory ? ' checked' : ''}><span>У каждого персонажа свой инвентарь</span></label>
+    <div class="sep"></div>
+    <h3 class="tool-title">Инструменты</h3>
+    <div class="check-grid">${tools}</div>
+    <div class="sep"></div>
+    <section class="field">
+      <label for="animSelect">Анимации</label>
+      <select id="animSelect">
+        <option value="full"${settings.animations === 'full' ? ' selected' : ''}>Полные</option>
+        <option value="lite"${settings.animations === 'lite' ? ' selected' : ''}>Умеренные</option>
+        <option value="none"${settings.animations === 'none' ? ' selected' : ''}>Выключены</option>
+      </select>
+      <p class="hint">«Выключены» убирает все переходы — полезно на слабых телефонах.</p>
+    </section>
+    <p class="tool-hint">Настройки общие для всех чатов.</p>
+  </div>`;
+}
+
+/* ------------------------------- действия стола ------------------------------- */
+
+function openNodeDetails(id, kind) {
+  const chat = currentChat();
+  const desk = deskOf(chat);
+  if (!desk) return;
+
+  if (kind === 'map') {
+    const node = (desk.map.nodes || []).find((n) => n.id === id);
+    if (!node) return;
+    const cur = desk.map.current === node.id;
+    openSheetHtml(node.name || 'Локация',
+      '<div class="detail">'
+      + (node.emoji ? '<div class="detail-emoji">' + escapeHtml(node.emoji) + '</div>' : '')
+      + (node.color ? '<div class="detail-color" style="background:' + escapeHtml(node.color) + '"></div>' : '')
+      + (node.text ? '<p>' + escapeHtml(node.text) + '</p>' : '')
+      + (node.note ? '<p class="tool-hint">' + escapeHtml(node.note) + '</p>' : '')
+      + (node.weather || node.time ? '<p class="tool-hint">' + escapeHtml([node.time, node.weather].filter(Boolean).join(' · ')) + '</p>' : '')
+      + '<div class="detail-actions">'
+      + (cur ? '<span class="badge ok">вы здесь</span>' : '<button class="btn primary" id="detMove">Перейти сюда</button>')
+      + '<button class="btn" id="detEdit">Изменить</button>'
+      + '</div></div>');
+
+    document.getElementById('detMove')?.addEventListener('click', () => {
+      runToolCall(desk, 'move_to', { node: node.name });
+      saveChat(chat); closeEditor(); renderDesk(); renderAll();
+      toast('Переход: ' + node.name);
+    });
+    document.getElementById('detEdit')?.addEventListener('click', () => { closeEditor(); openNodeEditor(node.id); });
+    return;
+  }
+
+  const ch = (desk.characters || []).find((c) => c.id === id);
+  if (!ch) return;
+  const rel = (desk.relations || []).filter((r) => r.from === ch.id || r.to === ch.id).map((r) => {
+    const other = (desk.characters || []).find((c) => c.id === (r.from === ch.id ? r.to : r.from));
+    return (r.label || 'связь') + ' — ' + (other?.name || '—');
+  });
+  openSheetHtml(ch.name || 'Персонаж',
+    '<div class="detail">'
+    + '<div class="detail-avatar"' + (ch.color ? ' style="background:' + escapeHtml(ch.color) + '"' : '') + '>' + escapeHtml(ch.emoji || (ch.name || '?').charAt(0)) + '</div>'
+    + (ch.description ? '<p>' + escapeHtml(ch.description) + '</p>' : '')
+    + (ch.voice ? '<p class="tool-hint">Голос: ' + escapeHtml(ch.voice) + '</p>' : '')
+    + (ch.money ? '<p class="tool-hint">💰 ' + escapeHtml(String(ch.money.amount)) + ' ' + escapeHtml(ch.money.name) + '</p>' : '')
+    + (rel.length ? '<p class="tool-hint">Связи: ' + escapeHtml(rel.join('; ')) + '</p>' : '')
+    + '<div class="detail-actions">'
+    + (ch.id === desk.activeCharacter ? '<span class="badge ok">активен</span>' : '<button class="btn primary" id="detChar">Сделать активным</button>')
+    + '<button class="btn" id="detEdit">Изменить</button>'
+    + '</div></div>');
+
+  document.getElementById('detChar')?.addEventListener('click', () => {
+    desk.activeCharacter = ch.id;
+    saveChat(chat); closeEditor(); renderDesk();
+    toast('Активный персонаж: ' + ch.name);
+  });
+  document.getElementById('detEdit')?.addEventListener('click', () => { closeEditor(); openCharacterEditor(ch.id); });
+}
+
+function bindSwipeCards(root) {
+  let sw = null;
+
+  root.addEventListener('pointerdown', (e) => {
+    if (settings.ui?.swipeActions === false) return;
+    if (settings.conceal && deskOf(currentChat())?.mode === 'immersion') return;
+    const card = e.target.closest('[data-swipe]');
+    if (!card || e.target.closest('button')) return;
+    sw = { card, x: e.clientX, y: e.clientY, dx: 0, active: false, id: card.dataset.swipe };
+  });
+
+  root.addEventListener('pointermove', (e) => {
+    if (!sw) return;
+    const dx = e.clientX - sw.x;
+    const dy = e.clientY - sw.y;
+    if (!sw.active) {
+      if (Math.abs(dx) < 12 || Math.abs(dx) < Math.abs(dy)) return;
+      sw.active = true;
+      sw.card.classList.add('swiping');
+    }
+    sw.dx = dx;
+    const shift = Math.max(-120, Math.min(120, dx));
+    sw.card.style.transform = 'translateX(' + shift + 'px)';
+    sw.card.classList.toggle('swipe-del', shift < -50);
+    sw.card.classList.toggle('swipe-ok', shift > 50);
+  }, { passive: true });
+
+  const finish = () => {
+    if (!sw) return;
+    const { card, dx, active, id } = sw;
+    sw = null;
+    card.classList.remove('swiping', 'swipe-del', 'swipe-ok');
+    card.style.transform = '';
+    if (!active || Math.abs(dx) < 70) return;
+
+    const [kind, itemId] = String(id).split(':');
+    const chat = currentChat();
+    const desk = deskOf(chat);
+    if (!desk) return;
+
+    if (kind === 'item') {
+      if (dx < 0) {
+        if (!confirm('Выбросить предмет?')) return;
+        runToolCall(desk, 'inv_delete', { name: (desk.inventory.items.find((i) => i.id === itemId) || {}).name || '' });
+        saveChat(chat); renderDesk();
+        toast('Предмет выброшен');
+      } else {
+        openEntryEditor('inv', itemId);
+      }
+      return;
+    }
+
+    if (kind === 'quest') {
+      const q = (desk.quests || []).find((x) => x.id === itemId);
+      if (!q) return;
+      if (dx < 0) {
+        if (!confirm('Удалить квест?')) return;
+        desk.quests = desk.quests.filter((x) => x.id !== itemId);
+        saveChat(chat); renderDesk();
+        toast('Квест удалён');
+      } else {
+        q.done = !q.done;
+        saveChat(chat); renderDesk();
+        toast(q.done ? 'Квест выполнен' : 'Квест возвращён');
+      }
+    }
+  };
+
+  root.addEventListener('pointerup', finish, { passive: true });
+  root.addEventListener('pointercancel', finish, { passive: true });
+}
+
+let deskAction = (e) => {
+  const chat = currentChat();
+  const desk = deskOf(chat);
+  if (!desk) return;
+
+  const btn = e.target.closest('[data-a]');
+  if (!btn) return;
+  const a = btn.dataset.a;
+
+  if (settings.conceal && desk.mode === 'immersion') {
+    const blocked = ['new', 'edit', 'del', 'pin', 'mapnew', 'mapedit', 'mapdel', 'maplink', 'charnew', 'charedit', 'chardel', 'relnew', 'reldel', 'qnew', 'qedit', 'qdel', 'qtoggle', 'slotnew', 'slotedit', 'slotdel', 'invtoggle', 'moneytoggle', 'weighttoggle', 'tagcolor', 'charmoney', 'charweight', 'mapvis', 'charvis', 'relvis'];
+    if (blocked.includes(a)) { toast('Режим погружения: правки — через модель'); return; }
+  }
+
+  const save = () => { saveChat(chat); renderDesk(); };
+
+  switch (a) {
+    case 'tool': withViewTransition(() => { deskView = btn.dataset.v; renderDesk(); }); break;
+    case 'back': withViewTransition(() => deskBack()); break;
+    case 'undoentry': undoJournalEntry(btn.dataset.id); break;
+
+    case 'charedit': openCharacterEditor(btn.dataset.id); break;
+    case 'charnew': openCharacterEditor(null); break;
+    case 'chartoggle': desk.characterEnabled = !desk.characterEnabled; save(); break;
+    case 'charswitch': desk.activeCharacter = btn.dataset.id; save(); break;
+    case 'chardel': {
+      if (!confirm('Удалить персонажа?')) break;
+      desk.characters = desk.characters.filter((x) => x.id !== btn.dataset.id);
+      if (desk.activeCharacter === btn.dataset.id) desk.activeCharacter = desk.characters[0]?.id || null;
+      save();
+      break;
+    }
+
+    case 'relview': desk.relView = btn.dataset.v; save(); break;
+    case 'relnew': {
+      const names = (desk.characters || []).map((c) => c.name).filter(Boolean);
+      if (names.length < 2) { toast('Нужно хотя бы два персонажа'); break; }
+      openEditor({ title: 'Связь', fields: [
+        { key: 'from', label: 'От кого', type: 'select', options: names, value: names[0] },
+        { key: 'to', label: 'К кому', type: 'select', options: names, value: names[1] },
+        { key: 'label', label: 'Что за связь', value: 'союзники' },
+      ], onSave: (v) => {
+        const from = desk.characters.find((c) => c.name === v.from);
+        const to = desk.characters.find((c) => c.name === v.to);
+        if (!from || !to) return;
+        desk.relations.push({ id: uid(), from: from.id, to: to.id, label: v.label || '' });
+        saveChat(chat);
+        renderDesk();
+      } });
+      break;
+    }
+    case 'reldel': desk.relations = desk.relations.filter((r) => r.id !== btn.dataset.id); save(); break;
+    case 'abnew': openAbilityEditor(null); break;
+    case 'abedit': openAbilityEditor(btn.dataset.id); break;
+    case 'abdel': {
+      const ch = activeCharacter(desk);
+      if (!ch) break;
+      if (!confirm('Удалить способность?')) break;
+      ch.abilities = ch.abilities.filter((x) => x.id !== btn.dataset.id);
+      save();
+      break;
+    }
+
+    case 'maptoggle': desk.map.enabled = !desk.map.enabled; save(); break;
+
+    case 'qnew': openEditor({ title: 'Новый квест', fields: [
+      { key: 'title', label: 'Название', value: '' },
+      { key: 'text', label: 'Детали', type: 'textarea', rows: 2, value: '' },
+      { key: 'due', label: 'Срок (дата в мире)', type: 'text', value: '', placeholder: '3 день Пепла' },
+    ], onSave: (v) => { const r = runToolCall(desk, 'quest_add', v); if (!r.ok) { toast(r.error || 'Ошибка'); return; } saveChat(chat); renderDesk(); } }); break;
+    case 'qedit': {
+      const q = desk.quests.find((x) => x.id === btn.dataset.id); if (!q) break;
+      openEditor({ title: 'Квест', fields: [
+        { key: 'title', label: 'Название', value: q.title },
+        { key: 'text', label: 'Детали', type: 'textarea', rows: 2, value: q.text },
+        { key: 'due', label: 'Срок (дата в мире)', type: 'text', value: q.due || '' },
+      ], onSave: (v) => { q.title = v.title || q.title; q.text = v.text || ''; q.due = v.due || ''; saveChat(chat); renderDesk(); } });
+      break;
+    }
+    case 'qtoggle': {
+      const q = desk.quests.find((x) => x.id === btn.dataset.id);
+      if (q) { q.done = !q.done; save(); }
+      break;
+    }
+    case 'qdel': desk.quests = desk.quests.filter((x) => x.id !== btn.dataset.id); save(); break;
+    case 'worldtime': desk.world.time = btn.dataset.v; save(); break;
+    case 'worldtoggle': desk.world.enabled = !desk.world.enabled; save(); break;
+    case 'mapview': desk.map.view = btn.dataset.v; save(); break;
+    case 'maplabels': desk.map.labels = desk.map.labels === false; save(); break;
+    case 'mapmode': desk.map.mode = btn.dataset.v === 'edit' ? 'edit' : 'view'; save(); break;
+    case 'relmode': desk.relMode = btn.dataset.v === 'edit' ? 'edit' : 'view'; save(); break;
+    case 'mapvis': {
+      const node = desk.map.nodes.find((n) => n.id === btn.dataset.id);
+      if (node) { node.hidden = !node.hidden; save(); }
+      break;
+    }
+    case 'charvis': {
+      const ch = desk.characters.find((c) => c.id === btn.dataset.id);
+      if (ch) { ch.hidden = !ch.hidden; save(); }
+      break;
+    }
+    case 'relvis': {
+      const r = desk.relations.find((x) => x.id === btn.dataset.id);
+      if (r) { r.hidden = !r.hidden; save(); }
+      break;
+    }
+    case 'setmode': desk.mode = btn.dataset.v === 'immersion' ? 'immersion' : 'edit'; save(); break;
+    case 'rellabels': desk.relLabels = desk.relLabels === false; save(); break;
+    case 'mapnew': openNodeEditor(null); break;
+    case 'mapedit': openNodeEditor(btn.dataset.id); break;
+    case 'maplink': openLinkEditor(); break;
+    case 'mapmove': {
+      const node = desk.map.nodes.find((n) => n.id === btn.dataset.id);
+      if (!node) break;
+      desk.map.current = node.id;
+      save();
+      toast('Переход: ' + node.name);
+      break;
+    }
+    case 'mapdel': {
+      if (!confirm('Удалить локацию и её пути?')) break;
+      desk.map.nodes = desk.map.nodes.filter((n) => n.id !== btn.dataset.id);
+      desk.map.edges = desk.map.edges.filter((e) => e.from !== btn.dataset.id && e.to !== btn.dataset.id);
+      if (desk.map.current === btn.dataset.id) desk.map.current = desk.map.nodes[0]?.id || null;
+      save();
+      break;
+    }
+
+    case 'new': openEntryEditor(btn.dataset.kind, null); break;
+    case 'edit': openEntryEditor(btn.dataset.kind, btn.dataset.id); break;
+
+    case 'del': {
+      const kind = btn.dataset.kind;
+      const id = btn.dataset.id;
+      const arr = kind === 'lore' ? desk.lore.entries : kind === 'inv' ? desk.inventory.items : desk[kind];
+      const item = arr.find((x) => x.id === id);
+      if (!item) break;
+      if (!confirm(`Удалить «${item.name || item.title || 'запись'}»?`)) break;
+      const snap = kind === 'lore' || kind === 'inv' ? snapshotArea(desk, kind) : null;
+      if (kind === 'lore') desk.lore.entries = desk.lore.entries.filter((x) => x.id !== id);
+      else if (kind === 'inv') desk.inventory.items = desk.inventory.items.filter((x) => x.id !== id);
+      else desk[kind] = desk[kind].filter((x) => x.id !== id);
+      if (snap) pushJournal(desk, { area: kind, summary: `Удалено: ${item.name}`, snapshot: snap });
+      save();
+      break;
+    }
+
+    case 'pin': {
+      const kind = btn.dataset.kind;
+      const arr = kind === 'lore' ? desk.lore.entries : desk[kind];
+      const item = arr.find((x) => x.id === btn.dataset.id);
+      if (item) { item.pinned = !item.pinned; save(); }
+      break;
+    }
+
+    case 'loremode': desk.lore.mode = btn.dataset.v; save(); break;
+
+    case 'perm': desk.perms[btn.dataset.area] = btn.dataset.v; save(); break;
+
+    case 'invtoggle': desk.inventory.enabled = !desk.inventory.enabled; save(); break;
+    case 'invchar': desk.activeCharacter = btn.dataset.id; save(); break;
+    case 'slotstoggle': desk.inventory.slotsEnabled = !desk.inventory.slotsEnabled; save(); break;
+    case 'tagcolor': openTagColor(btn.dataset.tag); break;
+    case 'charweight': {
+      const ch = (desk.characters || []).find((c) => c.id === desk.activeCharacter);
+      if (!ch) { toast('Нет активного персонажа'); break; }
+      openEditor({ title: 'Лимит веса', fields: [{ key: 'limit', label: 'Лимит, кг', type: 'number', min: 1, value: ch.weightLimit || desk.inventory.weight.limit }], onSave: (v) => { ch.weightLimit = Math.max(1, Number(v.limit) || 20); saveChat(chat); renderDesk(); } });
+      break;
+    }
+    case 'charmoney': {
+      const ch = (desk.characters || []).find((c) => c.id === desk.activeCharacter);
+      if (!ch) { toast('Нет активного персонажа'); break; }
+      openEditor({ title: 'Деньги персонажа', fields: [
+        { key: 'name', label: 'Валюта', value: ch.money?.name || 'золото' },
+        { key: 'amount', label: 'Количество', type: 'number', value: ch.money?.amount || 0 },
+      ], onSave: (v) => { ch.money = { name: v.name || 'золото', amount: Number(v.amount) || 0 }; saveChat(chat); renderDesk(); } });
+      break;
+    }
+    case 'weighttoggle': desk.inventory.weight.enabled = !desk.inventory.weight.enabled; save(); break;
+    case 'moneytoggle': desk.inventory.money.enabled = !desk.inventory.money.enabled; save(); break;
+
+    case 'equipslot': {
+      const slot = (desk.inventory.slots || []).find((s) => s.id === btn.dataset.id);
+      if (!slot) break;
+      openEditor({ title: 'Слот', fields: [
+        { key: 'name', label: 'Название', value: slot.name },
+        { key: 'maxCount', label: 'Максимум предметов (0 — без лимита)', type: 'number', min: 0, value: slot.maxCount || 0 },
+      ], onSave: (v) => { slot.name = v.name || slot.name; slot.maxCount = Math.max(0, Number(v.maxCount) || 0); saveChat(chat); renderDesk(); } });
+      break;
+    }
+    case 'slotnew': {
+      openEditor({
+        title: 'Новый слот',
+        fields: [
+          { key: 'name', label: 'Название', value: '' },
+          { key: 'maxCount', label: 'Максимум предметов (0 — без лимита)', type: 'number', min: 0, value: 0 },
+          { key: 'maxWeight', label: 'Максимум кг (0 — без лимита)', type: 'number', min: 0, value: 0 },
+        ],
+        onSave: (v) => {
+          const res = runToolCall(desk, 'add_slot', v);
+          if (!res.ok) { toast(res.error || 'Не вышло'); return; }
+          saveChat(chat);
+          renderDesk();
+        },
+      });
+      break;
+    }
+
+    case 'slotedit': {
+      const slot = (desk.inventory.slots || []).find((s) => s.id === btn.dataset.id);
+      if (!slot) break;
+      openEditor({
+        title: 'Слот',
+        fields: [
+          { key: 'name', label: 'Название', value: slot.name },
+          { key: 'maxCount', label: 'Максимум предметов (0 — без лимита)', type: 'number', min: 0, value: slot.maxCount || 0 },
+          { key: 'maxWeight', label: 'Максимум кг (0 — без лимита)', type: 'number', min: 0, value: slot.maxWeight || 0 },
+        ],
+        onSave: (v) => {
+          slot.name = v.name || slot.name;
+          slot.maxCount = Number(v.maxCount) || 0;
+          slot.maxWeight = Number(v.maxWeight) || 0;
+          saveChat(chat);
+          renderDesk();
+        },
+      });
+      break;
+    }
+
+    case 'slotdel': {
+      if (!confirm('Удалить слот? Предметы останутся, но без слота.')) break;
+      desk.inventory.slots = (desk.inventory.slots || []).filter((s) => s.id !== btn.dataset.id);
+      desk.inventory.items.forEach((i) => { if (i.slot === btn.dataset.id) i.slot = ''; });
+      save();
+      break;
+    }
+
+    case 'weightlimit': {
+      openEditor({
+        title: 'Лимит веса',
+        fields: [{ key: 'limit', label: 'Лимит, кг', type: 'number', min: 1, value: desk.inventory.weight.limit }],
+        onSave: (v) => { desk.inventory.weight.limit = Math.max(1, Number(v.limit) || 20); saveChat(chat); renderDesk(); },
+      });
+      break;
+    }
+
+    case 'moneyedit': {
+      openEditor({
+        title: 'Деньги',
+        fields: [
+          { key: 'name', label: 'Название валюты', value: desk.inventory.money.name },
+          { key: 'amount', label: 'Количество', type: 'number', value: desk.inventory.money.amount },
+        ],
+        onSave: (v) => {
+          desk.inventory.money.name = v.name || 'золото';
+          desk.inventory.money.amount = Number(v.amount) || 0;
+          saveChat(chat); renderDesk();
+        },
+      });
+      break;
+    }
+
+    case 'rolldice': {
+      const notation = $('#diceNotation')?.value || '1d20';
+      const res = rollDice(notation);
+      if (!res.ok) { toast(res.error); break; }
+      desk.rng.last = { notation: res.notation, detail: res.detail, total: res.total };
+      desk.rng.log.unshift({ id: uid(), ts: Date.now(), notation: res.notation, detail: res.detail, total: res.total });
+      desk.rng.log = desk.rng.log.slice(0, 50);
+      save();
+      maybeCrit(desk, res);
+      break;
+    }
+
+    case 'quickdice': {
+      const res = rollDice(btn.dataset.v);
+      if (!res.ok) break;
+      desk.rng.last = { notation: res.notation, detail: res.detail, total: res.total };
+      desk.rng.log.unshift({ id: uid(), ts: Date.now(), notation: res.notation, detail: res.detail, total: res.total });
+      desk.rng.log = desk.rng.log.slice(0, 50);
+      save();
+      maybeCrit(desk, res);
+      break;
+    }
+
+    case 'rollnumber': {
+      const opts = {
+        min: Number($('#rngMin')?.value) || 1,
+        max: Number($('#rngMax')?.value) || 100,
+        step: Number($('#rngStep')?.value) || 1,
+        count: Number($('#rngCount')?.value) || 1,
+        modifier: Number($('#rngMod')?.value) || 0,
+        advantage: $('#rngAdv')?.value || 'none',
+      };
+      const res = rollInt(opts);
+      if (!res.ok) { toast(res.error); break; }
+      Object.assign(desk.rng, { min: opts.min, max: opts.max, step: opts.step, count: opts.count, modifier: opts.modifier, advantage: opts.advantage });
+      desk.rng.last = { notation: `число ${opts.min}…${opts.max}`, detail: res.detail, total: res.total };
+      desk.rng.log.unshift({ id: uid(), ts: Date.now(), notation: `число ${opts.min}…${opts.max}`, detail: res.detail, total: res.total });
+      desk.rng.log = desk.rng.log.slice(0, 50);
+      save();
+      break;
+    }
+
+    case 'pickrandom': {
+      const raw = $('#pickList')?.value || '';
+      desk.rng.pickList = raw;
+      const res = pickRandom(raw);
+      if (!res.ok) { toast(res.error); break; }
+      desk.rng.last = { notation: `выбор из ${res.pool}`, detail: res.choice, total: res.choice };
+      desk.rng.log.unshift({ id: uid(), ts: Date.now(), notation: `выбор из ${res.pool}`, detail: res.choice, total: res.choice });
+      desk.rng.log = desk.rng.log.slice(0, 50);
+      save();
+      break;
+    }
+
+    case 'clearlog': desk.rng.log = []; desk.rng.last = null; save(); break;
+
+    case 'journal': openJournal(); break;
+    case 'undo': undoJournalEntry(btn.dataset.id); break;
+
+    case 'asstcfg': openAssistantConfig(); break;
+    case 'asstclear': {
+      if (!confirm('Очистить переписку с помощником?')) break;
+      desk.assistant.messages = [];
+      save();
+      break;
+    }
+    case 'qa': assistantSend(btn.dataset.q); break;
+    case 'qaadd': addCustomAction(); break;
+    case 'asstsend': {
+      const v = $('#asstInput')?.value || '';
+      assistantSend(v);
+      break;
+    }
+
+    default: break;
+  }
+}
+
+/* ---------------------- история правок сообщений ---------------------- */
+
+function snapshotChat(chat, label) {
+  chat.snapshots = Array.isArray(chat.snapshots) ? chat.snapshots : [];
+  chat.snapshots.unshift({
+    ts: Date.now(),
+    label,
+    messages: JSON.parse(JSON.stringify(chat.messages)),
+  });
+  chat.snapshots = chat.snapshots.slice(0, 15);
+}
+
+
+function updateHud(chat) {
+  const hud = el.hud;
+  if (!hud) return;
+  const desk = chat?.desk;
+  if (!desk || !desk.hud) { hud.hidden = true; return; }
+
+  const parts = [];
+  const active = (desk.characters || []).find((c) => c.id === desk.activeCharacter);
+  const here = (desk.map?.nodes || []).find((n) => n.id === desk.map.current);
+
+  if (desk.hud.money && desk.inventory?.enabled && desk.inventory.money?.enabled) {
+    const money = (desk.synergy?.charInventory && active) ? (active.money || { name: 'золото', amount: 0 }) : desk.inventory.money;
+    parts.push('<span class="hud-item">💰 ' + escapeHtml(money.name) + ': <b>' + escapeHtml(String(money.amount ?? 0)) + '</b></span>');
+  }
+
+  if (desk.hud.time && desk.world?.enabled) {
+    const time = [here?.time || desk.world.time, here?.weather || desk.world.weather, desk.world.date].filter(Boolean).join(' · ');
+    if (time) parts.push('<span class="hud-item">🕯️ ' + escapeHtml(time) + '</span>');
+  }
+
+  if (desk.hud.location && here) {
+    parts.push('<span class="hud-item">📍 ' + escapeHtml(here.name) + '</span>');
+  }
+
+  hud.innerHTML = parts.join('');
+  hud.hidden = !parts.length;
+}
+
+function renderMinimap(chat) {
+  const box = el.minimap;
+  if (!box) return;
+  const desk = chat?.desk;
+  const concealing = !!(desk?.concealEnabled && desk?.mode === 'immersion');
+  const nodes = (desk?.map?.nodes || []).filter((n) => !concealing || !n.hidden);
+  const show = settings.ui?.minimap !== false && desk?.map?.enabled && nodes.length > 0;
+  if (!show) { box.hidden = true; return; }
+
+  const W = 104; const Hh = 74;
+  const xs = nodes.map((n) => Number.isFinite(n.x) ? n.x : 500);
+  const ys = nodes.map((n) => Number.isFinite(n.y) ? n.y : 320);
+  const minX = Math.min(...xs); const maxX = Math.max(...xs) || minX + 1;
+  const minY = Math.min(...ys); const maxY = Math.max(...ys) || minY + 1;
+  const pad = 8;
+  const sx = (x) => pad + ((x - minX) / (maxX - minX || 1)) * (W - pad * 2);
+  const sy = (y) => pad + ((y - minY) / (maxY - minY || 1)) * (Hh - pad * 2);
+
+  const lines = (desk.map.edges || []).map((e) => {
+    const a = nodes.find((n) => n.id === e.from);
+    const b = nodes.find((n) => n.id === e.to);
+    if (!a || !b) return '';
+    return '<line x1="' + sx(a.x ?? 500) + '" y1="' + sy(a.y ?? 320) + '" x2="' + sx(b.x ?? 500) + '" y2="' + sy(b.y ?? 320) + '" stroke="var(--line)" stroke-width="1"/>';
+  }).join('');
+
+  const dots = nodes.map((n) => {
+    const cur = n.id === desk.map.current;
+    return '<circle cx="' + sx(n.x ?? 500) + '" cy="' + sy(n.y ?? 320) + '" r="' + (cur ? 3.4 : 2.1) + '" fill="' + escapeHtml(n.color || (cur ? 'var(--accent)' : 'var(--muted)')) + '"' + (cur ? ' class="mm-cur"' : '') + '/>';
+  }).join('');
+
+  const pos = settings.minimapPos;
+  if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) {
+    box.style.left = Math.max(6, Math.min(window.innerWidth - W - 6, pos.x)) + 'px';
+    box.style.top = Math.max(6, Math.min(window.innerHeight - Hh - 6, pos.y)) + 'px';
+    box.style.bottom = 'auto';
+  } else {
+    box.style.left = '';
+    box.style.top = '';
+    box.style.bottom = '';
+  }
+  box.innerHTML = '<svg viewBox="0 0 ' + W + ' ' + Hh + '" width="' + W + '" height="' + Hh + '">' + lines + dots + '</svg>';
+  box.hidden = false;
+}
+
+function renderStatusChips(chat) {
+  const box = el.statusChips;
+  if (!box) return;
+  const desk = chat?.desk;
+  if (settings.ui?.statusChips === false || !desk) { box.hidden = true; return; }
+
+  const chips = [];
+  const here = (desk.map?.nodes || []).find((n) => n.id === desk.map?.current && !(desk.concealEnabled && desk.mode === 'immersion' && n.hidden));
+  const active = (desk.characters || []).find((c) => c.id === desk.activeCharacter);
+  const push = (icon, text, tool) => chips.push('<button class="status-chip" data-status="' + tool + '">' + icon + ' ' + escapeHtml(text) + '</button>');
+
+  if (desk.hud?.location && here) push('📍', here.name, 'map');
+  if (desk.hud?.time && desk.world?.enabled) {
+    const time = [here?.time || desk.world.time, here?.weather || desk.world.weather].filter(Boolean).join(' · ');
+    if (time) push('🕯️', time, 'world');
+  }
+  if (desk.hud?.money && desk.inventory?.enabled && desk.inventory.money?.enabled) {
+    const money = (desk.synergy?.charInventory && active) ? (active.money || { name: 'золото', amount: 0 }) : desk.inventory.money;
+    push('💰', String(money.amount), 'inv');
+  }
+  const activeQuests = (desk.quests || []).filter((q) => !q.done).length;
+  if (activeQuests) push('🎯', String(activeQuests), 'quests');
+
+  box.innerHTML = chips.join('');
+  box.hidden = !chips.length;
+}
+
+function applyLocationTint() {
+  const chat = currentChat();
+  const node = chat?.desk?.map?.nodes?.find((n) => n.id === chat.desk.map.current);
+  const color = node?.color || '';
+  document.documentElement.style.setProperty('--loc', color || 'transparent');
+  document.documentElement.classList.toggle('has-loc', !!color);
+}
+
+function updateUsageLabel() {
+  const el = $('.drawer-ver');
+  if (!el) return;
+  const sum = chats.reduce((a, c) => ({ i: a.i + (c.usage?.in || 0), o: a.o + (c.usage?.out || 0) }), { i: 0, o: 0 });
+  const total = sum.i + sum.o;
+  const cost = (sum.i * 0.27 + sum.o * 1.10) / 1e6;
+  el.textContent = total
+    ? 'Deep Chat v' + APP_VERSION + ' · ~' + total.toLocaleString('ru-RU') + ' ток · ~$' + cost.toFixed(4)
+    : 'Deep Chat v' + APP_VERSION + ' · неофициальный клиент';
+}
+
+function updateUndoState() {
+  const btn = $('#btnUndo');
+  if (!btn) return;
+  const chat = currentChat();
+  const has = !!(chat?.snapshots?.length);
+  btn.disabled = !has;
+  btn.title = has ? `Отменить: ${chat.snapshots[0].label}` : 'Нечего отменять';
+}
+
+function undoChat() {
+  const chat = currentChat();
+  if (!chat?.snapshots?.length) {
+    toast('Нечего отменять');
+    return;
+  }
+  const last = chat.snapshots.shift();
+  chat.messages = last.messages;
+  chat.updatedAt = Date.now();
+  saveChat(chat);
+  renderAll();
+  toast(`Отменено: ${last.label}`);
+}
+
+function deleteMessage(id, force = false) {
+  const chat = currentChat();
+  if (!force && !confirm('Удалить сообщение? Действие можно отменить кнопкой ↶.')) return;
+  const idx = chat.messages.findIndex((m) => m.id === id);
+  if (idx < 0) return;
+  snapshotChat(chat, 'удаление сообщения');
+  chat.messages.splice(idx, 1);
+  chat.updatedAt = Date.now();
+  saveChat(chat);
+  renderAll();
+  toast('Сообщение удалено');
+}
+
+function rollbackTo(id) {
+  const chat = currentChat();
+  const idx = chat.messages.findIndex((m) => m.id === id);
+  if (idx < 0) return;
+  const tail = chat.messages.length - idx - 1;
+  if (tail <= 0) {
+    toast('Это последнее сообщение');
+    return;
+  }
+  if (!confirm(`Удалить ${tail} сообщений после этого?`)) return;
+  snapshotChat(chat, `откат (−${tail})`);
+  chat.messages = chat.messages.slice(0, idx + 1);
+  chat.updatedAt = Date.now();
+  saveChat(chat);
+  renderAll();
+  toast(`Откатили на ${tail} назад`);
+}
+
+function openEditMessage(id) {
+  const chat = currentChat();
+  const msg = chat.messages.find((m) => m.id === id);
+  if (!msg) return;
+  openEditor({
+    title: msg.role === 'user' ? 'Изменить сообщение' : 'Изменить ответ',
+    fields: [
+      { key: 'content', label: 'Текст', type: 'textarea', rows: 8, value: msg.content },
+    ],
+    onSave: (v) => {
+      snapshotChat(chat, 'правка сообщения');
+      msg.content = v.content || '';
+      msg.updatedAt = Date.now();
+      chat.updatedAt = Date.now();
+      saveChat(chat);
+      renderAll();
+      toast('Сохранено');
+    },
+  });
+}
+
+function openMessageMenu(id) {
+  const chat = currentChat();
+  const msg = chat?.messages.find((m) => m.id === id);
+  if (!msg) return;
+  openSheetHtml(
+    msg.role === 'user' ? 'Ваше сообщение' : 'Ответ модели',
+    `<div class="list">
+      <button class="btn" data-msg="edit" data-id="${id}">Изменить текст</button>
+      <button class="btn" data-msg="branch" data-id="${id}">Создать развилку</button>
+      <button class="btn" data-msg="color" data-id="${id}">Цвет текста</button>
+      <button class="btn" data-msg="rollback" data-id="${id}">Откатить сюда (удалить всё после)</button>
+      <button class="btn danger" data-msg="del" data-id="${id}">Удалить сообщение</button>
+    </div>`
+  );
+}
+
+async function maybeSummarize(chat) {
+  if (settings.autoSummary === false) return;
+  const total = chat.messages.length;
+  const covered = chat.summaryAt || 0;
+  if (total < 30 || total - covered < 16) return;
+  if (chat.summarizing) return;
+  chat.summarizing = true;
+  const upto = total - 8;
+  const chunk = chat.messages.slice(covered, upto).filter((m) => m.content);
+  if (!chunk.length) { chat.summarizing = false; return; }
+
+  const text = chunk.map((m) => `${m.role === 'user' ? 'Автор' : 'Модель'}: ${m.content}`).join('\n\n').slice(-12000);
+  try {
+    let out = '';
+    await streamChat(
+      {
+        baseUrl: settings.baseUrl,
+        apiKey: settings.apiKey,
+        model: settings.model || 'deepseek-chat',
+        messages: [
+          { role: 'system', content: 'Ты архивист истории. Сожми фрагмент в 5–8 предложений: сюжет, герои, важные обещания и детали. Без оценок и вступлений.' },
+          { role: 'user', content: text },
+        ],
+        temperature: 0.3,
+        maxTokens: 600,
+      },
+      (d) => { if (d.content) out += d.content; },
+      new AbortController().signal
+    );
+    if (out.trim()) {
+      chat.summary = [chat.summary, out.trim()].filter(Boolean).join('\n').slice(-4000);
+      chat.summaryAt = upto;
+      saveChat(chat);
+    }
+  } catch { /* тихо */ } finally {
+    chat.summarizing = false;
+  }
+}
+
+function openMessageList() {
+  const chat = currentChat();
+  if (!chat || !chat.messages.length) { toast('Пока нет сообщений'); return; }
+  const rows = chat.messages.map((m, i) => `
+    <button class="msg-nav" data-goto="${m.id}">
+      <span class="msg-nav-i">${m.role === 'user' ? '🙋' : '🤖'}</span>
+      <span class="msg-nav-t">${escapeHtml((m.content || (m.reasoning ? 'размышления…' : '')).slice(0, 70))}</span>
+      <span class="msg-nav-n">${i + 1}</span>
+    </button>`).join('');
+  openSheetHtml('Лента сообщений', `<div class="list">${rows}</div>`);
+}
+
+function scrollToMessage(id) {
+  const node = el.messages.querySelector(`[data-id="${id}"]`);
+  if (!node) return;
+  node.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  node.classList.remove('flash');
+  void node.offsetWidth;
+  node.classList.add('flash');
+}
+
+function branchChat(id) {
+  const chat = currentChat();
+  const idx = chat.messages.findIndex((m) => m.id === id);
+  if (idx < 0) return;
+  const isUser = chat.messages[idx].role === 'user';
+  const keep = chat.messages.slice(0, isUser ? idx : idx + 1);
+  const draft = isUser ? chat.messages[idx].content : '';
+
+  const folderId = chat.folderId || uid();
+  const folderTitle = chat.folderTitle || chat.title || 'История';
+  chat.folderId = folderId;
+  chat.folderTitle = folderTitle;
+  saveChat(chat);
+
+  const fork = {
+    id: uid(),
+    title: `${(chat.title || 'История').slice(0, 40)} · ветка`,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    messages: JSON.parse(JSON.stringify(keep)),
+    draft,
+    desk: chat.desk ? JSON.parse(JSON.stringify(chat.desk)) : undefined,
+    snapshots: [],
+    parentId: chat.id,
+    folderId,
+    folderTitle,
+  };
+  chats.unshift(fork);
+  currentId = fork.id;
+  persist(fork);
+  el.input.value = draft;
+  autoGrow();
+  renderAll();
+  toast('Ветка создана — сообщение не отправлено');
+}
+
+let variantState = null;
+
+async function openVariantsLegacy(id) {
+  const chat = currentChat();
+  const idx = chat.messages.findIndex((m) => m.id === id);
+  const msg = idx >= 0 ? chat.messages[idx] : null;
+  if (!msg) return;
+
+  variantState = { id, list: [] };
+  openSheetHtml('Три варианта', '<div class="empty" id="variantStatus">Генерирую…</div>');
+
+  const history = buildHistory(chat, idx).slice(-12);
+  const instruction = 'Предложи ровно три РАЗНЫХ варианта продолжения. Раздели их строкой из трёх дефисов. Без нумерации и пояснений.';
+
+  try {
+    let text = '';
+    await streamChat(
+      {
+        baseUrl: settings.baseUrl,
+        apiKey: settings.apiKey,
+        model: activeModel(),
+        messages: [...history, { role: 'user', content: instruction }],
+        temperature: Math.min(1.1, (settings.temperature || 0.7) + 0.1),
+        maxTokens: 1200,
+      },
+      (d) => { if (d.content) text += d.content; },
+      new AbortController().signal
+    );
+    const list = text.split(/^\s*---\s*$/m).map((x) => x.trim()).filter(Boolean).slice(0, 3);
+    variantState.list = list;
+    renderVariants(list);
+  } catch (e) {
+    const st = document.getElementById('variantStatus');
+    if (st) st.textContent = e.message || 'Не удалось сгенерировать';
+  }
+}
+
+async function openVariants(id) {
+  const chat = currentChat();
+  const idx = chat.messages.findIndex((m) => m.id === id);
+  const msg = idx >= 0 ? chat.messages[idx] : null;
+  if (!msg) return;
+
+  toast('Генерирую три варианта…', 2600);
+  const history = buildHistory(chat, idx).slice(-12);
+  const instruction = 'Предложи ровно три РАЗНЫХ варианта продолжения. Раздели их строкой из трёх дефисов. Без нумерации и пояснений.';
+
+  try {
+    let text = '';
+    await streamChat(
+      {
+        baseUrl: settings.baseUrl,
+        apiKey: settings.apiKey,
+        model: activeModel(),
+        messages: [...history, { role: 'user', content: instruction }],
+        temperature: Math.min(1.1, (settings.temperature || 0.7) + 0.1),
+        maxTokens: 1200,
+      },
+      (d) => { if (d.content) text += d.content; },
+      new AbortController().signal
+    );
+    const list = text.split(/^\s*---\s*$/m).map((x) => x.trim()).filter(Boolean).slice(0, 3);
+    if (!list.length) { toast('Не удалось разобрать варианты'); return; }
+    snapshotChat(chat, 'варианты');
+    msg.variants = list;
+    msg.variantIndex = 0;
+    msg.content = list[0];
+    chat.updatedAt = Date.now();
+    saveChat(chat);
+    renderAll();
+    toast(list.length > 1 ? 'Готово: листайте стрелками под ответом' : 'Готово', 3000);
+  } catch (e) {
+    toast(e.message || 'Ошибка генерации', 4000);
+  }
+}
+
+function renderVariants(list) {
+  const body = $('#editorBody');
+  if (!body) return;
+  const cards = list.map((v, i) => `
+    <div class="variant">
+      <div class="variant-head">Вариант ${i + 1}</div>
+      <div class="variant-text">${renderMarkdown(v)}</div>
+      <button class="btn primary" data-variant="${i}">Выбрать этот</button>
+    </div>`).join('');
+
+  body.innerHTML = `<div class="variant-scroll">${cards}</div>
+    <div class="field"><label>Свой вариант</label>
+      <textarea id="variantOwn" rows="4" placeholder="Напишите свой текст…"></textarea></div>
+    <button class="btn" id="variantOwnApply">Применить свой</button>`;
+
+  body.querySelectorAll('[data-variant]').forEach((btn) => {
+    btn.addEventListener('click', () => applyVariant(variantState.list[Number(btn.dataset.variant)]));
+  });
+  const own = document.getElementById('variantOwnApply');
+  if (own) own.addEventListener('click', () => applyVariant(document.getElementById('variantOwn')?.value || ''));
+}
+
+function applyVariant(text) {
+  if (!text || !variantState) { closeEditor(); return; }
+  const chat = currentChat();
+  const msg = chat.messages.find((m) => m.id === variantState.id);
+  if (msg) {
+    snapshotChat(chat, 'выбор варианта');
+    msg.content = text;
+    msg.updatedAt = Date.now();
+    chat.updatedAt = Date.now();
+    saveChat(chat);
+    renderAll();
+  }
+  closeEditor();
+  toast('Вариант применён');
+}
+
+function switchVariant(id, dir) {
+  const chat = currentChat();
+  const msg = chat.messages.find((m) => m.id === id);
+  if (!msg || !msg.variants || msg.variants.length < 2) return;
+  const n = msg.variants.length;
+  msg.variantIndex = ((msg.variantIndex || 0) + dir + n) % n;
+  msg.content = msg.variants[msg.variantIndex];
+  msg.updatedAt = Date.now();
+  chat.updatedAt = Date.now();
+  saveChat(chat);
+  renderAll();
+}
+
+function openTagColor(name) {
+  const chat = currentChat();
+  const desk = deskOf(chat);
+  if (!desk) return;
+  const palette = ['', '#ff7b7b', '#ffcf7a', '#9ee493', '#7fd6f0', '#82aaff', '#c9a0ff', '#ff9ecf', '#ffffff'];
+  openSheetHtml('Цвет тега «' + name + '»', '<div class="swatches">' + palette.map((c) =>
+    '<button class="swatch" data-tagcolor="' + (c || '') + '" style="background:' + (c || 'var(--elev-2)') + '">' + (c ? '' : '×') + '</button>'
+  ).join('') + '</div><p class="tool-hint">Цвет применяется ко всем предметам с этим тегом.</p>');
+
+  document.querySelectorAll('[data-tagcolor]').forEach((b) => b.addEventListener('click', () => {
+    if (!desk.inventory.tagColors) desk.inventory.tagColors = {};
+    if (b.dataset.tagcolor) desk.inventory.tagColors[name] = b.dataset.tagcolor;
+    else delete desk.inventory.tagColors[name];
+    saveChat(chat);
+    renderDesk();
+    closeEditor();
+  }));
+}
+
+function openTextColor(id) {
+  const chat = currentChat();
+  const msg = chat.messages.find((m) => m.id === id);
+  if (!msg) return;
+  const palette = ['', '#ff7b7b', '#ffcf7a', '#9ee493', '#7fd6f0', '#82aaff', '#c9a0ff', '#ff9ecf'];
+  openSheetHtml('Цвет текста', '<div class="swatches">' + palette.map((c) =>
+    '<button class="swatch" data-color="' + (c || '') + '" style="background:' + (c || 'var(--elev-2)') + '">' + (c ? '' : '×') + '</button>'
+  ).join('') + '</div><section class="field"><label>Или HEX-код</label><input id="colorHex" type="text" value="' + escapeHtml(msg.color || '') + '" placeholder="#ffcc00"></section><button class="btn primary" id="colorApply">Применить</button>');
+
+  document.querySelectorAll('[data-color]').forEach((b) => b.addEventListener('click', () => {
+    msg.color = b.dataset.color || '';
+    saveChat(chat);
+    renderAll();
+    closeEditor();
+  }));
+  const ap = document.getElementById('colorApply');
+  if (ap) ap.addEventListener('click', () => {
+    const v = document.getElementById('colorHex')?.value.trim() || '';
+    msg.color = /^#?[0-9a-fA-F]{3,8}$/.test(v) ? (v.startsWith('#') ? v : '#' + v) : '';
+    saveChat(chat);
+    renderAll();
+    closeEditor();
+  });
+}
+
+const drawerPanel = () => $('.drawer-panel', el.drawer);
+const drawerBackdrop = () => $('.drawer-backdrop', el.drawer);
+
+function panelWidth() {
+  return Math.min(window.innerWidth * 0.86, 330);
+}
+
+let drawerHideTimer = null;
+let drawerSettleTimer = null;
+
+function openDrawer() {
+  clearTimeout(drawerHideTimer);
+  el.drawer.hidden = false;
+  renderChatList();
+  refreshBackupNote();
+  el.drawer.classList.remove('dragging');
+  requestAnimationFrame(() => el.drawer.classList.add('open'));
+}
+
+function closeDrawer() {
+  el.drawer.classList.remove('open');
+  el.drawer.classList.remove('dragging');
+  el.search.value = '';
+  clearTimeout(drawerHideTimer);
+  drawerHideTimer = setTimeout(() => {
+    if (!el.drawer.classList.contains('open')) el.drawer.hidden = true;
+  }, 260);
+}
+
+/** Двигает панель «за пальцем»: p = 0 закрыто, 1 открыто */
+function applyDrag(p) {
+  const clamped = Math.max(0, Math.min(1, p));
+  drawerPanel().style.transform = `translateX(${(-100 + clamped * 100).toFixed(2)}%)`;
+  drawerBackdrop().style.opacity = String((clamped * 0.55).toFixed(3));
+  return clamped;
+}
+
+function beginDrag() {
+  el.drawer.hidden = false;
+  el.drawer.classList.remove('open');
+  el.drawer.classList.add('dragging');
+  renderChatList();
+  refreshBackupNote();
+}
+
+function settleDrag(open) {
+  const panel = drawerPanel();
+  const back = drawerBackdrop();
+  el.drawer.classList.remove('dragging');
+  panel.style.transform = `translateX(${open ? '0%' : '-100%'})`;
+  back.style.opacity = open ? '0.55' : '0';
+  clearTimeout(drawerSettleTimer);
+  drawerSettleTimer = setTimeout(() => {
+    el.drawer.classList.toggle('open', open);
+    panel.style.removeProperty('transform');
+    back.style.removeProperty('opacity');
+    clearTimeout(drawerHideTimer);
+    if (!open) el.drawer.hidden = true;
+  }, 270);
+}
+
+/* ------------------------------ настройки ------------------------------ */
+
+const UI_LABELS = {
+  deskSections: 'Секции стола',
+  previews: 'Превью плиток',
+  badges: 'Бейджи внимания',
+  graphHighlight: 'Подсветка графов',
+  weightBar: 'Полоса веса',
+  equipGrid: 'Сетка экипировки',
+  avatars: 'Аватары',
+  detailSheet: 'Панель деталей',
+  minimap: 'Мини-карта',
+  kanban: 'Канбан квестов',
+  timeline: 'Таймлайн мира',
+  statusChips: 'Статус-чипы',
+  journal: 'Журнал хода',
+  fog: 'Туман войны',
+  movingGrid: 'Движущаяся сетка',
+  viewTransitions: 'Переходы экранов',
+  swipeActions: 'Свайп-действия',
+};
+
+function fillSettingsForm() {
+  $('#skKey').value = settings.apiKey || '';
+  $('#skBase').value = settings.baseUrl || '';
+  $('#skModel').value = settings.model || 'deepseek-chat';
+  $('#skTemp').value = String(settings.temperature ?? 0.75);
+  $('#tempVal').textContent = String(settings.temperature ?? 0.75);
+  $('#skMax').value = String(settings.maxTokens ?? 4096);
+  $('#skSys').value = settings.systemPrompt || '';
+  $('#skAutoTrim').checked = settings.autoTrim !== false;
+  $('#skSmooth').checked = settings.smoothOutput === true;
+  $('#skSmoothSpeed').value = String(settings.smoothSpeed || 80);
+  $('#skMenuMode').value = settings.menuMode || 'long';
+  $('#skConceal').checked = settings.conceal === true;
+  const uiBox = $('#uiToggles');
+  if (uiBox) {
+    uiBox.innerHTML = Object.entries(UI_LABELS).map(([k, label]) =>
+      '<label class="check"><input type="checkbox" data-ui="' + k + '"' + (settings.ui?.[k] !== false ? ' checked' : '') + '><span>' + label + '</span></label>'
+    ).join('');
+    uiBox.querySelectorAll('[data-ui]').forEach((cb) => cb.addEventListener('change', () => {
+      settings = { ...settings, ui: { ...settings.ui, [cb.dataset.ui]: cb.checked } };
+      saveSettings(settings);
+      renderDesk();
+      renderAll();
+    }));
+  }
+  $('#skMaxCtx').value = String(settings.maxContext ?? 64000);
+  applyTheme(settings.theme || 'dark');
+}
+
+async function refreshStorage() {
+  const info = await storageInfo();
+  const modeEl = $('#storageMode');
+  const badgeEl = $('#storageBadge');
+  const usageEl = $('#storageUsage');
+  const barEl = $('#storageBar');
+  const hintEl = $('#storageHint');
+
+  if (!modeEl) return;
+
+  modeEl.textContent = info.mode === 'idb' ? 'IndexedDB' : 'localStorage';
+  usageEl.textContent = formatBytes(info.usage || 0);
+
+  const pct = info.quota ? Math.min(100, (info.usage / info.quota) * 100) : 0;
+  barEl.style.width = `${Math.max(1.5, pct)}%`;
+
+  if (info.persistent) {
+    badgeEl.textContent = 'постоянное';
+    badgeEl.className = 'badge ok';
+    hintEl.textContent = `Браузер обещал не удалять данные. Резервная копия всё равно нужна: очистка браузера стирает всё. Объём: ${formatBytes(info.quota || 0)}.`;
+  } else {
+    badgeEl.textContent = 'может быть удалено';
+    badgeEl.className = 'badge warn';
+    hintEl.textContent = 'Браузер может вытеснить данные при нехватке места (особенно Safari на iOS). Установите приложение на экран «Домой» и скачайте резервную копию.';
+  }
+}
+
+async function refreshBackupNote() {
+  if (!el.backupNote) return;
+  const meta = getMeta();
+  const last = Number(meta.lastBackupAt) || 0;
+  const days = last ? Math.floor((Date.now() - last) / 86400000) : null;
+  const stale = !last || days >= 14;
+
+  el.backupNote.hidden = !stale;
+  if (!stale) return;
+  el.backupText.textContent = last
+    ? `Копия: ${days} дн. назад — пора обновить`
+    : 'Резервная копия ещё не создавалась';
+}
+
+function openSettings() {
+  fillSettingsForm();
+  el.settings.hidden = false;
+  $('#testResult').textContent = '';
+  $('#testResult').className = 'test-result';
+  ensurePersistent().then(() => refreshStorage());
+  refreshStorage();
+}
+
+function closeSettings() {
+  el.settings.hidden = true;
+}
+
+/* ------------------------------- экспорт/импорт ------------------------------- */
+
+function exportChat(kind) {
+  const chat = currentChat();
+  if (!chat || !chat.messages.length) {
+    toast('Нечего экспортировать');
+    return;
+  }
+
+  if (kind === 'json') {
+    download(`${safeName(chat.title)}.json`, JSON.stringify(chat, null, 2), 'application/json');
+    toast('JSON сохранён');
+    return;
+  }
+
+  const lines = [
+    `# ${chat.title}`,
+    '',
+    `_Модель: ${chat.messages.find((m) => m.model)?.model || activeModel()} · ${new Date(chat.createdAt).toLocaleString('ru-RU')}_`,
+    '',
+  ];
+  for (const m of chat.messages) {
+    if (m.role === 'user') {
+      lines.push('**Вы:**', '', m.content, '');
+    } else if (m.content) {
+      if (m.reasoning) lines.push('<details><summary>Размышления</summary>', '', m.reasoning, '', '</details>', '');
+      lines.push('**Deep Chat:**', '', m.content, '');
+    }
+  }
+  download(`${safeName(chat.title)}.md`, lines.join('\n'), 'text/markdown');
+  toast('Markdown сохранён');
+}
+
+function exportAll() {
+  if (!chats.length) {
+    toast('Пока нечего сохранять');
+    return;
+  }
+  const payload = {
+    app: 'deep-chat',
+    version: 2,
+    exportedAt: new Date().toISOString(),
+    chats,
+  };
+  download(`deep-chat-копия-${dateStamp()}.json`, JSON.stringify(payload, null, 2), 'application/json');
+  setMeta({ lastBackupAt: Date.now() });
+  refreshBackupNote();
+  refreshStorage();
+  toast(`Копия: ${chats.length} чатов`);
+}
+
+async function importAll(file) {
+  try {
+    const text = await file.text();
+    const data = JSON.parse(text);
+    const list = Array.isArray(data) ? data : data?.chats;
+    if (!Array.isArray(list)) throw new Error('В файле нет списка чатов');
+
+    let added = 0;
+    let updated = 0;
+
+    for (const raw of list) {
+      if (!raw || typeof raw.id !== 'string' || !Array.isArray(raw.messages)) continue;
+      const existing = chats.find((c) => c.id === raw.id);
+      if (!existing) {
+        chats.push(raw);
+        added++;
+      } else if ((raw.updatedAt || 0) > (existing.updatedAt || 0)) {
+        Object.assign(existing, raw);
+        updated++;
+      }
+    }
+
+    await saveChats(chats);
+    renderAll();
+    toast(`Импорт: добавлено ${added}, обновлено ${updated}`, 4200);
+  } catch (e) {
+    toast(`Не удалось импортировать: ${e.message}`, 4200);
+  }
+}
+
+/* --------------------------- экспорт/импорт стола --------------------------- */
+
+function exportDesk() {
+  const chat = currentChat();
+  const desk = deskOf(chat);
+  if (!chat || !desk) return;
+  const payload = {
+    app: 'deep-chat-desk',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    chat: { id: chat.id, title: chat.title },
+    desk,
+  };
+  download(`стол-${safeName(chat.title)}-${dateStamp()}.json`, JSON.stringify(payload, null, 2), 'application/json');
+  toast('Стол сохранён в файл');
+}
+
+async function importDesk(file) {
+  const chat = currentChat();
+  if (!chat) return;
+  try {
+    const data = JSON.parse(await file.text());
+    chat.desk = normalizeDesk(data.desk || data);
+    saveChat(chat);
+    $('#deskMenu').hidden = true;
+    renderDesk();
+    renderAll();
+    toast('Стол импортирован');
+  } catch (e) {
+    toast(`Не удалось импортировать стол: ${e.message}`, 4000);
+  }
+}
+
+/* ------------------------------- меню чата ------------------------------- */
+
+function openChatMenu(id) {
+  menuChatId = id;
+  const c = chats.find((x) => x.id === id);
+  el.menuTitle.textContent = c ? (c.title || 'Чат') : 'Чат';
+  el.chatMenu.hidden = false;
+}
+
+function closeChatMenu() {
+  el.chatMenu.hidden = true;
+  menuChatId = null;
+}
+
+/* -------------------------------- свайпы -------------------------------- */
+
+function ensureDeskChat() {
+  if (!currentChat()) {
+    createChat();
+    renderAll();
+  }
+  return currentChat();
+}
+
+function beginDeskDrag() {
+  const d = elDesk();
+  ensureDeskChat();
+  d.hidden = false;
+  d.classList.remove('open');
+  d.classList.add('dragging');
+  if (!d.querySelector('.desk-grid')) renderDesk();
+}
+
+function applyDrawerDrag(p) {
+  const clamped = Math.max(0, Math.min(1, p));
+  drawerPanel().style.transform = `translateX(${(-100 + clamped * 100).toFixed(2)}%)`;
+  drawerBackdrop().style.opacity = String((clamped * 0.55).toFixed(3));
+  return clamped;
+}
+
+/** Стол живёт справа: p = 0 за правым краем, 1 — на экране */
+function applyDeskDrag(p) {
+  const clamped = Math.max(0, Math.min(1, p));
+  elDesk().style.transform = `translateX(${((1 - clamped) * 100).toFixed(2)}%)`;
+  return clamped;
+}
+
+function settleDesk(open) {
+  const d = elDesk();
+  d.classList.remove('dragging');
+  if (open) {
+    d.style.transform = 'translateX(0)';
+    clearTimeout(drawerSettleTimer);
+    drawerSettleTimer = setTimeout(() => {
+      d.classList.add('open');
+      d.style.removeProperty('transform');
+    }, 280);
+  } else {
+    d.style.transform = 'translateX(100%)';
+    clearTimeout(drawerSettleTimer);
+    drawerSettleTimer = setTimeout(() => {
+      d.classList.remove('open');
+      d.style.removeProperty('transform');
+      d.hidden = true;
+    }, 280);
+  }
+}
+
+function bindSwipe() {
+  const blocked = '.code-block, .md table, input, textarea, select, [contenteditable]';
+  let drag = null;
+
+  const anySheetOpen = () => !el.settings.hidden || !el.chatMenu.hidden || !$('#deskMenu').hidden || !$('#deskEditor').hidden;
+
+  document.addEventListener('touchstart', (e) => {
+    drag = null;
+    if (e.touches.length !== 1) return;
+    if (anySheetOpen()) return;
+
+    const target = e.target;
+    const t = e.touches[0];
+    const base = { x: t.clientX, y: t.clientY, lastX: t.clientX, lastT: Date.now(), decided: false, active: false, progress: 0 };
+
+    if (target.closest('.drawer-panel')) {
+      drag = { ...base, mode: 'drawer-close' };
+      return;
+    }
+
+    if (target.closest('.desk')) {
+      if (deskView !== 'grid' || target.closest(blocked)) return;
+      drag = { ...base, mode: 'desk-close', progress: 1 };
+      return;
+    }
+
+    if (target.closest(blocked) || target.closest('.sheet') || !el.drawer.hidden) return;
+
+    drag = { ...base, mode: 'pick' };
+  }, { passive: true });
+
+  document.addEventListener('touchmove', (e) => {
+    if (!drag || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const dx = t.clientX - drag.x;
+    const dy = t.clientY - drag.y;
+    drag.lastX = t.clientX;
+    drag.lastT = Date.now();
+
+    if (!drag.decided) {
+      if (Math.abs(dx) < 9) return;
+      if (Math.abs(dy) > Math.abs(dx) * 1.2) { drag = null; return; }
+
+      let mode = drag.mode;
+      if (mode === 'pick') mode = dx > 0 ? 'drawer-open' : 'desk-open';
+      if (mode === 'drawer-close' && dx > 0) { drag = null; return; }   // панель закрываем движением влево
+      if (mode === 'desk-close' && dx < 0) { drag = null; return; }     // стол закрываем движением вправо
+
+      drag.mode = mode;
+      drag.decided = true;
+      drag.active = true;
+      if (mode === 'drawer-open') beginDrag();
+      else if (mode === 'desk-open') beginDeskDrag();
+    }
+
+    const W = window.innerWidth || 390;
+    if (drag.mode === 'drawer-open') drag.progress = applyDrawerDrag(Math.abs(dx) / W);
+    else if (drag.mode === 'drawer-close') drag.progress = applyDrawerDrag(1 - Math.abs(dx) / W);
+    else if (drag.mode === 'desk-open') drag.progress = applyDeskDrag(Math.abs(dx) / W);
+    else if (drag.mode === 'desk-close') drag.progress = applyDeskDrag(1 - Math.abs(dx) / W);
+
+    if (e.cancelable) e.preventDefault();
+  }, { passive: false });
+
+  const finish = () => {
+    if (!drag) return;
+    const d = drag;
+    drag = null;
+    if (!d.active) return;
+
+    // Открытие — только если вытянули на 35% ширины экрана, закрытие — от 30%.
+    const OPEN_AT = 0.35;
+    const CLOSE_AT = 0.3;
+    const dragged = 1 - d.progress;
+
+    if (d.mode === 'drawer-open') settleDrag(d.progress >= OPEN_AT);
+    else if (d.mode === 'drawer-close') settleDrag(dragged < CLOSE_AT);
+    else if (d.mode === 'desk-open') settleDesk(d.progress >= OPEN_AT);
+    else if (d.mode === 'desk-close') settleDesk(dragged < CLOSE_AT);
+  };
+
+  document.addEventListener('touchend', finish, { passive: true });
+  document.addEventListener('touchcancel', () => {
+    if (drag?.active) {
+      if (drag.mode.startsWith('drawer')) settleDrag(drag.mode === 'drawer-close');
+      else settleDesk(drag.mode === 'desk-close');
+    }
+    drag = null;
+  }, { passive: true });
+}
+
+/* -------------------------------- события -------------------------------- */
+
+function bindSettings() {
+  const save = (patch) => {
+    settings = { ...settings, ...patch };
+    saveSettings(settings);
+    updateModelPill();
+    updateSendState();
+  };
+
+  $('#skKey').addEventListener('input', (e) => save({ apiKey: e.target.value.trim() }));
+  $('#skBase').addEventListener('input', (e) => save({ baseUrl: e.target.value.trim() }));
+  $('#skModel').addEventListener('input', (e) => save({ model: e.target.value.trim() || 'deepseek-chat' }));
+  $('#skSys').addEventListener('input', (e) => save({ systemPrompt: e.target.value }));
+  $('#skTemp').addEventListener('input', (e) => {
+    $('#tempVal').textContent = e.target.value;
+    save({ temperature: Number(e.target.value) });
+  });
+  $('#skMax').addEventListener('input', (e) => save({ maxTokens: clamp(Number(e.target.value) || 4096, 64, 8192) }));
+  $('#skMaxCtx').addEventListener('input', (e) => save({ maxContext: clamp(Number(e.target.value) || 64000, 4000, 131072) }));
+  $('#skAutoTrim').addEventListener('change', (e) => save({ autoTrim: e.target.checked }));
+  $('#skSmooth').addEventListener('change', (e) => save({ smoothOutput: e.target.checked }));
+  $('#skSmoothSpeed').addEventListener('change', (e) => save({ smoothSpeed: Number(e.target.value) || 80 }));
+  $('#skMenuMode').addEventListener('change', (e) => save({ menuMode: e.target.value }));
+  $('#skConceal').addEventListener('change', (e) => { save({ conceal: e.target.checked }); renderDesk(); renderAll(); });
+
+  $('#btnEye').addEventListener('click', () => {
+    const f = $('#skKey');
+    f.type = f.type === 'password' ? 'text' : 'password';
+  });
+
+  $$('.presets button', el.settings).forEach((b) => {
+    b.addEventListener('click', () => {
+      $('#skBase').value = b.dataset.base;
+      save({ baseUrl: b.dataset.base });
+    });
+  });
+
+  $('#presetChips').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-preset]');
+    if (!btn) return;
+    const key = btn.dataset.preset;
+    const text = key === 'clear' ? '' : PROMPT_PRESETS[key] || '';
+    $('#skSys').value = text;
+    save({ systemPrompt: text });
+    toast(key === 'clear' ? 'Промпт очищен' : 'Шаблон применён');
+  });
+
+  $('#themeGrid').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-theme]');
+    if (!btn) return;
+    applyTheme(btn.dataset.theme, { save: true });
+  });
+
+  $('#btnTest').addEventListener('click', async () => {
+    const out = $('#testResult');
+    out.className = 'test-result';
+    out.textContent = 'Проверяю…';
+    if (!settings.apiKey) {
+      out.className = 'test-result bad';
+      out.textContent = 'Сначала вставьте API-ключ.';
+      return;
+    }
+    const res = await checkConnection({ baseUrl: settings.baseUrl, apiKey: settings.apiKey });
+    out.className = `test-result ${res.ok ? 'ok' : 'bad'}`;
+    out.textContent = res.message;
+  });
+
+  $('#btnBackup').addEventListener('click', exportAll);
+  $('#btnBackupDrawer').addEventListener('click', exportAll);
+  $('#btnUpdate').addEventListener('click', forceUpdate);
+  $('#btnImport').addEventListener('click', () => $('#importFile').click());
+  $('#importFile').addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (file) await importAll(file);
+  });
+
+  $('#btnExportMd').addEventListener('click', () => exportChat('md'));
+  $('#btnExportJson').addEventListener('click', () => exportChat('json'));
+
+  $('#btnClearAll').addEventListener('click', async () => {
+    if (!confirm('Удалить все чаты? Сначала лучше скачать резервную копию.')) return;
+    chats = [];
+    currentId = null;
+    await clearChats();
+    saveCurrent(null);
+    renderAll();
+    closeSettings();
+    toast('Все чаты удалены');
+  });
+}
+
+function bindEvents() {
+  el.btnNew.addEventListener('click', () => {
+    if (busy) { toast('Дождитесь ответа или остановите его'); return; }
+    createChat();
+    el.input.value = '';
+    renderAll();
+    el.input.focus();
+  });
+
+  el.btnNewDrawer.addEventListener('click', () => {
+    if (busy) { toast('Дождитесь ответа или остановите его'); return; }
+    createChat();
+    el.input.value = '';
+    renderAll();
+    closeDrawer();
+    el.input.focus();
+  });
+
+  el.btnDrawer.addEventListener('click', openDrawer);
+  $$('[data-close-drawer]', el.drawer).forEach((n) => n.addEventListener('click', closeDrawer));
+
+  el.btnSettings.addEventListener('click', () => { closeDrawer(); openSettings(); });
+  $$('[data-close-sheet]', el.settings).forEach((n) => n.addEventListener('click', closeSettings));
+  $$('[data-close-menu]', el.chatMenu).forEach((n) => n.addEventListener('click', closeChatMenu));
+
+  el.btnModel.addEventListener('click', openSettings);
+  el.search.addEventListener('input', renderChatList);
+
+  /* ---- авторский стол ---- */
+  $('#btnDesk').addEventListener('click', () => openDesk('grid'));
+  $('#deskBack').addEventListener('click', deskBack);
+  $('#deskMenuBtn').addEventListener('click', () => { $('#deskMenu').hidden = false; });
+  $$('[data-close-deskmenu]').forEach((n) => n.addEventListener('click', () => { $('#deskMenu').hidden = true; }));
+  elDeskBody().addEventListener('click', (e) => {
+    const g = e.target.closest('.mg-node');
+    if (!g) {
+      elDeskBody().querySelectorAll('.mg-svg .focus').forEach((n) => n.classList.remove('focus'));
+      elDeskBody().querySelectorAll('.mg-svg .dim').forEach((n) => n.classList.remove('dim'));
+      return;
+    }
+    const svg = g.closest('.mg-svg');
+    const id = g.dataset.node || g.dataset.rnode;
+    const isMap = !!g.dataset.node;
+    const focusOn = !g.classList.contains('focus');
+
+    svg.querySelectorAll('.mg-node').forEach((n) => n.classList.remove('focus'));
+    svg.querySelectorAll('.mg-node').forEach((n) => n.classList.toggle('dim', focusOn && n !== g));
+    svg.querySelectorAll('line').forEach((ln) => {
+      const mine = isMap
+        ? (ln.dataset.from === id || ln.dataset.to === id)
+        : (ln.dataset.rf === id || ln.dataset.rt === id);
+      ln.classList.toggle('hi', focusOn && mine);
+    });
+    if (focusOn) g.classList.add('focus');
+
+    if (settings.ui?.detailSheet !== false && focusOn) openNodeDetails(id, isMap ? 'map' : 'char');
+  });
+
+  bindSwipeCards(elDeskBody());
+  elDeskBody().addEventListener('click', deskAction);
+
+  bindRelationDrag({
+    body: elDeskBody(),
+    getChat: currentChat,
+    getDesk: deskOf,
+    save: saveChat,
+    render: renderDesk,
+    blocked: () => {
+      const dsk = deskOf(currentChat());
+      if (!dsk) return true;
+      if (settings.conceal && dsk.mode === 'immersion') return true;
+      return (dsk.relMode || 'view') !== 'edit';
+    },
+  });
+
+  let panDrag = null;
+  const graphModeOf = (svg) => {
+    const dsk = deskOf(currentChat());
+    if (!dsk) return 'view';
+    if (settings.conceal && dsk.mode === 'immersion') return 'view';
+    return svg && svg.id === 'relGraph' ? (dsk.relMode || 'view') : (dsk.map.mode || 'view');
+  };
+
+  elDeskBody().addEventListener('pointerdown', (e) => {
+    const svg = e.target.closest('.mg-svg');
+    if (!svg || e.target.closest('.mg-node')) return;
+    if (graphModeOf(svg) !== 'view') return;
+    const vb = svg.viewBox.baseVal;
+    panDrag = { svg, sx: e.clientX, sy: e.clientY, vb: { x: vb.x, y: vb.y, w: vb.width, h: vb.height }, moved: false };
+  });
+  elDeskBody().addEventListener('touchmove', (e) => {
+    if (e.target.closest('.mg-svg')) e.preventDefault();
+  }, { passive: false });
+
+  document.addEventListener('gesturestart', (e) => {
+    if (e.target.closest && e.target.closest('.mg-svg')) e.preventDefault();
+  }, { passive: false });
+
+  document.addEventListener('pointermove', (e) => {
+    if (!panDrag) return;
+    const rect = panDrag.svg.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const kx = panDrag.vb.w / rect.width;
+    const ky = panDrag.vb.h / rect.height;
+    panDrag.svg.setAttribute('viewBox',
+      (panDrag.vb.x - (e.clientX - panDrag.sx) * kx) + ' ' + (panDrag.vb.y - (e.clientY - panDrag.sy) * ky) + ' ' + panDrag.vb.w + ' ' + panDrag.vb.h);
+    if (Math.hypot(e.clientX - panDrag.sx, e.clientY - panDrag.sy) > 4) panDrag.moved = true;
+  }, { passive: true });
+  document.addEventListener('pointerup', () => {
+    if (!panDrag) return;
+    const d = panDrag;
+    panDrag = null;
+    if (!d.moved) return;
+    const vb = d.svg.viewBox.baseVal;
+    const cam = { x: vb.x, y: vb.y, w: vb.width, h: vb.height };
+    const chat = currentChat();
+    const desk = deskOf(chat);
+    if (!desk) return;
+    if (d.svg.id === 'relGraph') desk.relCam = cam;
+    else desk.map.cam = cam;
+    saveChat(chat);
+  }, { passive: true });
+
+  let graphDrag = null;
+  elDeskBody().addEventListener('pointerdown', (e) => {
+    if (settings.conceal && deskOf(currentChat())?.mode === 'immersion') return;
+    const g = e.target.closest('.mg-node');
+    if (!g) return;
+    const svg = g.closest('.mg-svg');
+    if (graphModeOf(svg) !== 'edit') return;
+    if (!g) return;
+    graphDrag = { id: g.dataset.node, moved: false, x: e.clientX, y: e.clientY, svg: g.closest('svg') };
+    e.preventDefault();
+  });
+  document.addEventListener('pointermove', (e) => {
+    if (!graphDrag) return;
+    const dx = e.clientX - graphDrag.x;
+    const dy = e.clientY - graphDrag.y;
+    if (!graphDrag.moved && Math.hypot(dx, dy) < 5) return;
+    graphDrag.moved = true;
+    const rect = graphDrag.svg.getBoundingClientRect();
+    const vb = graphDrag.svg.viewBox.baseVal;
+    const px = vb.x + ((e.clientX - rect.left) / rect.width) * vb.width;
+    const py = vb.y + ((e.clientY - rect.top) / rect.height) * vb.height;
+    const g = graphDrag.svg.querySelector('[data-node="' + graphDrag.id + '"]');
+    if (g) {
+      const c = g.querySelector('circle');
+      const tx = g.querySelector('text');
+      if (c) { c.setAttribute('cx', px); c.setAttribute('cy', py); }
+      if (tx) { tx.setAttribute('x', px); tx.setAttribute('y', py + 44); }
+    }
+    graphDrag.px = px;
+    graphDrag.py = py;
+
+    // линии и подписи тянутся за узлом
+    graphDrag.svg.querySelectorAll('line[data-from], line[data-to]').forEach((ln) => {
+      if (ln.dataset.from !== graphDrag.id && ln.dataset.to !== graphDrag.id) return;
+      const circle = (id) => graphDrag.svg.querySelector('[data-node="' + id + '"] circle');
+      const from = circle(ln.dataset.from);
+      const to = circle(ln.dataset.to);
+      if (!from || !to) return;
+      ln.setAttribute('x1', from.getAttribute('cx'));
+      ln.setAttribute('y1', from.getAttribute('cy'));
+      ln.setAttribute('x2', to.getAttribute('cx'));
+      ln.setAttribute('y2', to.getAttribute('cy'));
+      const label = graphDrag.svg.querySelector('text[data-lf="' + ln.dataset.from + '"][data-lt="' + ln.dataset.to + '"]');
+      if (label) {
+        const x1 = Number(from.getAttribute('cx'));
+        const y1 = Number(from.getAttribute('cy'));
+        const x2 = Number(to.getAttribute('cx'));
+        const y2 = Number(to.getAttribute('cy'));
+        label.setAttribute('x', (x1 + x2) / 2);
+        label.setAttribute('y', (y1 + y2) / 2 - 8);
+      }
+    });
+  });
+  document.addEventListener('pointerup', () => {
+    if (!graphDrag) return;
+    const d = graphDrag;
+    graphDrag = null;
+    if (!d.moved) { openNodeEditor(d.id); return; }
+    const chat = currentChat();
+    const desk = deskOf(chat);
+    const node = desk?.map.nodes.find((n) => n.id === d.id);
+    if (node) {
+      node.x = Math.round(d.px);
+      node.y = Math.round(d.py);
+      saveChat(chat);
+      renderDesk();
+    }
+  });
+  // --- пинч-зум графа ---
+  const gPointers = new Map();
+  let gPinch = null;
+
+  elDeskBody().addEventListener('pointerdown', (e) => {
+    const svg = e.target.closest('.mg-svg');
+    if (!svg) return;
+    if (graphModeOf(svg) !== 'view') return;
+    gPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (gPointers.size === 2) {
+      const [a, b] = [...gPointers.values()];
+      const vb = svg.viewBox.baseVal;
+      gPinch = {
+        dist: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)),
+        cx: vb.x + vb.width / 2,
+        cy: vb.y + vb.height / 2,
+        box: { x: vb.x, y: vb.y, w: vb.width, h: vb.height },
+        svg,
+      };
+      graphDrag = null;
+    }
+  }, true);
+
+  document.addEventListener('pointermove', (e) => {
+    if (!gPointers.has(e.pointerId)) return;
+    gPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (!gPinch || gPointers.size < 2) return;
+    const [a, b] = [...gPointers.values()];
+    const dist = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y));
+    const k = gPinch.dist / dist;
+    const w = gPinch.box.w * k;
+    const h = w * 0.64;
+    const x = gPinch.cx - w / 2;
+    const y = gPinch.cy - h / 2;
+    gPinch.svg.setAttribute('viewBox', `${x.toFixed(1)} ${y.toFixed(1)} ${w.toFixed(1)} ${h.toFixed(1)}`);
+    gPinch.moved = true;
+  }, { passive: true });
+
+  const persistCam = (svg) => {
+    if (!svg) return;
+    const vb = svg.viewBox.baseVal;
+    const chat = currentChat();
+    const desk = deskOf(chat);
+    if (!desk) return;
+    const cam = { x: vb.x, y: vb.y, w: vb.width, h: vb.height };
+    if (svg.id === 'relGraph') desk.relCam = cam;
+    else desk.map.cam = cam;
+    saveChat(chat);
+  };
+
+  document.addEventListener('pointerup', (e) => {
+    gPointers.delete(e.pointerId);
+    if (gPointers.size < 2) { if (gPinch && gPinch.moved) persistCam(gPinch.svg); gPinch = null; }
+  }, { passive: true });
+  document.addEventListener('pointercancel', (e) => {
+    gPointers.delete(e.pointerId);
+    if (gPointers.size < 2) gPinch = null;
+  }, { passive: true });
+
+  elDeskBody().addEventListener('change', (e) => {
+    const t = e.target;
+    if (t.dataset && t.dataset.tool) {
+      settings.tools = { ...(settings.tools || {}), [t.dataset.tool]: t.checked };
+      saveSettings(settings);
+      renderDesk();
+    } else if (t.dataset && t.dataset.a === 'narrator') {
+      setNarrator(t.checked);
+      renderDesk();
+    } else if (t.id === 'critValue' || t.id === 'critSides' || t.id === 'critStyle') {
+      const chat = currentChat();
+      const desk = deskOf(chat);
+      if (desk) {
+        desk.rng.crit = {
+          value: Number(document.getElementById('critValue')?.value) || 20,
+          sides: Number(document.getElementById('critSides')?.value) || 20,
+          style: document.getElementById('critStyle')?.value || 'flash',
+        };
+        saveChat(chat);
+      }
+    } else if (t.dataset && t.dataset.journalOpen) {
+      openDesk('journal');
+    } else if (t.id === 'worldDate' || t.id === 'worldTime' || t.id === 'worldWeather') {
+      const chat = currentChat();
+      const desk = deskOf(chat);
+      if (desk) {
+        desk.world.date = document.getElementById('worldDate')?.value || '';
+        desk.world.time = document.getElementById('worldTime')?.value || '';
+        desk.world.weather = document.getElementById('worldWeather')?.value || '';
+        saveChat(chat);
+      }
+    } else if (t.id === 'mapMove') {
+      const chat = currentChat();
+      const desk = deskOf(chat);
+      if (desk) { desk.map.move = t.value; saveChat(chat); }
+    } else if (t.dataset && t.dataset.hud) {
+      const chat = currentChat();
+      const desk = deskOf(chat);
+      if (desk) {
+        desk.hud = { ...desk.hud, [t.dataset.hud]: t.checked };
+        saveChat(chat);
+        updateHud(chat);
+      }
+    } else if (t.dataset && t.dataset.syn) {
+      const chat = currentChat();
+      const desk = deskOf(chat);
+      if (desk) {
+        desk.synergy = { ...desk.synergy, [t.dataset.syn]: t.checked };
+        saveChat(chat);
+      }
+    } else if (t.id === 'animSelect') {
+      settings.animations = t.value;
+      saveSettings(settings);
+      applyAnim();
+    }
+  });
+  elDeskBody().addEventListener('input', (e) => {
+    if (e.target.id === 'abSearch') {
+      const chat = currentChat();
+      const desk = deskOf(chat);
+      if (desk) {
+        desk.abQuery = e.target.value;
+        saveChat(chat);
+        renderDesk();
+        const box = document.getElementById('abSearch');
+        if (box) { box.focus(); try { box.setSelectionRange(box.value.length, box.value.length); } catch { /* ignore */ } }
+      }
+      return;
+    }
+    if (e.target.id === 'invSearch') {
+      const chat = currentChat();
+      const desk = deskOf(chat);
+      if (desk) {
+        desk.invQuery = e.target.value;
+        saveChat(chat);
+        renderDesk();
+        const box = document.getElementById('invSearch');
+        if (box) { box.focus(); try { box.setSelectionRange(box.value.length, box.value.length); } catch { /* ignore */ } }
+      }
+      return;
+    }
+    if (e.target.id === 'asstInput') {
+      e.target.style.height = 'auto';
+      e.target.style.height = `${Math.min(e.target.scrollHeight, 130)}px`;
+    }
+  });
+  elDeskBody().addEventListener('keydown', (e) => {
+    if (e.target.id === 'asstInput' && e.key === 'Enter' && !e.shiftKey && !isTouch) {
+      e.preventDefault();
+      assistantSend(e.target.value);
+    }
+  });
+  $$('[data-close-editor]').forEach((n) => n.addEventListener('click', closeEditor));
+  $('#editorBody').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-undo]');
+    if (b) { undoJournalEntry(b.dataset.undo); closeEditor(); openJournal(); return; }
+
+    const go = e.target.closest('[data-goto]');
+    if (go) { closeEditor(); scrollToMessage(go.dataset.goto); return; }
+
+    const m = e.target.closest('[data-msg]');
+    if (!m) return;
+    const id = m.dataset.id;
+    const act = m.dataset.msg;
+    closeEditor();
+    if (act === 'edit') openEditMessage(id);
+    else if (act === 'del') { deleteMessage(id); }
+    else if (act === 'rollback') rollbackTo(id);
+    else if (act === 'branch') branchChat(id);
+    else if (act === 'color') openTextColor(id);
+  });
+
+  $('#btnDeskExport').addEventListener('click', exportDesk);
+  $('#btnDeskImport').addEventListener('click', () => $('#deskImportFile').click());
+  $('#deskImportFile').addEventListener('change', async (e) => {
+    const f = e.target.files?.[0];
+    e.target.value = '';
+    if (f) await importDesk(f);
+  });
+  $('#btnDeskJournal').addEventListener('click', () => { $('#deskMenu').hidden = true; openJournal(); });
+  $('#btnDeskClear').addEventListener('click', () => {
+    const chat = currentChat();
+    if (!chat || !confirm('Очистить стол? Блокнот, записки, лорбук и инвентарь будут удалены.')) return;
+    chat.desk = defaultDesk();
+    saveChat(chat);
+    $('#deskMenu').hidden = true;
+    renderDesk();
+    renderAll();
+    toast('Стол очищен');
+  });
+
+  el.chatList.addEventListener('click', (e) => {
+    const folder = e.target.closest('[data-folder]');
+    if (folder) {
+      const id = folder.dataset.folder;
+      if (expandedFolders.has(id)) expandedFolders.delete(id); else expandedFolders.add(id);
+      renderChatList();
+      return;
+    }
+    const more = e.target.closest('[data-more]');
+    if (more) {
+      e.stopPropagation();
+      openChatMenu(more.closest('.chat-row').dataset.id);
+      return;
+    }
+    const row = e.target.closest('.chat-row');
+    if (row) openChat(row.dataset.id);
+  });
+
+  $('#btnRename').addEventListener('click', () => {
+    const c = chats.find((x) => x.id === menuChatId);
+    closeChatMenu();
+    if (!c) return;
+    const name = prompt('Название чата', c.title || '');
+    if (name === null) return;
+    c.title = name.trim() || 'Без названия';
+    c.updatedAt = Date.now();
+    saveChat(c);
+    renderChatList();
+    toast('Переименовано');
+  });
+
+  $('#btnDeleteChat').addEventListener('click', async () => {
+    const id = menuChatId;
+    const c = chats.find((x) => x.id === id);
+    closeChatMenu();
+    if (!c) return;
+    if (!confirm(`Удалить чат «${c.title}»?`)) return;
+    await deleteChat(id);
+  });
+
+  el.input.addEventListener('input', () => {
+    autoGrow();
+    updateSendState();
+    saveDraftSoon();
+  });
+
+  el.input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      if (e.ctrlKey || e.metaKey) { e.preventDefault(); sendMessage(); return; }
+      if (e.shiftKey) return;
+      if (!isTouch) { e.preventDefault(); sendMessage(); }
+    }
+  });
+
+  el.btnSend.addEventListener('click', () => sendMessage());
+  $('#btnUndo').addEventListener('click', undoChat);
+  // мини-карта: перетаскивание и сохранение позиции
+  let minimapDrag = null;
+  el.minimap.addEventListener('pointerdown', (e) => {
+    const r = el.minimap.getBoundingClientRect();
+    minimapDrag = { dx: e.clientX - r.left, dy: e.clientY - r.top, moved: false, sx: e.clientX, sy: e.clientY };
+    try { el.minimap.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
+    e.preventDefault();
+  });
+  el.minimap.addEventListener('pointermove', (e) => {
+    if (!minimapDrag) return;
+    if (Math.hypot(e.clientX - minimapDrag.sx, e.clientY - minimapDrag.sy) > 4) minimapDrag.moved = true;
+    const w = el.minimap.offsetWidth;
+    const h = el.minimap.offsetHeight;
+    const x = Math.min(window.innerWidth - w - 6, Math.max(6, e.clientX - minimapDrag.dx));
+    const y = Math.min(window.innerHeight - h - 6, Math.max(6, e.clientY - minimapDrag.dy));
+    el.minimap.style.left = x + 'px';
+    el.minimap.style.top = y + 'px';
+    el.minimap.style.bottom = 'auto';
+  });
+  const endMinimap = () => {
+    if (!minimapDrag) return;
+    const moved = minimapDrag.moved;
+    minimapDrag = null;
+    if (!moved) { openDesk('map'); return; }
+    const r = el.minimap.getBoundingClientRect();
+    settings = { ...settings, minimapPos: { x: Math.round(r.left), y: Math.round(r.top) } };
+    saveSettings(settings);
+  };
+  el.minimap.addEventListener('pointerup', endMinimap);
+  el.minimap.addEventListener('pointercancel', endMinimap);
+
+  $('#btnNav').addEventListener('click', openMessageList);
+  $('#btnMode').addEventListener('click', openModeSheet);
+  $('#minimap').addEventListener('click', () => { openDesk('map'); });
+  $('#statusChips').addEventListener('click', (e) => {
+    const chip = e.target.closest('[data-status]');
+    if (!chip) return;
+    openDesk(chip.dataset.status);
+  });
+  el.btnStop.addEventListener('click', stopStreaming);
+
+  el.btnThink.addEventListener('click', () => {
+    settings.deepThink = !settings.deepThink;
+    saveSettings(settings);
+    updateModelPill();
+    toast(settings.deepThink ? 'Глубокое размышление включено' : 'Обычный режим');
+  });
+
+  el.chips.addEventListener('click', (e) => {
+    const chip = e.target.closest('.chip');
+    if (!chip) return;
+    el.input.value = chip.dataset.prompt || '';
+    autoGrow();
+    updateSendState();
+    sendMessage();
+  });
+
+  let lastTap = { id: null, ts: 0 };
+  el.messages.addEventListener('click', (e) => {
+    if (settings.menuMode !== 'double') return;
+    const node = e.target.closest('.msg');
+    if (!node) return;
+    if (e.target.closest('button, a, .code-block')) return;
+    const now = Date.now();
+    if (lastTap.id === node.dataset.id && now - lastTap.ts < 340) {
+      openMessageMenu(node.dataset.id);
+      lastTap = { id: null, ts: 0 };
+    } else {
+      lastTap = { id: node.dataset.id, ts: now };
+    }
+  });
+
+  let lpTimer = null;
+  let lpStart = null;
+  el.messages.addEventListener('pointerdown', (e) => {
+    const node = e.target.closest('.msg');
+    if (!node) return;
+    if (settings.menuMode === 'double') return;
+    if (e.target.closest('button, a, .code-block, .md table')) return;
+    lpStart = { x: e.clientX, y: e.clientY };
+    clearTimeout(lpTimer);
+    lpTimer = setTimeout(() => {
+      if (navigator.vibrate && navigator.userActivation?.isActive) navigator.vibrate(12);
+      openMessageMenu(node.dataset.id);
+      lpTimer = null;
+    }, 480);
+  });
+  document.addEventListener('pointermove', (e) => {
+    if (!lpTimer || !lpStart) return;
+    if (Math.hypot(e.clientX - lpStart.x, e.clientY - lpStart.y) > 9) {
+      clearTimeout(lpTimer);
+      lpTimer = null;
+    }
+  }, { passive: true });
+  document.addEventListener('pointerup', () => { clearTimeout(lpTimer); lpTimer = null; }, { passive: true });
+  document.addEventListener('contextmenu', (e) => {
+    const node = e.target.closest('.msg');
+    if (!node) return;
+    e.preventDefault();
+    if (settings.menuMode === 'double') return;
+    openMessageMenu(node.dataset.id);
+  });
+
+  el.scroller.addEventListener('scroll', () => {
+    const b = $('#btnDown');
+    if (b) b.hidden = nearBottom();
+  }, { passive: true });
+  $('#btnDown').addEventListener('click', () => scrollToBottom(true));
+
+  el.messages.addEventListener('click', async (e) => {
+    const pa = e.target.closest('[data-paccept]');
+    if (pa) { acceptPending(pa.dataset.paccept); return; }
+    const pr = e.target.closest('[data-preject]');
+    if (pr) { rejectPending(pr.dataset.preject); return; }
+
+    const vp = e.target.closest('[data-vprev]');
+    if (vp) { switchVersion(vp.dataset.vprev, -1); return; }
+    const vn = e.target.closest('[data-vnext]');
+    if (vn) { switchVersion(vn.dataset.vnext, 1); return; }
+    const em = e.target.closest('[data-editmsg]');
+    if (em) { openEditMessage(em.closest('.msg')?.dataset.id); return; }
+    const rb = e.target.closest('[data-rollback]');
+    if (rb) { rollbackTo(rb.closest('.msg')?.dataset.id); return; }
+    const dm = e.target.closest('[data-delmsg]');
+    if (dm) { deleteMessage(dm.closest('.msg')?.dataset.id); return; }
+
+
+    const copyCode = e.target.closest('[data-copy]');
+    if (copyCode) {
+      const code = copyCode.closest('.code-block')?.querySelector('code');
+      if (code) {
+        await copyText(code.textContent);
+        copyCode.textContent = 'Скопировано';
+        setTimeout(() => { copyCode.textContent = 'Копировать'; }, 1400);
+      }
+      return;
+    }
+
+    const copyMsg = e.target.closest('[data-copy-msg]');
+    if (copyMsg) {
+      const node = copyMsg.closest('.msg');
+      const msg = currentChat()?.messages.find((m) => m.id === node?.dataset.id);
+      if (msg) {
+        await copyText(msg.content);
+        toast('Скопировано');
+      }
+      return;
+    }
+
+    const cont = e.target.closest('[data-continue]');
+    if (cont) { continueStory(); return; }
+
+    const regen = e.target.closest('[data-regen]');
+    if (regen) {
+      regenerate(regen.closest('.msg')?.dataset.id);
+      return;
+    }
+
+    const retry = e.target.closest('[data-retry]');
+    if (retry) {
+      regenerate(retry.closest('.msg')?.dataset.id);
+      return;
+    }
+
+    const toggle = e.target.closest('[data-toggle-reasoning]');
+    if (toggle) {
+      const box = toggle.closest('.reasoning');
+      const open = box.dataset.open === 'true';
+      box.dataset.open = open ? 'false' : 'true';
+      const msg = currentChat()?.messages.find((m) => m.id === box.closest('.msg')?.dataset.id);
+      if (msg) { msg.reasoningOpen = !open; saveChat(currentChat()); }
+    }
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if (!$('#deskEditor').hidden) closeEditor();
+    else if (!$('#deskMenu').hidden) $('#deskMenu').hidden = true;
+    else if (!el.settings.hidden) closeSettings();
+    else if (!el.chatMenu.hidden) closeChatMenu();
+    else if (!elDesk().hidden) closeDesk();
+    else if (!el.drawer.hidden) closeDrawer();
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) persist();
+  });
+
+  window.addEventListener('beforeunload', () => persist());
+
+  bindSwipe();
+}
+
+/* --------------------------------- PWA --------------------------------- */
+
+async function forceUpdate() {
+  toast('Сбрасываю кэш и обновляю…', 3000);
+  try {
+    if ('serviceWorker' in navigator) {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      await Promise.all(regs.map((r) => r.unregister()));
+    }
+    if (globalThis.caches) {
+      const keys = await caches.keys();
+      await Promise.all(keys.map((k) => caches.delete(k)));
+    }
+  } catch { /* ignore */ }
+
+  const url = new URL(location.href);
+  url.searchParams.set('fresh', String(Date.now()));
+  location.replace(url.toString());
+}
+
+function bindPWA() {
+  const btn = $('#btnInstall');
+
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredPrompt = e;
+    btn.classList.remove('hidden');
+  });
+
+  btn.addEventListener('click', async () => {
+    if (!deferredPrompt) {
+      toast('Меню браузера → «Установить приложение»');
+      return;
+    }
+    deferredPrompt.prompt();
+    await deferredPrompt.userChoice;
+    deferredPrompt = null;
+    btn.classList.add('hidden');
+    refreshStorage();
+  });
+
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+    navigator.serviceWorker.register('./sw.js').catch(() => { /* офлайн не критичен */ });
+  }
+}
+
+/* --------------------------------- boot --------------------------------- */
+
+async function boot() {
+  const loaded = await initChats();
+  chats = loaded.chats;
+  chats.forEach((c) => { c.desk = c.desk ? normalizeDesk(c.desk) : defaultDesk(); });
+
+  if (!chats.some((c) => c.id === currentId)) currentId = chats[0]?.id || null;
+  if (currentId) saveCurrent(currentId);
+
+  bindSettings();
+  bindEvents();
+  bindPWA();
+
+  try {
+    if (new URLSearchParams(location.search).has('new')) {
+      createChat();
+      history.replaceState({}, '', location.pathname);
+    }
+  } catch { /* ignore */ }
+
+  fillSettingsForm();
+  applyTheme(settings.theme || 'dark');
+  applyAnim();
+  renderAll();
+  autoGrow();
+  updateSendState();
+  refreshBackupNote();
+
+  const verEl = $('#appVersion');
+  if (verEl) verEl.textContent = `v${APP_VERSION}`;
+
+
+  if (loaded.migrated > 0) {
+    toast(`История перенесена в надёжное хранилище: ${loaded.migrated} чатов`, 4200);
+  }
+
+  ensurePersistent().then(() => refreshStorage());
+
+  if (!settings.apiKey) {
+    setTimeout(() => {
+      toast('Укажите API-ключ в настройках', 3600);
+      openSettings();
+    }, 600);
+  }
+}
+
+boot();
+
+
+/* отладочный доступ для автотестов */
+if (typeof window !== 'undefined') {
+  window.__dcState = () => ({ chat: currentChat(), desk: currentChat()?.desk });
+  window.__dcTools = () => toolDefinitions(deskOf(currentChat()), { enabled: settings.tools }).map((x) => x.function.name);
+  window.__dcRefresh = () => { renderAll(); renderDesk(); };
+  window.__dcUpdate = (id) => { const m = currentChat()?.messages.find((x) => x.id === id); if (m) updateMessageNode(m); };
+  window.__dcSet = (patch) => { settings = { ...settings, ...patch }; saveSettings(settings); updateSendState(); return settings; };
+}
