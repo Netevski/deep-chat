@@ -15,7 +15,7 @@ export function relationsSectionHtml(desk, escapeHtml) {
       const nm = (id) => chars.find((c) => c.id === id)?.name || '—';
       return '<div class="card"><div class="card-main">'
         + '<div class="card-title">' + escapeHtml(nm(r.from)) + ' → ' + escapeHtml(nm(r.to)) + '</div>'
-        + '<div class="card-meta">' + escapeHtml(r.label || '') + '</div>'
+        + '<div class="card-meta">' + escapeHtml(r.label || '') + (r.hidden ? ' <span class="badge muted">скрыта</span>' : '') + '</div>'
         + '</div><div class="card-actions">'
         + '<button class="icon-btn small" data-a="relvis" data-id="' + r.id + '">' + (r.hidden ? '🙈' : '👁') + '</button>'
         + '<button class="icon-btn small" data-a="reldel" data-id="' + r.id + '">🗑</button>'

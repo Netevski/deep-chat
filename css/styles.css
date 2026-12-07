@@ -1555,3 +1555,7 @@ button:focus:not(:focus-visible), input:focus:not(:focus-visible), textarea:focu
   border: 1px solid var(--line); background: var(--inset); color: var(--text);
   font-size: 12px; line-height: 1.45; resize: vertical;
 }
+
+
+/* отключённая сетка графов */
+.no-grid .mg-svg rect[fill^="url"] { display: none; }

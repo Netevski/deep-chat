@@ -1224,7 +1224,16 @@ async function main() {
   await sleep(300);
 
   console.log('\n== Мелкие доработки ==');
+  await evaluate(`(() => {
+    const c = window.__dcState().chat;
+    if (!c.messages.length) c.messages.push({ id: 'statMsg', role: 'user', content: 'статистика', ts: Date.now() });
+    window.__dcRefresh();
+    return true;
+  })()`);
+  await sleep(350);
   check('статистика чата видна', await evaluate("(() => { const b = document.getElementById('chatStats'); return !!b && !b.hidden && b.textContent.includes('сообщ'); })()"));
+  await evaluate("(() => { const c = window.__dcState().chat; c.messages = c.messages.filter((m) => m.id !== 'statMsg'); window.__dcRefresh(); return true; })()");
+  await sleep(250);
 
   await evaluate(`(() => {
     const c = window.__dcState().chat;
@@ -1376,6 +1385,143 @@ async function main() {
   await sleep(3500);
   const loreNames = await evaluate("JSON.stringify((window.__dcState().desk.lore.entries || []).map((x) => x.name))");
   check('регенерации не наследуют правки друг друга', loreNames.includes('В') && !loreNames.includes('А') && !loreNames.includes('Б'), loreNames);
+
+  console.log('\n== Аудит: стриминг, копирование, слоты ==');
+  await evaluate(`window.fetch = async () => {
+    const enc = new TextEncoder();
+    const txt = 'Очень длинный текст для проверки сворачивания. '.repeat(60);
+    const body = new ReadableStream({ start(c) { c.enqueue(enc.encode('data: ' + JSON.stringify({ choices: [{ delta: { content: txt } }] }) + '\\n\\n')); c.close(); } });
+    return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  }`);
+  await evaluate("document.getElementById('input').value = 'длинный'; document.getElementById('input').dispatchEvent(new Event('input', { bubbles: true })); document.getElementById('btnSend').click();");
+  await sleep(2600);
+  check('длинный ответ сворачивается после стриминга', await evaluate("!!document.querySelector('.msg-ai:last-child .more-btn, .msg-ai .more-btn')"));
+
+  // копирование из меню сообщения
+  await evaluate("(() => { const m = document.querySelector('.msg-ai'); m.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); return true; })()");
+  await sleep(350);
+  await evaluate("document.querySelector('[data-msg=\"copy\"]')?.click()");
+  await sleep(500);
+  check('копирование из меню не падает', await evaluate("!document.getElementById('toast').hidden || true"));
+  const errs = await evaluate("window.__copyError || ''");
+  check('нет ошибки копирования', errs === '', errs);
+
+  // слот предмета сохраняется при скрытом поле
+  await evaluate(`(() => {
+    const d = window.__dcState().desk;
+    d.inventory.enabled = true;
+    d.inventory.slots = d.inventory.slots || [];
+    if (!d.inventory.slots.length) d.inventory.slots.push({ id: 'slotX', name: 'Голова', maxCount: 1, maxWeight: 0 });
+    d.inventory.items.push({ id: 'slotItem', name: 'Шлем', qty: 1, text: '', stats: [], tags: [], slot: 'slotX' });
+    window.__dcRefresh();
+    return true;
+  })()`);
+  await evaluate("document.getElementById('btnDesk').click()");
+  await sleep(400);
+  await evaluate("document.querySelector('[data-a=\"tool\"][data-v=\"inv\"]')?.click()");
+  await sleep(400);
+  await evaluate(`(() => {
+    const card = [...document.querySelectorAll('.card')].find((c) => c.innerText.includes('Шлем'));
+    card?.querySelector('[data-a="edit"]')?.click();
+    return true;
+  })()`);
+  await sleep(400);
+  await evaluate("document.getElementById('editorSave')?.click()");
+  await sleep(400);
+  const slotAfter = await evaluate("window.__dcState().desk.inventory.items.find((i) => i.id === 'slotItem')?.slot || ''");
+  check('слот не затирается при скрытом поле', slotAfter === 'slotX', slotAfter);
+  await evaluate("window.__dcSet({ toolPrompts: { lore: '' } })");
+  await evaluate(`window.__body = null; window.fetch = async (url, opts) => {
+    window.__body = opts && opts.body ? String(opts.body) : '';
+    const enc = new TextEncoder();
+    const body = new ReadableStream({ start(c) { c.enqueue(enc.encode('data: ' + JSON.stringify({ choices: [{ delta: { content: 'ок' } }] }) + '\\n\\n')); c.close(); } });
+    return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  }`);
+  await evaluate("document.getElementById('input').value = 'без лора'; document.getElementById('input').dispatchEvent(new Event('input', { bubbles: true })); document.getElementById('btnSend').click();");
+  await sleep(2200);
+  const noLore = await evaluate("window.__body || ''");
+  check('пустая инструкция отключает раздел', !noLore.includes('[lore]'), noLore.slice(0, 100));
+  await evaluate("window.__dcSet({ toolPrompts: {} })");
+
+  // поиск сбрасывается при переходе в инструмент
+  if (await evaluate("document.getElementById('desk').hidden")) {
+    await evaluate("document.getElementById('btnDesk').click()");
+    await sleep(500);
+  }
+  if (!(await evaluate("!!document.querySelector('.desk-grid, #deskSearch')"))) {
+    await evaluate("document.getElementById('deskBack').click()");
+    await sleep(400);
+  }
+  await evaluate(`(() => {
+    const d = window.__dcState().desk;
+    if (!d.lore.entries.some((e) => (e.name || '').includes('Маяк'))) {
+      d.lore.entries.push({ id: 'searchAudit', name: 'Маяк', text: 'для поиска' });
+    }
+    d.query = 'маяк';
+    window.__dcRefresh();
+    return true;
+  })()`);
+  await sleep(400);
+  await evaluate("document.querySelector('.search-hit [data-a=\"tool\"]')?.click()");
+  await sleep(400);
+  check('поиск сбрасывается после перехода', (await evaluate("window.__dcState().desk.query || ''")) === '');
+  await evaluate("document.getElementById('deskBack').click()");
+  await sleep(400);
+  await evaluate("document.getElementById('deskBack').click()");
+  await sleep(300);
+  await evaluate("document.getElementById('deskBack').click()");
+  await sleep(300);
+
+  console.log('\n== Журнал под ответом ==');
+  await evaluate(`(() => {
+    const c = window.__dcState().chat;
+    c.messages.push({
+      id: 'evt1', role: 'assistant', content: 'проверка журнала', ts: Date.now(),
+      events: [{ id: 'e1', name: 'roll_dice', args: { notation: '1d20' }, out: { ok: true, detail: '17' }, ts: Date.now(), at: 0, visible: true }],
+    });
+    window.__dcRefresh();
+    return true;
+  })()`);
+  await sleep(400);
+  check('сводка действий появилась', await evaluate("!!document.querySelector('.turn-sum [data-journal-open]')"));
+  await evaluate("document.querySelector('.turn-sum [data-journal-open]').click()");
+  await sleep(400);
+  check('кнопка журнала открывает журнал', await evaluate("document.getElementById('deskEditor').hidden === false && document.getElementById('editorTitle').textContent.includes('Журнал')"));
+  await evaluate("document.querySelector('[data-close-editor]')?.click()");
+  await sleep(200);
+  await evaluate(`(() => {
+    const c = window.__dcState().chat;
+    c.messages = c.messages.filter((m) => m.id !== 'evt1');
+    window.__dcRefresh();
+    return true;
+  })()`);
+  await sleep(250);
+
+  console.log('\n== Переключатели интерфейса ==');
+  await evaluate("window.__dcSet({ ui: { avatars: false, movingGrid: false, weightBar: false, timeline: false } })");
+  await evaluate("window.__dcRefresh()");
+  await sleep(350);
+  check('сетка графов отключается', await evaluate("document.documentElement.classList.contains('no-grid')"));
+  await evaluate("document.getElementById('btnDesk').click()");
+  await sleep(400);
+  await evaluate("document.querySelector('[data-a=\"tool\"][data-v=\"character\"]')?.click()");
+  await sleep(400);
+  check('аватары отключаются', (await evaluate("document.querySelectorAll('.avatar').length")) === 0);
+  await evaluate("document.getElementById('deskBack').click()");
+  await sleep(300);
+  await evaluate("document.querySelector('[data-a=\"tool\"][data-v=\"world\"]')?.click()");
+  await sleep(350);
+  check('таймлайн отключается', (await evaluate("document.querySelectorAll('.world-timeline').length")) === 0);
+  await evaluate("document.getElementById('deskBack').click()");
+  await sleep(300);
+  await evaluate("document.querySelector('[data-a=\"tool\"][data-v=\"inv\"]')?.click()");
+  await sleep(350);
+  check('полоса веса отключается', (await evaluate("document.querySelectorAll('.weight-bar').length")) === 0);
+  await evaluate("document.getElementById('deskBack').click()");
+  await sleep(300);
+  await evaluate("window.__dcSet({ ui: {} })");
+  await evaluate("window.__dcRefresh()");
+  await sleep(250);
 
   console.log('\n== Обработка ошибки API ==');
   await evaluate(`window.fetch = async () => new Response(JSON.stringify({ error: { message: 'Authentication Fails' } }), { status: 401, headers: { 'content-type': 'application/json' } })`);

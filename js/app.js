@@ -16,7 +16,7 @@ import {
 } from './desk.js';
 
 /* ------------------------------- helpers ------------------------------- */
-const APP_VERSION = '1.22.0';
+const APP_VERSION = '1.23.0';
 const BOOT_TS = Date.now();
 const dicePlayed = new Map();
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -76,7 +76,8 @@ function buildToolGuide() {
       if (!settings.conceal) continue;
     } else if (!toolVisible(key)) continue;
     const custom = settings.toolPrompts?.[key];
-    const text = (custom === undefined || custom === null || String(custom).trim() === '') ? def : custom;
+    const hasCustom = custom !== undefined && custom !== null;
+    const text = hasCustom ? custom : def;
     if (String(text).trim()) parts.push('[' + key + ']\n' + String(text).trim());
   }
   return parts.length ? '[ИНСТРУКЦИИ ПО СИСТЕМАМ]\n' + parts.join('\n\n') : '';
@@ -506,6 +507,40 @@ function updateMessageNode(m) {
     if (body.innerHTML !== html) body.innerHTML = html;
   }
 
+  const long = !m.pending && !m.error && (m.content || '').length > COLLAPSE_LIMIT;
+  let moreBtn = node.querySelector('.more-btn');
+  if (long) {
+    if (!moreBtn) {
+      moreBtn = document.createElement('button');
+      moreBtn.className = 'more-btn';
+      moreBtn.dataset.more = m.id;
+      const menuEl = node.querySelector('.msg-menu');
+      if (menuEl) node.insertBefore(moreBtn, menuEl); else node.appendChild(moreBtn);
+    }
+    const open = expandedMsgs.has(m.id);
+    node.classList.toggle('collapsed', !open);
+    moreBtn.textContent = open ? 'Свернуть' : 'Показать полностью';
+  } else if (moreBtn) {
+    moreBtn.remove();
+    node.classList.remove('collapsed');
+  }
+
+  let turnSum = node.querySelector('.turn-sum');
+  if (settings.ui?.journal !== false && m.events && m.events.length && !m.pending) {
+    if (!turnSum) {
+      turnSum = document.createElement('div');
+      turnSum.className = 'turn-sum';
+      const menuEl2 = node.querySelector('.msg-menu');
+      if (menuEl2) node.insertBefore(turnSum, menuEl2); else node.appendChild(turnSum);
+    }
+    turnSum.innerHTML = m.events.map((ev) => {
+      const i = toolEventInfo(ev);
+      return '<span class="tsum">' + i.icon + ' ' + escapeHtml(i.label) + (i.detail ? ': ' + escapeHtml(String(i.detail)) : '') + '</span>';
+    }).join('') + '<button class="mini-btn" data-journal-open="1">Журнал</button>';
+  } else if (turnSum) {
+    turnSum.remove();
+  }
+
   let actions = node.querySelector('.msg-menu');
   const wantActions = !m.pending && !!m.content && !m.error;
   if (wantActions) {
@@ -530,6 +565,7 @@ function renderAll({ keepScroll = false } = {}) {
   updateUndoState();
   updateUsageLabel();
   applyLocationTint();
+  document.documentElement.classList.toggle('no-grid', settings.ui?.movingGrid === false);
   updateHud(currentChat());
   renderMinimap(currentChat());
   renderStatusChips(currentChat());
@@ -598,6 +634,7 @@ function updateChatStats() {
   const chat = currentChat();
   if (!chat || settings.ui?.chatStats === false) { box.hidden = true; return; }
   const n = chat.messages.filter((m) => m.content).length;
+  if (!n) { box.hidden = true; return; }
   const usage = chat.usage || { in: 0, out: 0 };
   const total = (usage.in || 0) + (usage.out || 0);
   const approx = total || chat.messages.reduce((a, m) => a + estimateTokens(m.content || ''), 0);
@@ -1189,6 +1226,8 @@ function openDesk(tool = 'grid') {
 }
 
 function closeDesk() {
+  const dsk = deskOf();
+  if (dsk && dsk.query) dsk.query = '';
   const d = elDesk();
   d.classList.remove('open');
   d.classList.remove('dragging');
@@ -1221,6 +1260,7 @@ function renderDesk() {
   $('#deskTitle').textContent = DESK_TITLES[deskView] || 'Авторский стол';
   $('#deskSub').innerHTML = `<span>${escapeHtml(chat?.title || '')}</span>`;
 
+  if (elDesk().hidden && desk.query) desk.query = '';
   const body = elDeskBody();
   const top = body.scrollTop;
   switch (deskView) {
@@ -1739,8 +1779,10 @@ function openEntryEditor(kind, id) {
           item.weight = Number(v.weight) || 0;
           item.stats = parseStats(v.stats);
           item.tags = parseTagList(v.tags);
-          const slot = (desk.inventory.slots || []).find((s) => s.name === v.slot);
-          item.slot = slot ? slot.id : '';
+          if (Object.prototype.hasOwnProperty.call(v, 'slot')) {
+            const slot = (desk.inventory.slots || []).find((s) => s.name === v.slot);
+            item.slot = slot ? slot.id : '';
+          }
           item.owner = (desk.characters || []).find((c) => c.name === v.owner)?.id || '';
         } else item.title = v.title || 'Без названия';
         item.text = v.text || '';
@@ -2043,7 +2085,7 @@ function characterHtml(desk) {
   const list = chars.length
     ? `<div class="list">${chars.map((c) => `
       <div class="card char-card${c.id === active?.id ? ' active' : ''}" data-a="charswitch" data-id="${c.id}">
-        <span class="avatar"${c.color ? ` style="background:${escapeHtml(c.color)}"` : ''}>${escapeHtml(c.emoji || (c.name || '?').trim().charAt(0).toUpperCase())}</span>
+        ${settings.ui?.avatars === false ? '' : `<span class="avatar"${c.color ? ` style="background:${escapeHtml(c.color)}"` : ''}>${escapeHtml(c.emoji || (c.name || '?').trim().charAt(0).toUpperCase())}</span>`}
         <div class="card-main">
           <div class="card-title">${c.id === active?.id ? '★ ' : ''}${escapeHtml(c.name || 'Без имени')}</div>
           ${c.description ? `<div class="card-text">${escapeHtml(c.description)}</div>` : ''}
@@ -2449,9 +2491,9 @@ function worldHtml(desk) {
       <input type="checkbox" data-a="worldtoggle"${w.enabled ? ' checked' : ''}>
       <span>Передавать время и погоду модели</span>
     </label>
-    <div class="world-timeline" role="group" aria-label="Время суток">
+    ${settings.ui?.timeline === false ? '' : `<div class="world-timeline" role="group" aria-label="Время суток">
       ${['утро', 'день', 'вечер', 'ночь'].map((p) => `<button class="phase${(desk.world.time || '').toLowerCase().includes(p) ? ' on' : ''}" data-a="worldtime" data-v="${p}">${p}</button>`).join('')}
-    </div>
+    </div>`}
     ${desk.world.weather ? `<p class="tool-hint">Погода: ${escapeHtml(desk.world.weather)}</p>` : ''}
     <section class="field"><label>Дата в мире</label>
       <input id="worldDate" type="text" value="${escapeHtml(w.date)}" placeholder="12 число Месяца Пепла"></section>
@@ -2693,7 +2735,7 @@ let deskAction = (e) => {
   const save = () => { saveChat(chat); renderDesk(); };
 
   switch (a) {
-    case 'tool': withViewTransition(() => { deskView = btn.dataset.v; renderDesk(); }); break;
+    case 'tool': desk.query = ''; withViewTransition(() => { deskView = btn.dataset.v; renderDesk(); }); break;
     case 'back': withViewTransition(() => deskBack()); break;
     case 'undoentry': undoJournalEntry(btn.dataset.id); break;
 
@@ -3041,10 +3083,12 @@ function updateHud(chat) {
   if (!desk || !desk.hud) { hud.hidden = true; return; }
 
   const parts = [];
-  const active = (desk.characters || []).find((c) => c.id === desk.activeCharacter);
-  const here = (desk.map?.nodes || []).find((n) => n.id === desk.map.current);
+  const immersion = !!(desk.concealEnabled && desk.mode === 'immersion');
+  const activeRaw = (desk.characters || []).find((c) => c.id === desk.activeCharacter);
+  const active = activeRaw && !(immersion && activeRaw.hidden) ? activeRaw : null;
+  const here = (desk.map?.nodes || []).find((n) => n.id === desk.map.current && !(immersion && n.hidden));
 
-  if (desk.hud.money && desk.inventory?.enabled && desk.inventory.money?.enabled) {
+  if (desk.hud.money && desk.inventory?.enabled && desk.inventory.money?.enabled && !(active && active.invEnabled === false)) {
     const money = (desk.synergy?.charInventory && active) ? (active.money || { name: 'золото', amount: 0 }) : desk.inventory.money;
     parts.push('<span class="hud-item">💰 ' + escapeHtml(money.name) + ': <b>' + escapeHtml(String(money.amount ?? 0)) + '</b></span>');
   }
@@ -3114,7 +3158,9 @@ function renderStatusChips(chat) {
 
   const chips = [];
   const here = (desk.map?.nodes || []).find((n) => n.id === desk.map?.current && !(desk.concealEnabled && desk.mode === 'immersion' && n.hidden));
-  const active = (desk.characters || []).find((c) => c.id === desk.activeCharacter);
+  const immersionChips = !!(desk.concealEnabled && desk.mode === 'immersion');
+  const activeRaw2 = (desk.characters || []).find((c) => c.id === desk.activeCharacter);
+  const active = activeRaw2 && !(immersionChips && activeRaw2.hidden) ? activeRaw2 : null;
   const push = (icon, text, tool) => chips.push('<button class="status-chip" data-status="' + tool + '">' + icon + ' ' + escapeHtml(text) + '</button>');
 
   if (desk.hud?.location && here) push('📍', here.name, 'map');
@@ -3122,7 +3168,7 @@ function renderStatusChips(chat) {
     const time = [here?.time || desk.world.time, here?.weather || desk.world.weather].filter(Boolean).join(' · ');
     if (time) push('🕯️', time, 'world');
   }
-  if (desk.hud?.money && desk.inventory?.enabled && desk.inventory.money?.enabled) {
+  if (desk.hud?.money && desk.inventory?.enabled && desk.inventory.money?.enabled && !(active && active.invEnabled === false)) {
     const money = (desk.synergy?.charInventory && active) ? (active.money || { name: 'золото', amount: 0 }) : desk.inventory.money;
     push('💰', String(money.amount), 'inv');
   }
@@ -3135,8 +3181,10 @@ function renderStatusChips(chat) {
 
 function applyLocationTint() {
   const chat = currentChat();
-  const node = chat?.desk?.map?.nodes?.find((n) => n.id === chat.desk.map.current);
-  const color = node?.color || '';
+  const dsk = chat?.desk;
+  const immersion = !!(dsk?.concealEnabled && dsk?.mode === 'immersion');
+  const node = dsk?.map?.nodes?.find((n) => n.id === dsk.map.current);
+  const color = (node && !(immersion && node.hidden)) ? (node.color || '') : '';
   document.documentElement.style.setProperty('--loc', color || 'transparent');
   document.documentElement.classList.toggle('has-loc', !!color);
 }
@@ -3611,7 +3659,6 @@ const UI_LABELS = {
   badges: 'Бейджи внимания',
   graphHighlight: 'Подсветка графов',
   weightBar: 'Полоса веса',
-  equipGrid: 'Сетка экипировки',
   avatars: 'Аватары',
   detailSheet: 'Панель деталей',
   minimap: 'Мини-карта',
@@ -4083,7 +4130,7 @@ function bindSettings() {
     a.href = URL.createObjectURL(blob);
     a.download = 'deep-chat-settings.json';
     a.click();
-    URL.revokeObjectURL(a.href);
+    setTimeout(() => URL.revokeObjectURL(a.href), 1500);
     toast('Настройки сохранены в файл (без API-ключа)');
   });
 
@@ -4202,15 +4249,16 @@ function bindEvents() {
     const isMap = !!g.dataset.node;
     const focusOn = !g.classList.contains('focus');
 
+    const highlight = settings.ui?.graphHighlight !== false;
     svg.querySelectorAll('.mg-node').forEach((n) => n.classList.remove('focus'));
-    svg.querySelectorAll('.mg-node').forEach((n) => n.classList.toggle('dim', focusOn && n !== g));
-    svg.querySelectorAll('line').forEach((ln) => {
+    if (highlight) svg.querySelectorAll('.mg-node').forEach((n) => n.classList.toggle('dim', focusOn && n !== g));
+    if (highlight) svg.querySelectorAll('line').forEach((ln) => {
       const mine = isMap
         ? (ln.dataset.from === id || ln.dataset.to === id)
         : (ln.dataset.rf === id || ln.dataset.rt === id);
       ln.classList.toggle('hi', focusOn && mine);
     });
-    if (focusOn) g.classList.add('focus');
+    if (focusOn && highlight) g.classList.add('focus');
 
     if (settings.ui?.detailSheet !== false && focusOn) openNodeDetails(id, isMap ? 'map' : 'char');
   });
@@ -4225,6 +4273,7 @@ function bindEvents() {
     }
   }, true);
   elDeskBody().addEventListener('dblclick', (e) => {
+    if (e.target.closest('.mg-node')) return;
     const svg = e.target.closest('.mg-svg');
     if (!svg) return;
     const chat = currentChat();
@@ -4306,6 +4355,7 @@ function bindEvents() {
     const ky = panDrag.vb.h / rect.height;
     panDrag.svg.setAttribute('viewBox',
       (panDrag.vb.x - (e.clientX - panDrag.sx) * kx) + ' ' + (panDrag.vb.y - (e.clientY - panDrag.sy) * ky) + ' ' + panDrag.vb.w + ' ' + panDrag.vb.h);
+    panDrag.svg.classList.toggle('far', panDrag.vb.w > 1600);
     if (Math.hypot(e.clientX - panDrag.sx, e.clientY - panDrag.sy) > 4) panDrag.moved = true;
   }, { passive: true });
   document.addEventListener('pointerup', () => {
@@ -4426,6 +4476,7 @@ function bindEvents() {
     const x = gPinch.cx - w / 2;
     const y = gPinch.cy - h / 2;
     gPinch.svg.setAttribute('viewBox', `${x.toFixed(1)} ${y.toFixed(1)} ${w.toFixed(1)} ${h.toFixed(1)}`);
+    gPinch.svg.classList.toggle('far', w > 1600);
     gPinch.moved = true;
   }, { passive: true });
 
@@ -4563,6 +4614,7 @@ function bindEvents() {
 
     const m = e.target.closest('[data-msg]');
     if (!m) return;
+    const chat = currentChat();
     const id = m.dataset.id;
     const act = m.dataset.msg;
     closeEditor();
@@ -4754,6 +4806,8 @@ function bindEvents() {
   });
 
   let scrollSaveTimer = null;
+  window.addEventListener('resize', () => { renderMinimap(currentChat()); });
+
   el.scroller.addEventListener('scroll', () => {
     clearTimeout(scrollSaveTimer);
     scrollSaveTimer = setTimeout(() => {
@@ -4766,6 +4820,8 @@ function bindEvents() {
   $('#btnDown').addEventListener('click', () => scrollToBottom(true));
 
   el.messages.addEventListener('click', async (e) => {
+    const jb = e.target.closest('[data-journal-open]');
+    if (jb) { openJournal(); return; }
     const more = e.target.closest('[data-more]');
     if (more) {
       const id = more.dataset.more;

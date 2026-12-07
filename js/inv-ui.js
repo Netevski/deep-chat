@@ -149,7 +149,7 @@ export function invHtml(desk, escapeHtml, tagChips, ui = {}) {
     <div class="inv-stats">
       <span>Вес: <b>${totalWeight.toFixed(1)}</b> / ${inv.weight.enabled ? limit + ' кг' : '—'}
         ${inv.weight.enabled && totalWeight > limit ? '<span class="badge warn">перегруз</span>' : ''}</span>
-      ${inv.weight.enabled ? `<div class="weight-bar${totalWeight > limit ? ' over' : totalWeight > limit * 0.8 ? ' near' : ''}" title="Вес: ${totalWeight.toFixed(1)} из ${limit} кг"><div class="weight-fill" style="width:${weightPct.toFixed(1)}%"></div></div>` : ''}
+      ${inv.weight.enabled && ui?.weightBar !== false ? `<div class="weight-bar${totalWeight > limit ? ' over' : totalWeight > limit * 0.8 ? ' near' : ''}" title="Вес: ${totalWeight.toFixed(1)} из ${limit} кг"><div class="weight-fill" style="width:${weightPct.toFixed(1)}%"></div></div>` : ''}
       ${inv.money.enabled ? `<span>${escapeHtml(money.name)}: <b>${money.amount}</b></span>` : ''}
       <span class="spacer-v"></span>
       <button class="mini-btn" data-a="${perChar ? 'charweight' : 'weightlimit'}">лимит</button>
