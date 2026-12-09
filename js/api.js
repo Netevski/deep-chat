@@ -93,17 +93,32 @@ export async function streamChat(opts, onDelta, signal) {
     body.tool_choice = 'auto';
   }
 
-  let res;
-  try {
-    res = await fetch(endpoint, {
-      method: 'POST',
-      headers: authHeaders(apiKey),
-      body: JSON.stringify(body),
-      signal,
-    });
-  } catch (e) {
-    if (e.name === 'AbortError') throw e;
-    throw corsError();
+  // Повторяем только до первого байта ответа: транзиентные 429/502/503
+  // и сетевые сбои на установке соединения. После начала стрима не повторяем,
+  // иначе ответ задвоится.
+  const wait = (ms) => new Promise((resolve) => {
+    const t = setTimeout(resolve, ms);
+    signal?.addEventListener?.('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+  });
+  const RETRYABLE = new Set([429, 502, 503]);
+  let res = null;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      res = await fetch(endpoint, {
+        method: 'POST',
+        headers: authHeaders(apiKey),
+        body: JSON.stringify(body),
+        signal,
+      });
+    } catch (e) {
+      if (e.name === 'AbortError') throw e;
+      if (attempt >= 2) throw corsError();
+      await wait(600 * (attempt + 1));
+      continue;
+    }
+    if (res.ok || !RETRYABLE.has(res.status) || attempt >= 2) break;
+    await res.text().catch(() => ''); // дренируем тело перед повтором
+    await wait(600 * (attempt + 1));
   }
 
   if (!res.ok) {

@@ -21,12 +21,17 @@ export const DEFAULT_SETTINGS = {
   systemPrompt: '',
   deepThink: false,
   theme: 'dark',
-  animations: 'full',
-  autoSummary: true,
+  animations: 'none',
+  autoSummary: false,
   smoothOutput: false,
   smoothSpeed: 80,
   menuMode: 'long',
   narrator: false,
+  // «Опросник» — модель может задавать уточняющие вопросы с вариантами
+  askTool: true,
+  // Инструменты стола видны сразу: сами системы (карта, инвентарь,
+  // персонажи, мир) всё равно выключены и включаются кнопкой на своём экране.
+  // Скрывать плитки нельзя — стол выглядел пустым на первом запуске.
   tools: { notebook: true, notes: true, lore: true, character: true, inv: true, dice: true, map: true, quests: true, world: true, assistant: true },
   maxContext: 64000,
   autoTrim: true,
@@ -35,33 +40,39 @@ export const DEFAULT_SETTINGS = {
   font: 'system',
   fontSize: 15,
   lineHeight: 1.6,
-  toolGuides: { enabled: true },
+  toolGuides: { enabled: false },
   toolPrompts: {},
   minimapPos: null,
   ui: {
-    deskSections: true,
-    previews: true,
-    badges: true,
-    graphHighlight: true,
-    weightBar: true,
-    equipGrid: true,
-    avatars: true,
-    detailSheet: true,
-    minimap: true,
-    kanban: true,
-    timeline: true,
-    statusChips: true,
-    journal: true,
-    fog: true,
-    movingGrid: true,
-    viewTransitions: true,
-    swipeActions: true,
+    deskSections: false,
+    previews: false,
+    badges: false,
+    graphHighlight: false,
+    weightBar: false,
+    equipGrid: false,
+    avatars: false,
+    detailSheet: false,
+    minimap: false,
+    kanban: false,
+    timeline: false,
+    statusChips: false,
+    journal: false,
+    fog: false,
+    movingGrid: false,
+    viewTransitions: false,
+    swipeActions: false,
     density: 'normal',
     bubbleStyle: 'bubbles',
     bookMode: false,
-    msgAvatars: true,
-    bgIntensity: 'normal',
+    msgAvatars: false,
+    bgIntensity: 'low',
     bgPattern: 'waves',
+    chatStats: false,
+    compact: false,
+    sound: false,
+    autoTitle: false,
+    dossier: false,
+    continuity: false,
   },
 };
 
@@ -99,7 +110,13 @@ function writeJSON(key, value) {
 export function loadSettings() {
   const s = readJSON(K_SETTINGS, {});
   const src = (s && typeof s === 'object') ? s : {};
-  return { ...DEFAULT_SETTINGS, ...src, ui: { ...DEFAULT_SETTINGS.ui, ...(src.ui || {}) } };
+  return {
+    ...DEFAULT_SETTINGS,
+    ...src,
+    tools: { ...DEFAULT_SETTINGS.tools, ...(src.tools || {}) },
+    toolGuides: { ...DEFAULT_SETTINGS.toolGuides, ...(src.toolGuides || {}) },
+    ui: { ...DEFAULT_SETTINGS.ui, ...(src.ui || {}) },
+  };
 }
 
 export function saveSettings(settings) {
@@ -133,10 +150,17 @@ export function setMeta(patch) {
 
 /* --------------------------------- чаты --------------------------------- */
 
-function normalize(chat) {
+/** id уходят в атрибуты HTML и в CSS-селекторы — принимаем только безопасные. */
+const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const safeId = (v) => (typeof v === 'string' && ID_RE.test(v) ? v : '');
+
+export function normalize(chat) {
   const c = { ...chat };
+  c.id = safeId(c.id) || uid();
   c.messages = Array.isArray(c.messages)
-    ? c.messages.filter((m) => m && typeof m.role === 'string' && typeof m.content === 'string')
+    ? c.messages
+      .filter((m) => m && typeof m.role === 'string' && typeof m.content === 'string')
+      .map((m) => (safeId(m.id) ? m : { ...m, id: uid() }))
     : [];
   c.title = typeof c.title === 'string' && c.title.trim() ? c.title : 'Без названия';
   c.createdAt = Number(c.createdAt) || Date.now();

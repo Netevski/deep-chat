@@ -60,6 +60,17 @@
           "sizes": "192x192"
         }
       ]
+    },
+    {
+      "name": "Продолжить",
+      "short_name": "Продолжить",
+      "url": "./index.html?open=last",
+      "icons": [
+        {
+          "src": "icons/icon-192.png",
+          "sizes": "192x192"
+        }
+      ]
     }
   ]
 }

@@ -3,13 +3,14 @@
    JS/CSS всегда сначала берутся из сети — иначе после обновления
    браузер может смешать новый index.html со старым app.js. */
 
-const CACHE = 'deepchat-v36';
+const CACHE = 'deepchat-v40';
 const ASSETS = [
   './',
   './index.html',
   './css/styles.css',
   './js/app.js',
   './js/api.js',
+  './js/ask.js',
   './js/markdown.js',
   './js/store.js',
   './js/db.js',

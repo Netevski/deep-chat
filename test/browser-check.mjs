@@ -204,6 +204,15 @@ async function main() {
   const touchMove = (p) => call('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: p.x, y: p.y, radiusX: 2, radiusY: 2, force: 1 }] });
   const touchEnd = () => call('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
 
+  // Карта выключена по умолчанию (как инвентарь и персонажи):
+  // открываем инструмент и, если нужно, включаем его кнопкой.
+  const openMap = async () => {
+    await evaluate("document.querySelector('[data-a=\"tool\"][data-v=\"map\"]')?.click()");
+    await sleep(300);
+    await evaluate("document.querySelector('[data-a=\"maptoggle\"]')?.click()");
+    await sleep(300);
+  };
+
   console.log('\n== Загрузка приложения ==');
   await call('Page.navigate', { url: APP });
   check('страница загрузилась', await waitReady());
@@ -299,6 +308,8 @@ async function main() {
     st.apiKey = 'sk-test-key';
     st.baseUrl = 'https://api.deepseek.com/v1';
     st.model = 'deepseek-chat';
+    st.tools = { notebook: true, notes: true, lore: true, character: true, inv: true, dice: true, map: true, quests: true, world: true, assistant: true };
+    st.ui = { ...(st.ui || {}), bgIntensity: 'normal', minimap: true, chatStats: true, dossier: true, continuity: true, journal: true, kanban: true, timeline: true, statusChips: true, detailSheet: true, avatars: true, previews: true, badges: true, deskSections: true, movingGrid: true, fog: true, graphHighlight: true, weightBar: true, equipGrid: true, swipeActions: true, viewTransitions: true, msgAvatars: true, sound: true, autoTitle: true };
     localStorage.setItem('dc.settings.v1', JSON.stringify(st));
     return true;
   })()`);
@@ -562,8 +573,7 @@ async function main() {
   console.log('\n== Стол: карта ==');
   await evaluate("document.getElementById('deskBack').click()");
   await sleep(250);
-  await evaluate("document.querySelector('[data-a=\"tool\"][data-v=\"map\"]').click()");
-  await sleep(250);
+  await openMap();
   check('карта открылась', await evaluate("!!document.querySelector('[data-a=\"mapnew\"]')"));
   await evaluate("document.querySelector('[data-a=\"mapnew\"]').click()");
   await sleep(250);
@@ -668,7 +678,7 @@ async function main() {
   check('у записок есть права', await evaluate("!!document.querySelector('[data-area=\"notes\"]')"));
   await evaluate("document.getElementById('deskBack').click()");
   await sleep(250);
-  await evaluate("document.querySelector('[data-a=\"tool\"][data-v=\"map\"]').click()");
+  await openMap();
   await sleep(250);
   check('у карты есть права', await evaluate("!!document.querySelector('[data-area=\"map\"]')"));
   await evaluate("document.getElementById('deskBack').click()");
@@ -866,11 +876,74 @@ async function main() {
   check('вызов встроен до продолжения текста', await evaluate("(() => { const b = [...document.querySelectorAll('.ai-body')].pop(); const h = b.innerHTML; return h.indexOf('tool-ev') > -1 && h.indexOf('tool-ev') < h.indexOf('Кубик брошен'); })()"));
   check('фон стал активнее', (await evaluate("parseFloat(getComputedStyle(document.querySelector('.bg-fx')).opacity)")) >= 0.7);
 
+  console.log('\n== Опросник (ask_user) ==');
+  await evaluate("document.getElementById('settings').hidden = false");
+  await sleep(250);
+  check('тумблер опросника есть в настройках', await evaluate("!!document.getElementById('skAskTool')"));
+  await evaluate("(() => { const c = document.getElementById('skAskTool'); c.checked = false; c.dispatchEvent(new Event('change', { bubbles: true })); return true; })()");
+  await sleep(200);
+  check('опросник выключается', await evaluate("JSON.parse(localStorage.getItem('dc.settings.v1')).askTool === false"));
+  await evaluate("(() => { const c = document.getElementById('skAskTool'); c.checked = true; c.dispatchEvent(new Event('change', { bubbles: true })); return true; })()");
+  await sleep(150);
+  check('опросник включается обратно', await evaluate("JSON.parse(localStorage.getItem('dc.settings.v1')).askTool === true"));
+  await evaluate("document.getElementById('settings').hidden = true");
+  await sleep(200);
+
+  await evaluate(`(() => {
+    window.__askN = 0;
+    window.__askToolContent = '';
+    const chunk = (o) => 'data: ' + JSON.stringify(o) + '\\n\\n';
+    window.fetch = async (url, init) => {
+      window.__askN += 1;
+      const enc = new TextEncoder();
+      let payload = '';
+      if (window.__askN === 1) {
+        payload = chunk({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_ask', type: 'function', function: { name: 'ask_user', arguments: JSON.stringify({ intro: 'Уточню сцену', questions: [
+          { question: 'Куда идёт герой?', options: ['в лес', 'в город'] },
+          { question: 'Каким тоном?', options: ['мрачно', 'тепло'] },
+        ] }) } }] } }] })
+          + chunk({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] });
+      } else {
+        try {
+          const body = JSON.parse(init.body);
+          const last = body.messages[body.messages.length - 1];
+          window.__askToolContent = last && last.role === 'tool' ? String(last.content || '') : '';
+        } catch (e) { window.__askToolContent = ''; }
+        const got = window.__askToolContent.includes('в лес');
+        payload = chunk({ choices: [{ delta: { content: got ? 'Принято: герой идёт в лес.' : 'Ответ не дошёл.' } }] })
+          + chunk({ choices: [{ delta: {}, finish_reason: 'stop' }] });
+      }
+      return new Response(new ReadableStream({ start(c) { c.enqueue(enc.encode(payload)); c.close(); } }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    };
+    return true;
+  })()`);
+  await evaluate(`(() => {
+    const i = document.getElementById('input');
+    i.value = 'начни сцену';
+    i.dispatchEvent(new Event('input', { bubbles: true }));
+    document.getElementById('btnSend').click();
+    return true;
+  })()`);
+  await sleep(1000);
+  check('карточка опросника появилась', await evaluate("!!document.querySelector('.ask-card.live')"));
+  check('в карточке два вопроса', await evaluate("document.querySelectorAll('.ask-card .ask-q').length === 2"));
+  check('варианты ответа отрисованы', await evaluate("document.querySelectorAll('.ask-card .ask-opt').length === 4"));
+  await shot('ask-card.png');
+  await evaluate("document.querySelectorAll('.ask-card .ask-q')[0].querySelector('.ask-opt').click()");
+  await sleep(150);
+  check('вариант выбран', (await evaluate("document.querySelector('.ask-card .ask-opt[aria-pressed=\"true\"]')?.textContent")) === 'в лес');
+  await evaluate("document.querySelector('.ask-card [data-ask-send]').click()");
+  await sleep(1200);
+  check('ответ ушёл модели как результат инструмента', await evaluate("(window.__askToolContent || '').includes('в лес')"), await evaluate("window.__askToolContent || ''"));
+  check('генерация продолжилась после ответа', (await evaluate("[...document.querySelectorAll('.ai-body')].pop()?.innerText || ''")).includes('Принято'));
+  check('карточка осталась с выбранным ответом', await evaluate("!!document.querySelector('.ask-card .ask-answer')"));
+
   await call('Page.reload');
   await waitReady();
   await sleep(1000);
   check('после перезагрузки вызов на месте', await evaluate("!!document.querySelector('.tool-ev')"));
   check('после перезагрузки анимация не повторяется', await evaluate("!document.querySelector('.tool-ev.anim-dice')"));
+  check('опросник пережил перезагрузку с ответом', await evaluate("!!document.querySelector('.ask-card .ask-answer')"));
 
   console.log('\n== Плавный вывод ==');
   await evaluate("document.getElementById('btnModel').click()");
@@ -970,6 +1043,9 @@ async function main() {
     if (!d) return false;
     if (!d.map.nodes.length) d.map.nodes.push({ id: 'mm1', name: 'Точка', x: 500, y: 320, seen: true });
     d.map.current = d.map.current || d.map.nodes[0].id;
+    d.map.enabled = true;
+    d.characterEnabled = true;
+    d.world.enabled = true;
     window.__dcRefresh();
     return true;
   })()`);
@@ -990,17 +1066,17 @@ async function main() {
   check('мини-карта перетаскивается', Math.abs(mmAfter - mmBefore) > 10, mmBefore + ' -> ' + mmAfter);
   check('позиция мини-карты сохраняется', await evaluate("!!JSON.parse(localStorage.getItem('dc.settings.v1') || '{}').minimapPos"));
 
-  check('элемент уголка есть', await evaluate("!!document.getElementById('hud')"));
+  check('информационного уголка нет', await evaluate("!document.getElementById('hud')"));
 
   await evaluate("document.getElementById('btnDesk').click()");
   await sleep(500);
   await evaluate("document.querySelector('[data-a=\"tool\"][data-v=\"cfg\"]').click()");
   await sleep(400);
-  check('категории уголка настраиваются', await evaluate("document.querySelectorAll('[data-hud]').length === 3"));
+  check('категорий уголка больше нет', await evaluate("document.querySelectorAll('[data-hud]').length === 0"));
   await evaluate("document.getElementById('deskBack').click()");
   await sleep(300);
 
-  await evaluate("document.querySelector('[data-a=\"tool\"][data-v=\"map\"]').click()");
+  await openMap();
   await sleep(400);
   await evaluate("document.querySelector('[data-a=\"mapview\"][data-v=\"graph\"]').click()");
   await sleep(500);
@@ -1136,7 +1212,7 @@ async function main() {
   })()`);
   await evaluate("document.getElementById('btnDesk').click()");
   await sleep(500);
-  await evaluate("document.querySelector('[data-a=\"tool\"][data-v=\"map\"]')?.click()");
+  await openMap();
   await sleep(400);
   await evaluate("document.querySelector('[data-a=\"mapview\"][data-v=\"list\"]')?.click()");
   await sleep(300);
@@ -1159,7 +1235,7 @@ async function main() {
   await sleep(400);
   await evaluate("document.getElementById('deskBack').click()");
   await sleep(300);
-  await evaluate("document.querySelector('[data-a=\"tool\"][data-v=\"map\"]')?.click()");
+  await openMap();
   await sleep(400);
   await evaluate("document.querySelector('[data-a=\"mapview\"][data-v=\"list\"]')?.click()");
   await sleep(300);
@@ -1215,7 +1291,7 @@ async function main() {
   console.log('\n== Бесконечная сетка графов ==');
   await evaluate("document.getElementById('btnDesk').click()");
   await sleep(500);
-  await evaluate("document.querySelector('[data-a=\"tool\"][data-v=\"map\"]')?.click()");
+  await openMap();
   await sleep(400);
   await evaluate("document.querySelector('[data-a=\"mapview\"][data-v=\"graph\"]')?.click()");
   await sleep(400);
@@ -1257,7 +1333,7 @@ async function main() {
   await evaluate("document.getElementById('btnDesk').click()");
   await sleep(500);
   check('легенда графа есть', await evaluate("(() => { const d = document.querySelector('[data-a=\"tool\"][data-v=\"map\"]'); return !!d; })()"));
-  await evaluate("document.querySelector('[data-a=\"tool\"][data-v=\"map\"]')?.click()");
+  await openMap();
   await sleep(400);
   await evaluate("document.querySelector('[data-a=\"mapview\"][data-v=\"graph\"]')?.click()");
   await sleep(400);
@@ -1337,7 +1413,7 @@ async function main() {
   })()`);
   await evaluate("document.getElementById('btnDesk').click()");
   await sleep(400);
-  await evaluate("document.querySelector('[data-a=\"tool\"][data-v=\"map\"]')?.click()");
+  await openMap();
   await sleep(400);
   await evaluate("document.querySelector('[data-a=\"mapview\"][data-v=\"graph\"]')?.click()");
   await sleep(400);

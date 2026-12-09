@@ -4,12 +4,16 @@
  */
 import { renderMarkdown, highlight, escapeHtml } from '../js/markdown.js';
 import { buildEndpoint, streamChat, ApiError } from '../js/api.js';
-import { estimateTokens, buildPayload } from '../js/context.js';
+import { estimateTokens, buildPayload, toolsTokens } from '../js/context.js';
 import {
   defaultDesk, normalizeDesk, parseDice, rollDice, rollInt, pickRandom,
   buildDeskContext, toolDefinitions, applyOp, snapshotArea, restoreArea,
   assistantEnabled, buildAssistantPayload, queuePending, runToolCall,
+  parseCharacterCard, characterFromCard, safeParseArgs, opArea,
 } from '../js/desk.js';
+import {
+  ASK_TOOL_NAME, askToolSchema, normalizeQuestions, askCardHtml, askToolResult, collectAnswers,
+} from '../js/ask.js';
 
 let pass = 0;
 let fail = 0;
@@ -294,6 +298,7 @@ console.log('\n== Авторский стол: помощник ==');
 
   d.assistant.apiKey = 'sk-helper';
   d.assistant.configured = true;
+  d.assistant.seeHistory = true;
   ok('со своим ключом включается', assistantEnabled(d, main) === true);
   d.assistant.useMainKey = true;
   ok('без основного ключа выключается', assistantEnabled(d, { apiKey: '' }) === false);
@@ -389,6 +394,8 @@ console.log('\n== Деньги, вес за штуку и ТТХ ==');
 console.log('\n== Персонаж, слоты и карта ==');
 {
   const d = defaultDesk();
+  // системы по умолчанию выключены — включаем ту, которую проверяем
+  d.characterEnabled = true;
   d.characters.push({
     id: 'c1', name: 'Ирма', description: 'королева',
     stats: [{ k: 'Сила', v: '7' }],
@@ -420,6 +427,7 @@ console.log('\n== Персонаж, слоты и карта ==');
   ok('выключенный персонаж не даёт инструментов', !noCharTools.includes('character_add'));
 
   d.map.nodes.push({ id: 'n1', name: 'Хальм' }, { id: 'n2', name: 'Таверна' });
+  d.map.enabled = true;
   d.map.current = 'n1';
   ok('путь создаётся', applyOp(d, { kind: 'link_locations', args: { from: 'Хальм', to: 'Таверна', label: 'дорога' } }).ok);
 
@@ -444,6 +452,9 @@ console.log('\n== Синергии и теги ==');
 {
   const d = defaultDesk();
   d.inventory.enabled = true;
+  d.characterEnabled = true;
+  // синергии по умолчанию выключены — проверяем именно включённое поведение
+  d.synergy = { questDates: true, mapWeather: true, charInventory: true };
   d.characters.push({ id: 'c1', name: 'Ирма', stats: [], abilities: [] }, { id: 'c2', name: 'Гром', stats: [], abilities: [] });
   d.activeCharacter = 'c1';
   d.inventory.items.push({ id: 'i1', name: 'Меч', qty: 1, text: '', stats: [], tags: [{ name: 'сталь', color: '#88ccff' }], owner: 'c1' });
@@ -530,6 +541,7 @@ console.log('\n== Скрытие в контексте ==');
 {
   const d = defaultDesk();
   d.concealEnabled = true;
+  d.characterEnabled = true;
   d.mode = 'immersion';
   d.map.enabled = true;
   d.map.nodes.push({ id: 'n1', name: 'Тайник', hidden: true, seen: true });
@@ -567,6 +579,197 @@ console.log('\n== Инвентарь персонажа и слоты ==');
   ok('слоты отключены в системе', runToolCall(d, 'add_slot', { name: 'Сумка' }).ok === false);
   ok('инструмент слотов не выдаётся', !toolDefinitions(d).some((x) => x.function.name === 'add_slot'));
   ok('слоты не попадают в контекст', !ctx2.includes('Слот «'));
+}
+
+{
+  // --- карточка персонажа SillyTavern: PNG (tEXt chara/ccv3) и JSON ---
+  const pngChunk = (type, dataBytes) => {
+    const out = new Uint8Array(12 + dataBytes.length);
+    new DataView(out.buffer).setUint32(0, dataBytes.length);
+    out.set(Buffer.from(type, 'ascii'), 4);
+    out.set(dataBytes, 8);
+    return out; // CRC-заглушка: парсер контрольную сумму пропускает
+  };
+  const pngCard = (keyword, obj) => {
+    const payload = Buffer.from(JSON.stringify(obj), 'utf8').toString('base64');
+    const text = new TextEncoder().encode(keyword + '\0' + payload);
+    const parts = [
+      new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      pngChunk('IHDR', new Uint8Array(13)),
+      pngChunk('tEXt', text),
+      pngChunk('IEND', new Uint8Array(0)),
+    ];
+    const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+    let off = 0;
+    for (const p of parts) { all.set(p, off); off += p.length; }
+    return all;
+  };
+
+  const v1 = parseCharacterCard(pngCard('chara', { name: 'Ирма', description: 'Следопытка', personality: 'дерзкая' }));
+  ok('PNG chara V1: имя и описание', v1 && v1.name === 'Ирма' && v1.description === 'Следопытка' && v1.personality === 'дерзкая');
+
+  const v2 = parseCharacterCard(pngCard('chara', {
+    spec: 'chara_card_v2', spec_version: '2.0',
+    data: {
+      name: 'Гром', description: 'Кузнец', first_mes: 'Привет!',
+      character_book: { entries: [{ keys: ['кузня', 'наковальня'], content: 'Описание кузни.' }] },
+    },
+  }));
+  ok('PNG chara V2 (data): имя из data', v2 && v2.name === 'Гром' && v2.first_mes === 'Привет!');
+  ok('PNG chara V2: лорбук разобран', v2 && v2.lore.length === 1 && v2.lore[0].name === 'кузня' && v2.lore[0].tags.includes('наковальня'));
+
+  const mapped = characterFromCard(v2);
+  ok('characterFromCard: характер и голос в описании', mapped.description.includes('Привет!') && mapped.name === 'Гром');
+
+  const asJson = parseCharacterCard(Buffer.from(JSON.stringify({ name: 'Лира', description: 'Бард' }), 'utf8'));
+  ok('JSON-карточка: разбирается', asJson && asJson.name === 'Лира');
+
+  ok('мусорный буфер: null', parseCharacterCard(new Uint8Array([1, 2, 3])) === null);
+  ok('карточка без имени: null', parseCharacterCard(pngCard('chara', { description: 'без имени' })) === null);
+}
+
+console.log('\n== Права и журнал: единая карта областей ==');
+{
+  ok('удаление записи лорбука → lore', opArea('lore_delete', {}) === 'lore');
+  ok('удаление предмета → inv', opArea('inv_delete', {}) === 'inv');
+  ok('квесты → quests', opArea('quest_add', {}) === 'quests' && opArea('quest_delete', {}) === 'quests');
+  ok('мир → world', opArea('world_set', {}) === 'world');
+  ok('скрытие локации → map', opArea('hide_entity', { kind: 'location' }) === 'map');
+  ok('скрытие персонажа → char', opArea('hide_entity', { kind: 'character' }) === 'char');
+  ok('удаление персонажа → char', opArea('character_delete', {}) === 'char');
+  ok('чтение прав не требует', opArea('roll_dice', {}) === '');
+  ok('опросник вне прав стола', opArea(ASK_TOOL_NAME, {}) === '');
+
+  const d = defaultDesk();
+  ok('права у квестов по умолчанию', d.perms.quests === 'ask');
+  ok('права у мира по умолчанию', d.perms.world === 'ask');
+  ok('права у скрытия по умолчанию', d.perms.conceal === 'ask');
+  ok('права помощника у квестов', d.assistant.perms.quests === 'manual');
+}
+
+console.log('\n== Сохранность данных стола ==');
+{
+  const n = normalizeDesk({ characters: [{ id: 'c1', name: 'A', emoji: '🔥', color: '#f00', relX: 12.5, relY: 30, voice: 'голос', stats: [], abilities: [] }] });
+  const c = n.characters[0];
+  ok('эмодзи сохранён', c.emoji === '🔥', c.emoji);
+  ok('цвет сохранён', c.color === '#f00', c.color);
+  ok('координаты узла графа сохранены', c.relX === 12.5 && c.relY === 30, `${c.relX},${c.relY}`);
+  ok('голос сохранён', c.voice === 'голос');
+
+  const bad = normalizeDesk({ characters: [{ id: 'c1', name: 'A', color: 'red;background:url(x)', stats: [], abilities: [] }] });
+  ok('опасный цвет отброшен', bad.characters[0].color === '');
+
+  const ids = normalizeDesk({
+    characters: [{ id: 'x" onmouseover="1', name: 'A', stats: [], abilities: [] }],
+    map: { nodes: [{ id: 'n1', name: 'N' }] },
+    relations: [{ id: 'r1', from: 'x" onmouseover="1', to: 'c2' }],
+  });
+  ok('опасный id персонажа заменён', /^[A-Za-z0-9_-]+$/.test(ids.characters[0].id), ids.characters[0].id);
+  ok('связь с битым id отброшена', ids.relations.length === 0);
+
+  const rng = normalizeDesk({ rng: { min: '1"><img>', max: 'abc', count: 999 } }).rng;
+  ok('границы генератора — числа', rng.min === 1 && rng.max === 100, `${rng.min}/${rng.max}`);
+  ok('количество бросков ограничено', rng.count === 20, String(rng.count));
+
+  const d = defaultDesk();
+  d.characters = [{ id: 'c1', name: 'A', stats: [], abilities: [] }, { id: 'c2', name: 'B', stats: [], abilities: [] }];
+  d.activeCharacter = 'c1';
+  d.relations = [{ id: 'r1', from: 'c1', to: 'c2', label: 'друг' }];
+  const snap = snapshotArea(d, 'char');
+  runToolCall(d, 'character_delete', { name: 'A' });
+  ok('удаление персонажа убирает связи', d.relations.length === 0);
+  restoreArea(d, 'char', snap);
+  ok('откат вернул персонажей', d.characters.length === 2);
+  ok('откат вернул связи', d.relations.length === 1, String(d.relations.length));
+}
+
+console.log('\n== Аргументы инструментов и инвентарь ==');
+{
+  ok('битый JSON → null', safeParseArgs('{oops') === null);
+  ok('пустая строка → пустой объект', Object.keys(safeParseArgs('')).length === 0);
+  ok('null-аргументы → ошибка, а не действие', runToolCall(defaultDesk(), 'inv_change', null).ok === false);
+
+  const d = defaultDesk();
+  d.inventory.enabled = true;
+  d.perms.inv = 'auto';
+  d.synergy.charInventory = true;
+  d.characters = [{ id: 'c1', name: 'A', stats: [], abilities: [] }];
+  d.activeCharacter = 'c1';
+
+  const bad = runToolCall(d, 'inv_change', {});
+  ok('предмет без имени не создаётся', bad.ok === false && d.inventory.items.length === 0, bad.error);
+
+  const add = runToolCall(d, 'inv_change', { action: 'add', name: 'Меч', tags: ['сталь', 'сталь'] });
+  const item = d.inventory.items[0];
+  ok('теги предмета сохранены', add.ok && item.tags.length === 1 && item.tags[0].name === 'сталь', JSON.stringify(item.tags));
+  ok('владелец — активный персонаж', item.owner === 'c1', item.owner);
+}
+
+console.log('\n== Бюджет контекста ==');
+{
+  const one = buildPayload([{ role: 'user', content: 'а'.repeat(200000) }], { maxContext: 8000, reserveOutput: 2000, autoTrim: true });
+  ok('огромное сообщение обрезается', one.estimated <= one.budget + 60, `${one.estimated}/${one.budget}`);
+  ok('обрезка помечена в тексте', one.messages.some((m) => String(m.content).includes('обрезан')));
+
+  const tools = [{ type: 'function', function: { name: 'x', parameters: { type: 'object', properties: { a: { type: 'string', description: 'я'.repeat(400) } } } } }];
+  ok('схемы инструментов считаются', toolsTokens(tools) > 50, String(toolsTokens(tools)));
+
+  const withTools = buildPayload([{ role: 'user', content: 'привет' }], { maxContext: 8000, reserveOutput: 2000, toolsTokens: 3000 });
+  ok('инструменты вычитаются из бюджета', withTools.budget === 3000, String(withTools.budget));
+
+  const many = Array.from({ length: 40 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: 'текст '.repeat(200) }));
+  const cut = buildPayload(many, { maxContext: 8000, reserveOutput: 2000, autoTrim: true });
+  const firstHistory = cut.messages.find((m) => m.role !== 'system');
+  ok('после обрезки история начинается с пользователя', firstHistory?.role === 'user', String(firstHistory?.role));
+}
+
+console.log('\n== Опросник ==');
+{
+  const norm = normalizeQuestions({
+    intro: '  Что  дальше? ',
+    questions: [
+      { question: 'Куда идёт герой?', options: ['в лес', 'в город', 'в лес', ''] },
+      { text: 'Драка обязательна?', multiple: true, options: ['да', 'нет'] },
+      { question: '' },
+    ],
+  });
+  ok('вопросы разобраны', norm.ok && norm.questions.length === 2, String(norm.questions?.length));
+  ok('интро нормализовано', norm.intro === 'Что дальше?', norm.intro);
+  ok('дубликаты вариантов убраны', norm.questions[0].options.length === 2, String(norm.questions[0].options.length));
+  ok('пустой вопрос отброшен', !norm.questions.some((q) => !q.question));
+  ok('без вариантов разрешён свой ответ', normalizeQuestions({ questions: [{ question: 'Что?' }] }).questions[0].free === true);
+  ok('ошибка на пустой список', normalizeQuestions({ questions: [] }).ok === false);
+  ok('ошибка на мусор', normalizeQuestions(null).ok === false);
+
+  const live = askCardHtml({
+    id: 'a1',
+    intro: '<b>x</b>',
+    questions: [{ question: '<script>alert(1)</script>', options: ['<img onerror=1>'], multiple: false, free: true }],
+  }, escapeHtml, { live: true });
+  ok('вопрос экранирован', !live.includes('<script>') && live.includes('&lt;script&gt;'));
+  ok('вариант экранирован', !live.includes('<img'));
+  ok('живая карточка с кнопками', live.includes('data-ask-send') && live.includes('data-ask-skip'));
+  ok('поле свободного ответа есть', live.includes('data-ask-free="0"'));
+
+  const dead = askCardHtml({ id: 'a1', questions: [{ question: 'Q', options: ['o'], free: false }] }, escapeHtml, { live: false });
+  ok('без ожидания кнопок нет', !dead.includes('data-ask-send'));
+  ok('показана пометка «без ответа»', dead.includes('без ответа'));
+
+  const answered = askCardHtml({ id: 'a1', questions: [{ question: 'Q', options: ['o'] }], answers: [{ q: 'Q', a: 'o' }] }, escapeHtml, { live: false });
+  ok('ответ виден в карточке', answered.includes('ask-answer') && answered.includes('>o<'));
+
+  ok('схема называется ask_user', askToolSchema().function.name === 'ask_user');
+  ok('схема требует вопросы', askToolSchema().function.parameters.required.includes('questions'));
+  ok('результат с ответами', askToolResult({ answers: [{ q: 'Q', a: 'A' }] }).ok === true);
+  ok('пропуск помечен', askToolResult({ skipped: true }).skipped === true);
+  ok('пустой ответ — ошибка', askToolResult({ answers: [] }).ok === false);
+
+  const rows = [
+    { index: 0, picks: ['a', 'b'], free: 'своё' },
+    { index: 1, picks: [], free: '' },
+  ];
+  const collected = collectAnswers([{ question: 'Q1' }, { question: 'Q2' }], rows);
+  ok('ответы собраны из карточки', collected.length === 1 && collected[0].a === 'a, b, своё', JSON.stringify(collected));
 }
 
 console.log(`\n──────────────────────────────\n  PASS: ${pass}   FAIL: ${fail}\n`);

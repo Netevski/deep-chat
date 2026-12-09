@@ -1,9 +1,10 @@
-﻿.tmp-chrome/
+.tmp-chrome/
 node_modules/
 .tmp-debug/
 .tmp-downloads/
 *.bak
 *.bak2
-tools/
+tools/*
+!tools/make-icons.ps1
 backups/
 .tmp-*/

@@ -16,6 +16,9 @@ const os = require('os');
 
 const ROOT = __dirname;
 const PORT = Number(process.env.PORT || 8080);
+// По умолчанию слушаем только localhost: прокси не должен быть доступен
+// всей локальной сети. Для телефона: HOST=0.0.0.0 node server.js
+const HOST = process.env.HOST || '127.0.0.1';
 const TARGET = (process.env.DEEPSEEK_TARGET || 'https://api.deepseek.com').replace(/\/+$/, '');
 
 const MIME = {
@@ -132,12 +135,16 @@ function lanIPs() {
   return out;
 }
 
-server.listen(PORT, '0.0.0.0', () => {
+server.listen(PORT, HOST, () => {
   console.log('');
   console.log('  Deep Chat запущен');
   console.log('  ──────────────────────────────────────────────');
   console.log(`  На этом компьютере:  http://localhost:${PORT}`);
-  for (const ip of lanIPs()) console.log(`  С телефона (Wi-Fi):  http://${ip}:${PORT}`);
+  if (HOST === '0.0.0.0') {
+    for (const ip of lanIPs()) console.log(`  С телефона (Wi-Fi):  http://${ip}:${PORT}`);
+  } else {
+    console.log('  Сервер слушает только localhost. Для телефона: HOST=0.0.0.0 node server.js');
+  }
   console.log(`  Прокси к API:        http://localhost:${PORT}/api  →  ${TARGET}`);
   console.log('  ──────────────────────────────────────────────');
   console.log('  В настройках приложения: base URL = /api (если CORS мешает)');

@@ -1,22 +1,27 @@
 import {
   loadSettings, saveSettings, saveCurrent, loadCurrent,
   initChats, saveChats, removeChat, clearChats,
-  ensurePersistent, storageInfo, formatBytes, getMeta, setMeta, uid,
+  ensurePersistent, storageInfo, storageMode, formatBytes, getMeta, setMeta, uid, normalize,
 } from './store.js';
 import { streamChat, checkConnection } from './api.js';
 import { renderMarkdown } from './markdown.js';
-import { buildPayload, estimateTokens } from './context.js';
+import { buildPayload, estimateTokens, toolsTokens } from './context.js';
 import { relationsSectionHtml, bindRelationDrag } from './graph-rel.js';
 import { invHtml as invToolHtml } from './inv-ui.js';
 import {
   normalizeDesk, defaultDesk, buildDeskContext, toolDefinitions, runToolCall, safeParseArgs,
-  queuePending, snapshotArea, restoreArea, pushJournal, applyOp, describeOp,
+  queuePending, snapshotArea, restoreArea, pushJournal, applyOp, describeOp, opArea, safeColor,
   assistantEnabled, buildAssistantPayload, ASSISTANT_PRESETS, QUICK_ACTIONS, LORE_CATEGORIES,
   rollInt, rollDice, pickRandom, parseDice,
+  parseCharacterCard, characterFromCard,
 } from './desk.js';
+import {
+  ASK_TOOL_NAME, askToolSchema, normalizeQuestions, askCardHtml, askSignature,
+  askToolResult, collectAnswers,
+} from './ask.js';
 
 /* ------------------------------- helpers ------------------------------- */
-const APP_VERSION = '1.25.1';
+const APP_VERSION = '1.26.1';
 const BOOT_TS = Date.now();
 const dicePlayed = new Map();
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -26,7 +31,6 @@ const el = {
   scroller: $('#scroller'),
   welcome: $('#welcome'),
   messages: $('#messages'),
-  hud: $('#hud'),
   minimap: $('#minimap'),
   statusChips: $('#statusChips'),
   chips: $('#chips'),
@@ -141,6 +145,8 @@ const expandedFolders = new Set();
 let deferredPrompt = null;
 
 const trimWarned = new Set();
+// флаги рантайма не должны попадать в сохраняемый чат
+const summarizingChats = new Set();
 const isTouch = matchMedia('(hover: none)').matches;
 
 function currentChat() {
@@ -266,6 +272,7 @@ function applyReading() {
   root.classList.toggle('density-roomy', ui.density === 'roomy');
   root.classList.toggle('bubble-flat', ui.bubbleStyle === 'flat');
   root.classList.toggle('bubble-cards', ui.bubbleStyle === 'cards');
+  root.classList.toggle('bubble-minimal', ui.bubbleStyle === 'minimal');
   root.classList.toggle('book-mode', ui.bookMode === true);
   root.dataset.bgIntensity = ui.bgIntensity || 'normal';
   const exitBook = document.getElementById('btnExitBook');
@@ -303,6 +310,49 @@ function applyTheme(theme, { save = false } = {}) {
   }
 }
 
+/* жанровые пресеты: тема + акцент + узор фона (+ шрифт) одним нажатием */
+const GENRE_PRESETS = {
+  fantasy: { label: 'Фэнтези', theme: 'sepia', accent: '#b07d2b', pattern: 'stars', font: 'serif' },
+  cyberpunk: { label: 'Киберпанк', theme: 'midnight', accent: '#22d3ee', pattern: 'particles', font: 'system' },
+  horror: { label: 'Хоррор', theme: 'crimson', accent: '#991b1b', pattern: 'waves', font: 'serif', intensity: 'low' },
+  nature: { label: 'Лес', theme: 'forest', accent: '#34d399', pattern: 'waves', font: 'system' },
+};
+
+function currentGenrePreset() {
+  const theme = settings.theme || 'dark';
+  const accent = String(settings.accent || '').toLowerCase();
+  const pattern = settings.ui?.bgPattern || 'waves';
+  const font = settings.font || 'system';
+  for (const [name, p] of Object.entries(GENRE_PRESETS)) {
+    if (p.theme === theme && p.accent.toLowerCase() === accent && p.pattern === pattern && p.font === font) return name;
+  }
+  return null;
+}
+
+function markGenrePresets() {
+  const cur = currentGenrePreset();
+  $$('.preset-btn').forEach((b) => {
+    const on = b.dataset.preset === cur;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-pressed', String(on));
+  });
+}
+
+function applyGenrePreset(name) {
+  const p = GENRE_PRESETS[name];
+  if (!p) return;
+  settings = {
+    ...settings, theme: p.theme, accent: p.accent, font: p.font,
+    ui: { ...settings.ui, bgPattern: p.pattern, bgIntensity: p.intensity || settings.ui?.bgIntensity || 'normal' },
+  };
+  saveSettings(settings);
+  applyTheme(p.theme);
+  applyAccent();
+  applyReading();
+  fillSettingsForm();
+  toast('Пресет «' + p.label + '» применён');
+}
+
 /* ------------------------------ сохранение ------------------------------ */
 
 let saveFlashAt = 0;
@@ -318,10 +368,19 @@ function flashSave(kind) {
   el._t = setTimeout(() => { el.className = 'save-state'; }, kind === 'err' ? 4000 : 1400);
 }
 
+let storageWarned = false;
 function saveChat(chat) {
   if (!chat) return;
   saveChats(chats, chat)
-    .then(() => flashSave('ok'))
+    .then(() => {
+      flashSave('ok');
+      // Тихая деградация в store.js (IDB -> localStorage) должна быть видна:
+      // у localStorage лимит ~5 МБ, длинные истории начнут теряться молча.
+      if (storageMode() === 'local' && !storageWarned) {
+        storageWarned = true;
+        toast('IndexedDB недоступен: данные пишутся в localStorage (лимит ~5 МБ). Сделайте резервную копию!', 7000);
+      }
+    })
     .catch((e) => { console.warn('save failed', e); flashSave('err'); });
 }
 
@@ -334,10 +393,15 @@ let draftTimer = null;
 function saveDraftSoon() {
   const chat = currentChat();
   if (!chat) return;
+  const id = chat.id;
   clearTimeout(draftTimer);
   draftTimer = setTimeout(() => {
-    chat.draft = el.input.value;
-    saveChat(chat);
+    // пока таймер тикал, пользователь мог переключить чат — тогда черновик
+    // уже сохранён в openChat, а el.input содержит текст другого чата
+    const target = chats.find((x) => x.id === id);
+    if (!target || currentId !== id) return;
+    target.draft = el.input.value;
+    saveChat(target);
   }, 500);
 }
 
@@ -350,6 +414,158 @@ function scrollToBottom(smooth = false) {
 function nearBottom() {
   const s = el.scroller;
   return s.scrollHeight - s.scrollTop - s.clientHeight < 140;
+}
+
+/* счётчик новых ответов на кнопке «вниз»: считаем завершённые сообщения ИИ,
+   появившиеся, пока пользователь листает вверх */
+const downDoneIds = new Set();
+let downUnread = 0;
+let downChatId = null;
+
+function syncDownBtn() {
+  const b = document.getElementById('btnDown');
+  if (!b) return;
+  const atBottom = nearBottom();
+  if (atBottom) downUnread = 0;
+  b.hidden = atBottom;
+  const c = document.getElementById('btnDownCount');
+  if (c) {
+    c.hidden = !(downUnread > 0);
+    c.textContent = downUnread > 9 ? '9+' : String(downUnread);
+  }
+  b.setAttribute('aria-label', downUnread ? 'К последнему сообщению (' + downUnread + ' новых)' : 'К последнему сообщению');
+}
+
+function noteDoneMessage(m) {
+  if (!m || m.role !== 'assistant' || m.pending || m.error || !m.content) return;
+  if (downDoneIds.has(m.id)) return;
+  downDoneIds.add(m.id);
+  if (!nearBottom()) {
+    downUnread++;
+    syncDownBtn();
+  }
+}
+
+/* разделитель «вы читали до сюда» при возвращении к прежней позиции */
+/* Виртуализация ленты: в больших чатах рендерим окно сообщений;
+   вверх оно расширяется кнопкой-сторожем при прокрутке. */
+const VIRTUAL_MIN = 120;
+const VIRTUAL_WINDOW = 80;
+const VIRTUAL_BATCH = 60;
+let viewAnchorId = null;      // id первого сообщения в окне (null — нижнее окно)
+let viewChatId = null;
+let viewLastId = null;        // id последнего сообщения при прошлом рендере
+let viewPendingAnchor = null; // якорь от openChat (до первого рендера)
+let loadObs = null;
+
+function viewStartIndex(msgs) {
+  if (!msgs || msgs.length <= VIRTUAL_MIN) return 0;
+  const last = msgs[msgs.length - 1];
+  if (last && (last.id !== viewLastId || last.pending)) viewAnchorId = null;
+  if (!viewAnchorId) return Math.max(0, msgs.length - VIRTUAL_WINDOW);
+  const i = msgs.findIndex((m) => m.id === viewAnchorId);
+  return i >= 0 ? i : Math.max(0, msgs.length - VIRTUAL_WINDOW);
+}
+
+function ensureMessageRendered(id) {
+  const chat = currentChat();
+  if (!chat || !Array.isArray(chat.messages)) return;
+  const msgs = chat.messages;
+  if (msgs.length <= VIRTUAL_MIN) return;
+  const idx = msgs.findIndex((m) => m.id === id);
+  if (idx < 0) return;
+  if (idx < viewStartIndex(msgs)) {
+    viewAnchorId = msgs[Math.max(0, idx - 40)].id;
+    viewLastId = msgs[msgs.length - 1]?.id || null;
+    renderMessages();
+  }
+}
+
+function loadEarlierMessages() {
+  const chat = currentChat();
+  if (!chat || !Array.isArray(chat.messages)) return;
+  const msgs = chat.messages;
+  let start = viewAnchorId ? msgs.findIndex((m) => m.id === viewAnchorId) : Math.max(0, msgs.length - VIRTUAL_WINDOW);
+  if (start < 0) start = Math.max(0, msgs.length - VIRTUAL_WINDOW);
+  if (start <= 0) return;
+  const newStart = Math.max(0, start - VIRTUAL_BATCH);
+  const sc = el.scroller;
+  const h0 = sc.scrollHeight;
+  const lastAiId = [...msgs].reverse().find((m) => m.role === 'assistant')?.id;
+  const frag = document.createDocumentFragment();
+  msgs.slice(newStart, start).forEach((m) => frag.appendChild(messageNode(m, m.id === lastAiId)));
+  const sent = document.getElementById('btnLoadEarlier');
+  if (sent) sent.before(frag);
+  else el.messages.prepend(frag);
+  viewAnchorId = msgs[newStart].id;
+  sc.scrollTop += sc.scrollHeight - h0;
+  if (newStart <= 0) {
+    sent?.remove();
+    loadObs?.disconnect();
+  } else if (sent) {
+    sent.textContent = '↑ более ранние сообщения (' + newStart + ')';
+  }
+}
+
+function armLoadEarlierObserver() {
+  loadObs?.disconnect();
+  loadObs = null;
+  const sent = document.getElementById('btnLoadEarlier');
+  if (!sent || !('IntersectionObserver' in window)) return;
+  loadObs = new IntersectionObserver((entries) => {
+    if (entries.some((e) => e.isIntersecting)) loadEarlierMessages();
+  }, { root: el.scroller, rootMargin: '600px 0px' });
+  loadObs.observe(sent);
+}
+
+function firstVisibleMessageId() {
+  const sc = el.scroller;
+  if (!sc) return null;
+  const top = sc.getBoundingClientRect().top + 4;
+  for (const n of el.messages.querySelectorAll('.msg')) {
+    if (n.getBoundingClientRect().bottom > top) return n.dataset.id || null;
+  }
+  return null;
+}
+
+function restoreAnchorScroll(chat) {
+  if (!chat || !Array.isArray(chat.messages) || chat.messages.length <= VIRTUAL_MIN || !chat.scrollAnchorId) return false;
+  const node = el.messages.querySelector(`[data-id="${chat.scrollAnchorId}"]`);
+  if (!node) return false;
+  const sc = el.scroller;
+  sc.scrollTop += node.getBoundingClientRect().top - sc.getBoundingClientRect().top - 8;
+  return true;
+}
+
+function placeReadDivider(chat) {
+  // Большие чаты: позиция задана якорем-сообщением, а не пикселем
+  if (chat && Array.isArray(chat.messages) && chat.messages.length > VIRTUAL_MIN && chat.scrollAnchorId) {
+    const idx = chat.messages.findIndex((m) => m.id === chat.scrollAnchorId);
+    if (idx >= 0 && idx < chat.messages.length - 2) {
+      const node = el.messages.querySelector(`[data-id="${chat.scrollAnchorId}"]`);
+      if (node) {
+        const div = document.createElement('div');
+        div.className = 'read-divider';
+        div.setAttribute('aria-hidden', 'true');
+        div.textContent = 'вы читали до сюда';
+        node.before(div);
+        return;
+      }
+    }
+  }
+  const saved = chat?.scrollTop;
+  if (!Number.isFinite(saved) || saved <= 40) return;
+  const sc = el.scroller;
+  if (!sc || sc.scrollHeight - sc.clientHeight - saved < 60) return;
+  const sRect = sc.getBoundingClientRect();
+  const node = [...el.messages.querySelectorAll('.msg')].find((n) => n.getBoundingClientRect().top - sRect.top + sc.scrollTop >= saved - 2);
+  if (!node) return;
+  const div = document.createElement('div');
+  div.className = 'read-divider';
+  div.setAttribute('aria-hidden', 'true');
+  div.textContent = 'вы читали до сюда';
+  node.before(div);
+  sc.scrollTop = saved;
 }
 
 function reasoningHtml(m) {
@@ -391,6 +607,16 @@ function toolEventInfo(ev) {
     quest_add: ['🎯', 'Квест: ' + (a.title || '')],
     quest_done: ['✅', 'Квест выполнен: ' + (a.title || '')],
     world_set: ['🌍', 'Мир: время/погода'],
+    lore_delete: ['📚', 'Лорбук: удалить ' + (a.name || '')],
+    note_delete: ['🗒️', 'Записка: удалить ' + (a.title || '')],
+    inv_delete: ['🎒', 'Инвентарь: убрать ' + (a.name || '')],
+    quest_delete: ['🎯', 'Квест: удалить ' + (a.title || '')],
+    character_delete: ['🧝', 'Персонаж: удалить ' + (a.name || '')],
+    relation_delete: ['🔗', 'Связь: ' + (a.from || '') + ' → ' + (a.to || '')],
+    location_delete: ['🗺️', 'Локация: удалить ' + (a.name || '')],
+    hide_entity: ['🙈', 'Скрыть: ' + (a.name || a.from || '')],
+    reveal_entity: ['👁', 'Открыть: ' + (a.name || a.from || '')],
+    [ASK_TOOL_NAME]: ['❓', 'Опросник'],
   };
   const [icon, label] = map[ev.name] || ['🛠️', ev.name];
   return { icon, label, detail, failed, pending };
@@ -519,6 +745,7 @@ function messageNode(m, isLast) {
   body.className = 'ai-body';
   body.innerHTML = aiBodyHtml(m);
   node.appendChild(body);
+  paintAsk(node, m);
 
 
   const long = !m.pending && !m.error && (m.content || '').length > COLLAPSE_LIMIT;
@@ -599,10 +826,43 @@ function renderMessages() {
   const msgs = chat ? chat.messages : [];
   el.welcome.hidden = msgs.length > 0;
   el.messages.innerHTML = '';
+  el.messages.classList.toggle('huge', msgs.length > 120);
+  loadObs?.disconnect();
+  loadObs = null;
+
+  const chatId = chat?.id || null;
+  if (chatId !== downChatId) {
+    downChatId = chatId;
+    downDoneIds.clear();
+    downUnread = 0;
+    msgs.forEach((m) => { if (m.role === 'assistant' && !m.pending && !m.error && m.content) downDoneIds.add(m.id); });
+    syncDownBtn();
+  }
+  if (chatId !== viewChatId) {
+    viewChatId = chatId;
+    viewAnchorId = viewPendingAnchor;
+    viewPendingAnchor = null;
+    viewLastId = msgs.length ? msgs[msgs.length - 1].id : null;
+  }
+  msgs.forEach((m) => noteDoneMessage(m));
+
+  const start = chat ? viewStartIndex(msgs) : 0;
+  if (msgs.length > VIRTUAL_MIN && start < msgs.length) viewAnchorId = msgs[start]?.id || null;
+  viewLastId = msgs.length ? msgs[msgs.length - 1].id : null;
+  const slice = msgs.slice(start);
 
   const lastAiId = [...msgs].reverse().find((m) => m.role === 'assistant')?.id;
   const frag = document.createDocumentFragment();
-  msgs.forEach((m) => frag.appendChild(messageNode(m, m.id === lastAiId)));
+  if (start > 0) {
+    const sent = document.createElement('button');
+    sent.type = 'button';
+    sent.className = 'load-earlier';
+    sent.id = 'btnLoadEarlier';
+    sent.textContent = '↑ более ранние сообщения (' + start + ')';
+    sent.addEventListener('click', () => loadEarlierMessages());
+    frag.appendChild(sent);
+  }
+  slice.forEach((m) => frag.appendChild(messageNode(m, m.id === lastAiId)));
 
   const cards = pendingCardsHtml(deskOf(chat));
   if (cards) {
@@ -612,6 +872,7 @@ function renderMessages() {
   }
 
   el.messages.appendChild(frag);
+  armLoadEarlierObserver();
 }
 
 function updateMessageNode(m) {
@@ -647,6 +908,7 @@ function updateMessageNode(m) {
     const html = aiBodyHtml(m);
     if (body.innerHTML !== html) body.innerHTML = html;
   }
+  paintAsk(node, m);
 
   const long = !m.pending && !m.error && (m.content || '').length > COLLAPSE_LIMIT;
   let moreBtn = node.querySelector('.more-btn');
@@ -694,6 +956,8 @@ function updateMessageNode(m) {
   } else if (actions) {
     actions.remove();
   }
+
+  noteDoneMessage(m);
 }
 
 function renderAll({ keepScroll = false } = {}) {
@@ -710,7 +974,6 @@ function renderAll({ keepScroll = false } = {}) {
   document.documentElement.classList.toggle('compact', settings.ui?.compact === true);
   applyReading();
   applyAccent();
-  updateHud(currentChat());
   renderMinimap(currentChat());
   renderStatusChips(currentChat());
   if (!keepScroll) scrollToBottom(false);
@@ -792,7 +1055,11 @@ function updateChatStats() {
   const usage = chat.usage || { in: 0, out: 0 };
   const total = (usage.in || 0) + (usage.out || 0);
   const approx = total || chat.messages.reduce((a, m) => a + estimateTokens(m.content || ''), 0);
-  box.textContent = n + ' сообщ · ~' + (approx >= 1000 ? (approx / 1000).toFixed(1) + 'k' : approx) + ' ток';
+  const sc = el.scroller;
+  const pct = sc && sc.scrollHeight > sc.clientHeight
+    ? Math.min(100, Math.max(0, Math.round((sc.scrollTop / (sc.scrollHeight - sc.clientHeight)) * 100)))
+    : 100;
+  box.textContent = n + ' сообщ · ~' + (approx >= 1000 ? (approx / 1000).toFixed(1) + 'k' : approx) + ' ток · ' + pct + '%';
   box.hidden = false;
 }
 
@@ -832,10 +1099,15 @@ function createChat() {
 
 function openChat(id) {
   if (busy) return;
+  clearTimeout(draftTimer);
   const prev = currentChat();
   if (prev) {
     prev.draft = el.input.value;
     prev.scrollTop = el.scroller.scrollTop;
+    if (Array.isArray(prev.messages) && prev.messages.length > VIRTUAL_MIN) {
+      const aid = firstVisibleMessageId();
+      if (aid) prev.scrollAnchorId = aid;
+    }
     saveChat(prev);
   }
   currentId = id;
@@ -843,8 +1115,15 @@ function openChat(id) {
   el.input.value = chat?.draft || '';
   autoGrow();
   saveCurrent(currentId);
+  viewPendingAnchor = null;
+  if (chat && Array.isArray(chat.messages) && chat.messages.length > VIRTUAL_MIN && chat.scrollAnchorId) {
+    const ai = chat.messages.findIndex((m) => m.id === chat.scrollAnchorId);
+    if (ai >= 0) viewPendingAnchor = chat.messages[Math.max(0, ai - 40)].id;
+  }
   renderAll();
-  if (chat && Number.isFinite(chat.scrollTop)) el.scroller.scrollTop = chat.scrollTop;
+  const restoredByAnchor = restoreAnchorScroll(chat);
+  if (!restoredByAnchor && chat && Number.isFinite(chat.scrollTop)) el.scroller.scrollTop = chat.scrollTop;
+  placeReadDivider(chat);
   updateSendState();
   closeDrawer();
 }
@@ -933,16 +1212,27 @@ async function runCompletion(chat, asst) {
   if (asst.seed && !history.length) history.push({ role: 'user', content: asst.seed });
   const deskCtx = buildDeskContext(desk, {
     loreBudget: 6000,
+    notesBudget: 3000,
     recentText: history.slice(-3).map((m) => m.content).join('\n'),
     enabled: settings.tools,
   });
   const systemPrompt = [settings.systemPrompt, chat.summary ? `[РАНЕЕ В ИСТОРИИ]\n${chat.summary}` : '', deskCtx.text, buildToolGuide()].filter((x) => x && x.trim()).join('\n\n');
+
+  const model = activeModel();
+  const reasoner = /reasoner/i.test(model);
+  // «Опросник» живёт отдельно от систем стола: это инструмент диалога,
+  // поэтому он доступен, даже когда все системы стола выключены.
+  const askOn = !reasoner && settings.askTool !== false;
+  const tools = reasoner ? [] : toolDefinitions(desk, { enabled: settings.tools });
+  if (askOn) tools.push(askToolSchema());
 
   const built = buildPayload(history, {
     systemPrompt,
     maxContext: Number(settings.maxContext) || 64000,
     reserveOutput: Number(settings.maxTokens) || 4096,
     autoTrim: settings.autoTrim !== false,
+    // схемы инструментов уходят в тот же запрос — учитываем их в бюджете
+    toolsTokens: toolsTokens(tools),
   });
 
   if (built.dropped > 0 && !trimWarned.has(chat.id)) {
@@ -991,8 +1281,6 @@ async function runCompletion(chat, asst) {
     revealRaf = requestAnimationFrame(revealTick);
   }
 
-  const model = activeModel();
-  const tools = /reasoner/i.test(model) ? [] : toolDefinitions(desk, { enabled: settings.tools });
   const messages = built.messages.slice();
   let lastPaint = 0;
   let raf = 0;
@@ -1045,7 +1333,10 @@ async function runCompletion(chat, asst) {
       for (const tc of res.toolCalls) {
         const evName = tc.function?.name || tc.name;
         const evArgs = safeParseArgs(tc.function?.arguments ?? tc.arguments);
-        const out = execToolCall(tc, chat, desk);
+        // Опросник останавливает цикл: ждём, пока пользователь ответит
+        const out = evName === ASK_TOOL_NAME
+          ? await handleAskTool(tc, chat, asst)
+          : execToolCall(tc, chat, desk);
         const ev = { id: uid(), name: evName, args: evArgs, out, ts: Date.now(), at: (asst.content || '').length, visible: false };
         const slot = asst.events.filter((x) => x.visible === false).length;
         asst.events.push(ev);
@@ -1113,6 +1404,7 @@ async function runCompletion(chat, asst) {
 }
 
 function stopStreaming() {
+  rejectAskWaiters();
   if (abort) abort.abort();
 }
 
@@ -1753,7 +2045,7 @@ function diceHtml(desk) {
 
   return `<div class="tool">
     <h3 class="tool-title">Кубики</h3>
-    <div class="dice-result">${last ? last.total : '—'}</div>
+    <div class="dice-result">${last ? escapeHtml(String(last.total)) : '—'}</div>
     <div class="dice-detail">${last ? escapeHtml(last.detail) : 'нажмите «Бросить»'}</div>
     ${(() => { const c = r.crit || { value: 20, sides: 20, style: 'flash' }; return `<div class="dice-row" style="align-items:flex-end">
       <label>Эффект на<input id="critValue" type="number" value="${c.value}"></label>
@@ -1776,13 +2068,13 @@ function diceHtml(desk) {
     <div class="sep"></div>
     <h3 class="tool-title">Генератор чисел</h3>
     <div class="dice-row">
-      <label>Мин<input id="rngMin" type="number" value="${r.min}"></label>
-      <label>Макс<input id="rngMax" type="number" value="${r.max}"></label>
-      <label>Шаг<input id="rngStep" type="number" min="1" value="${r.step}"></label>
+      <label>Мин<input id="rngMin" type="number" value="${Number(r.min) || 0}"></label>
+      <label>Макс<input id="rngMax" type="number" value="${Number(r.max) || 0}"></label>
+      <label>Шаг<input id="rngStep" type="number" min="1" value="${Number(r.step) || 1}"></label>
     </div>
     <div class="dice-row">
-      <label>Сколько<input id="rngCount" type="number" min="1" max="20" value="${r.count}"></label>
-      <label>Модиф.<input id="rngMod" type="number" value="${r.modifier}"></label>
+      <label>Сколько<input id="rngCount" type="number" min="1" max="20" value="${Number(r.count) || 1}"></label>
+      <label>Модиф.<input id="rngMod" type="number" value="${Number(r.modifier) || 0}"></label>
       <label>Режим
         <select id="rngAdv">
           <option value="none"${r.advantage === 'none' ? ' selected' : ''}>обычный</option>
@@ -2061,22 +2353,22 @@ function openSheetHtml(title, html) {
 
 /* ------------------------------ вызов инструментов ------------------------------ */
 
+/**
+ * Единая точка проведения правок стола через права и журнал.
+ * Область берётся из карты в desk.js (opArea): раньше здесь был свой
+ * список WRITE, и удаления/квесты/мир/скрытие проходили мимо прав.
+ */
 function execToolCall(tc, chat, desk) {
   const name = tc.function?.name || tc.name;
   const args = safeParseArgs(tc.function?.arguments ?? tc.arguments);
+  if (args === null) return { ok: false, error: 'Не удалось разобрать аргументы вызова (невалидный JSON).' };
 
-  const WRITE = ['add_lore', 'add_note', 'inv_change', 'money_change', 'add_slot', 'weight_limit', 'add_location', 'link_locations', 'move_to', 'character_add', 'character_update'];
-  if (!WRITE.includes(name)) {
+  const area = opArea(name, args);
+  if (!area) {
     const res = runToolCall(desk, name, args);
     saveChat(chat);
     return res;
   }
-
-  const area = name === 'add_lore' ? 'lore'
-    : name === 'add_note' ? 'notes'
-    : ['add_location', 'link_locations', 'move_to'].includes(name) ? 'map'
-    : ['character_add', 'character_update'].includes(name) ? 'char'
-    : 'inv';
 
   const mapMode = desk.map.move || 'ask';
   if (name === 'move_to' && mapMode === 'manual') return { ok: false, error: 'Перемещение запрещено.' };
@@ -2097,21 +2389,125 @@ function execToolCall(tc, chat, desk) {
 
   const snap = snapshotArea(desk, area);
   const res = runToolCall(desk, name, args);
-  if (res.ok) pushJournal(desk, { area, summary: res.summary, snapshot: snap });
+  if (res && res.ok) pushJournal(desk, { area, summary: res.summary, snapshot: snap });
   saveChat(chat);
   return res;
 }
+
+/* ------------------------------ опросник ------------------------------ */
+
+/** Ответы, которые ждут генерацию: id карточки → { resolve, cleanup }. */
+const askWaiters = new Map();
+
+/**
+ * Показывает карточку и ждёт ответа пользователя. Промис разрешается
+ * из обработчика кнопки «Ответить»/«Пропустить» или отклоняется по «Стоп».
+ */
+async function handleAskTool(tc, chat, asst) {
+  const args = safeParseArgs(tc.function?.arguments ?? tc.arguments);
+  if (args === null) return { ok: false, error: 'Не удалось разобрать аргументы опросника.' };
+
+  const norm = normalizeQuestions(args);
+  if (!norm.ok) return { ok: false, error: norm.error };
+
+  const ask = { id: uid(), intro: norm.intro, questions: norm.questions, answers: null, skipped: false };
+  // ждём ответа ДО отрисовки: карточка должна сразу рисоваться «живой»,
+  // с кнопками (иначе она выглядит как уже отвеченная)
+  const answerPromise = waitForAnswer(ask);
+  asst.ask = ask;
+  asst.pending = false;
+  saveChat(chat);
+  if (el.messages.querySelector(`[data-id="${asst.id}"]`)) updateMessageNode(asst);
+  else renderMessages();
+  scrollToBottom(true);
+  beep(520, 0.08, 'sine');
+
+  const payload = await answerPromise;
+
+  // карточка остаётся в истории уже с ответом — как в агентских интерфейсах
+  asst.ask = { ...ask, answers: payload.answers || null, skipped: payload.skipped === true };
+  asst.pending = true;
+  saveChat(chat);
+  updateMessageNode(asst);
+  return askToolResult(payload);
+}
+
+function waitForAnswer(ask) {
+  return new Promise((resolve, reject) => {
+    const signal = abort?.signal;
+    const onAbort = () => {
+      cleanup();
+      reject(Object.assign(new Error('Вопрос отменён'), { name: 'AbortError' }));
+    };
+    const cleanup = () => {
+      askWaiters.delete(ask.id);
+      signal?.removeEventListener?.('abort', onAbort);
+    };
+    askWaiters.set(ask.id, { resolve, cleanup });
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
+}
+
+/** Ответ из карточки: читает выбор вариантов и свободный текст. */
+function submitAsk(askId, skipped = false) {
+  const waiter = askWaiters.get(askId);
+  if (!waiter) { toast('Вопрос уже неактуален'); return; }
+  const chat = currentChat();
+  const msg = chat?.messages.find((m) => m.ask && m.ask.id === askId);
+  if (!chat || !msg) return;
+
+  let answers = [];
+  if (!skipped) {
+    const card = el.messages.querySelector(`.ask-card[data-ask="${askId}"]`);
+    const rows = (msg.ask.questions || []).map((q, index) => {
+      const picks = $$(`.ask-opt[data-ask-q="${index}"][aria-pressed="true"]`, card || document)
+        .map((btn) => btn.textContent.trim());
+      const freeEl = card?.querySelector(`[data-ask-free="${index}"]`);
+      return { index, picks, free: freeEl ? freeEl.value : '' };
+    });
+    answers = collectAnswers(msg.ask.questions, rows);
+    if (!answers.length) { toast('Выберите вариант или введите свой ответ'); return; }
+  }
+
+  waiter.cleanup();
+  waiter.resolve({ answers, skipped });
+}
+
+function rejectAskWaiters() {
+  for (const [, waiter] of [...askWaiters]) {
+    waiter.cleanup();
+    waiter.resolve({ answers: [], skipped: true });
+  }
+  askWaiters.clear();
+}
+
+/**
+ * Перерисовывает карточку опросника внутри сообщения.
+ * Подпись сравнивается, чтобы не стирать ввод пользователя.
+ */
+function paintAsk(node, m) {
+  const body = node?.querySelector('.ai-body');
+  if (!body) return;
+  const live = !!(m?.ask && askWaiters.has(m.ask.id));
+  const existing = body.querySelector('.ask-card');
+  if (!m?.ask) { existing?.remove(); return; }
+  const sig = askSignature(m.ask, live);
+  if (existing && existing.dataset.sig === sig) return;
+  const html = askCardHtml(m.ask, escapeHtml, { live });
+  if (!html) { existing?.remove(); return; }
+  if (existing) existing.outerHTML = html;
+  else body.insertAdjacentHTML('beforeend', html);
+  const card = body.querySelector('.ask-card');
+  if (card) card.dataset.sig = sig;
+}
+
 
 function acceptPending(id) {
   const chat = currentChat();
   const desk = deskOf(chat);
   const p = desk.pending.find((x) => x.id === id);
   if (!p) return;
-  const area = p.kind === 'add_lore' ? 'lore'
-    : p.kind === 'add_note' ? 'notes'
-    : ['add_location', 'link_locations', 'move_to'].includes(p.kind) ? 'map'
-    : ['character_add', 'character_update'].includes(p.kind) ? 'char'
-    : 'inv';
+  const area = opArea(p.kind, p.args) || 'lore';
   const snap = snapshotArea(desk, area);
   const res = runToolCall(desk, p.kind, p.args);
   desk.pending = desk.pending.filter((x) => x.id !== id);
@@ -2209,14 +2605,20 @@ async function assistantSend(text) {
       for (const tc of res.toolCalls) {
         const nm = tc.function?.name || tc.name;
         const ar = safeParseArgs(tc.function?.arguments ?? tc.arguments);
-        const area = nm === 'add_lore' ? 'lore' : nm === 'add_note' ? 'notes'
-          : ['inv_change', 'money_change', 'add_slot', 'weight_limit'].includes(nm) ? 'inv'
-          : nm.startsWith('character') ? 'char' : 'map';
-        const mode = desk.assistant.perms?.[area] || 'manual';
+        // Та же карта областей, что и в основном чате: помощник больше
+        // не относит квесты/мир/скрытие к праву «карта» и не обходит журнал.
+        const area = opArea(nm, ar);
+        const mode = area ? (as.perms?.[area] || 'manual') : '';
         let out;
-        if (mode === 'manual') out = { ok: false, error: 'Помощнику запрещено менять это.' };
+        if (ar === null) out = { ok: false, error: 'Не удалось разобрать аргументы вызова (невалидный JSON).' };
+        else if (!area) out = runToolCall(desk, nm, ar);
+        else if (mode === 'manual') out = { ok: false, error: 'Помощнику запрещено менять это.' };
         else if (mode === 'ask') { const p = queuePending(desk, { kind: nm, args: ar }); out = { status: 'pending_confirmation', id: p.id }; }
-        else out = runToolCall(desk, nm, ar);
+        else {
+          const snap = snapshotArea(desk, area);
+          out = runToolCall(desk, nm, ar);
+          if (out && out.ok) pushJournal(desk, { area, summary: out.summary, snapshot: snap });
+        }
         msgs.push({ role: 'tool', tool_call_id: tc.id || uid(), content: JSON.stringify(out) });
         saveChat(chat);
       }
@@ -2314,7 +2716,7 @@ function characterHtml(desk) {
   const list = chars.length
     ? `<div class="list">${chars.map((c) => `
       <div class="card char-card${c.id === active?.id ? ' active' : ''}" data-a="charswitch" data-id="${c.id}">
-        ${settings.ui?.avatars === false ? '' : `<span class="avatar"${c.color ? ` style="background:${escapeHtml(c.color)}"` : ''}>${escapeHtml(c.emoji || (c.name || '?').trim().charAt(0).toUpperCase())}</span>`}
+        ${settings.ui?.avatars === false ? '' : c.avatar ? `<img class="char-avatar-img" src="${escapeHtml(c.avatar)}" alt="">` : `<span class="avatar"${c.color ? ` style="background:${escapeHtml(c.color)}"` : ''}>${escapeHtml(c.emoji || (c.name || '?').trim().charAt(0).toUpperCase())}</span>`}
         <div class="card-main">
           <div class="card-title">${c.id === active?.id ? '★ ' : ''}${escapeHtml(c.name || 'Без имени')}</div>
           ${c.description ? clampCardText(c.description) : ''}
@@ -2361,6 +2763,7 @@ function characterHtml(desk) {
   return `<div class="tool">
     <div class="tool-bar">
       <button class="btn primary" data-a="charnew" style="flex:0 0 auto;min-width:150px">＋ персонаж</button>
+      <button class="mini-btn" data-a="charimport" style="flex:0 0 auto">Импорт карточки…</button>
       <div class="spacer-v"></div>
       <button class="mini-btn" data-a="chartoggle">${desk.characterEnabled ? 'Скрыть от ИИ' : 'Показать ИИ'}</button>
     </div>
@@ -2389,6 +2792,70 @@ function characterHtml(desk) {
 function activeCharacter(desk) {
   const chars = desk.characters || [];
   return chars.find((c) => c.id === desk.activeCharacter) || chars[0] || null;
+}
+
+async function downscaleAvatar(file) {
+  const bmp = await createImageBitmap(file);
+  const max = 160;
+  const scale = Math.min(1, max / Math.max(bmp.width, bmp.height));
+  const cv = document.createElement('canvas');
+  cv.width = Math.max(1, Math.round(bmp.width * scale));
+  cv.height = Math.max(1, Math.round(bmp.height * scale));
+  cv.getContext('2d').drawImage(bmp, 0, 0, cv.width, cv.height);
+  bmp.close?.();
+  return cv.toDataURL('image/jpeg', 0.72);
+}
+
+async function handleCharacterCardFile(file, desk, chat) {
+  let card = null;
+  try { card = parseCharacterCard(await file.arrayBuffer()); } catch { card = null; }
+  if (!card) { toast('Не удалось прочитать карточку: нужна PNG-карточка SillyTavern или JSON с именем персонажа'); return; }
+  const mapped = characterFromCard(card);
+  let avatar = '';
+  if (file.type.startsWith('image/')) {
+    try { avatar = await downscaleAvatar(file); } catch { avatar = ''; }
+  }
+  const dup = (desk.characters || []).some((c) => (c.name || '').toLowerCase() === mapped.name.toLowerCase());
+  const loreCount = mapped.lore.length;
+  openSheetHtml('Импорт карточки персонажа',
+    (avatar ? '<div style="text-align:center;margin-bottom:8px"><img class="char-import-avatar" src="' + escapeHtml(avatar) + '" alt=""></div>' : '')
+    + '<p class="tool-hint"><b>' + escapeHtml(mapped.name) + '</b>' + (dup ? ' — такой персонаж уже есть, будет добавлен ещё один.' : '') + '</p>'
+    + (mapped.description
+      ? '<p class="tool-hint">' + escapeHtml(mapped.description.slice(0, 600)) + (mapped.description.length > 600 ? '…' : '') + '</p>'
+      : '<p class="tool-hint">Описание пустое.</p>')
+    + (loreCount ? '<p class="tool-hint">В карточке есть лорбук: ' + loreCount + ' записей.</p>' : '')
+    + '<div class="row-btns" style="margin-top:10px">'
+    + '<button class="btn primary" id="charImportYes">' + (loreCount ? 'Добавить персонажа и лор' : 'Добавить персонажа') + '</button>'
+    + (loreCount ? '<button class="btn" id="charImportNoLore">Только персонажа</button>' : '')
+    + '<button class="btn" id="charImportCancel">Отмена</button></div>');
+
+  const doImport = (withLore) => {
+    const ch = {
+      id: uid(), name: mapped.name, description: mapped.description, voice: '',
+      hidden: false, invEnabled: true,
+      money: { name: 'золото', amount: 0 }, weightLimit: 0,
+      stats: [], abilities: [], avatar,
+    };
+    desk.characters = desk.characters || [];
+    desk.characters.push(ch);
+    desk.activeCharacter = ch.id;
+    let loreAdded = 0;
+    if (withLore && mapped.lore.length) {
+      if (!desk.lore || !Array.isArray(desk.lore.entries)) desk.lore = { ...(desk.lore || {}), entries: [] };
+      for (const e of mapped.lore) {
+        if (desk.lore.entries.some((x) => (x.name || '').toLowerCase() === e.name.toLowerCase())) continue;
+        desk.lore.entries.push({ id: uid(), name: e.name, text: e.text, category: 'Импорт карточки', tags: e.tags || '', hidden: false, pinned: false, updatedAt: Date.now() });
+        loreAdded++;
+      }
+    }
+    saveChat(chat);
+    closeEditor();
+    renderDesk();
+    toast('Персонаж «' + mapped.name + '» добавлен' + (loreAdded ? ', лор: +' + loreAdded : ''));
+  };
+  document.getElementById('charImportYes')?.addEventListener('click', () => doImport(true));
+  document.getElementById('charImportNoLore')?.addEventListener('click', () => doImport(false));
+  document.getElementById('charImportCancel')?.addEventListener('click', () => closeEditor());
 }
 
 function openCharacterEditor(id) {
@@ -2507,7 +2974,7 @@ function mapGraphHtml(desk) {
   const glyphs = nodes.map((n) => {
     const cur = n.id === m.current;
     const fog = fogOn && n.seen === false && !cur;
-    const fill = n.color ? ` style="fill:${escapeHtml(n.color)}"` : '';
+    const fill = n.color ? ` style="fill:${safeColor(n.color)}"` : '';
     const hid = conceal && n.hidden;
     return `<g class="mg-node${cur ? ' cur' : ''}${fog ? ' fog' : ''}${hid ? ' hidden-node' : ''}" data-node="${n.id}">
       <circle cx="${n.px}" cy="${n.py}" r="${cur ? 30 : 24}"${fill}/>
@@ -2824,11 +3291,6 @@ function deskCfgHtml(desk) {
     <h3 class="tool-title">Боевой трекер</h3>
     <label class="check"><input type="checkbox" data-combat-toggle${desk.combat.enabled ? ' checked' : ''}><span>Включить инструмент «Бой»</span></label>
     <div class="sep"></div>
-    <h3 class="tool-title">Информационный уголок</h3>
-    <label class="check"><input type="checkbox" data-hud="money"${desk.hud.money ? ' checked' : ''}><span>Деньги</span></label>
-    <label class="check"><input type="checkbox" data-hud="time"${desk.hud.time ? ' checked' : ''}><span>Время и погода</span></label>
-    <label class="check"><input type="checkbox" data-hud="location"${desk.hud.location ? ' checked' : ''}><span>Текущая локация</span></label>
-    <div class="sep"></div>
     <h3 class="tool-title">Синергии</h3>
     <label class="check"><input type="checkbox" data-syn="questDates"${desk.synergy.questDates ? ' checked' : ''}><span>Квесты со сроком (дата из «Мира»)</span></label>
     <label class="check"><input type="checkbox" data-syn="mapWeather"${desk.synergy.mapWeather ? ' checked' : ''}><span>У каждой локации свои время и погода</span></label>
@@ -2864,7 +3326,7 @@ function openNodeDetails(id, kind) {
     openSheetHtml(node.name || 'Локация',
       '<div class="detail">'
       + (node.emoji ? '<div class="detail-emoji">' + escapeHtml(node.emoji) + '</div>' : '')
-      + (node.color ? '<div class="detail-color" style="background:' + escapeHtml(node.color) + '"></div>' : '')
+      + (node.color ? '<div class="detail-color" style="background:' + safeColor(node.color) + '"></div>' : '')
       + (node.text ? '<p>' + escapeHtml(node.text) + '</p>' : '')
       + (node.note ? '<p class="tool-hint">' + escapeHtml(node.note) + '</p>' : '')
       + (node.weather || node.time ? '<p class="tool-hint">' + escapeHtml([node.time, node.weather].filter(Boolean).join(' · ')) + '</p>' : '')
@@ -2890,7 +3352,7 @@ function openNodeDetails(id, kind) {
   });
   openSheetHtml(ch.name || 'Персонаж',
     '<div class="detail">'
-    + '<div class="detail-avatar"' + (ch.color ? ' style="background:' + escapeHtml(ch.color) + '"' : '') + '>' + escapeHtml(ch.emoji || (ch.name || '?').charAt(0)) + '</div>'
+    + '<div class="detail-avatar"' + (ch.color ? ' style="background:' + safeColor(ch.color) + '"' : '') + '>' + escapeHtml(ch.emoji || (ch.name || '?').charAt(0)) + '</div>'
     + (ch.description ? '<p>' + escapeHtml(ch.description) + '</p>' : '')
     + (ch.voice ? '<p class="tool-hint">Голос: ' + escapeHtml(ch.voice) + '</p>' : '')
     + (ch.money ? '<p class="tool-hint">💰 ' + escapeHtml(String(ch.money.amount)) + ' ' + escapeHtml(ch.money.name) + '</p>' : '')
@@ -3003,6 +3465,14 @@ let deskAction = (e) => {
 
     case 'charedit': openCharacterEditor(btn.dataset.id); break;
     case 'charnew': openCharacterEditor(null); break;
+    case 'charimport': {
+      const inp = document.createElement('input');
+      inp.type = 'file';
+      inp.accept = '.png,.json,image/png,application/json';
+      inp.addEventListener('change', () => { const f = inp.files?.[0]; if (f) handleCharacterCardFile(f, desk, chat); });
+      inp.click();
+      break;
+    }
     case 'chartoggle': desk.characterEnabled = !desk.characterEnabled; save(); break;
     case 'charswitch': desk.activeCharacter = btn.dataset.id; save(); break;
     case 'chardel': {
@@ -3384,53 +3854,6 @@ function snapshotChat(chat, label) {
 }
 
 
-function updateHud(chat) {
-  const hud = el.hud;
-  if (!hud) return;
-  const desk = chat?.desk;
-  if (!desk || !desk.hud) { hud.hidden = true; return; }
-
-  const parts = [];
-  const immersion = !!(desk.concealEnabled && desk.mode === 'immersion');
-  const activeRaw = (desk.characters || []).find((c) => c.id === desk.activeCharacter);
-  const active = activeRaw && !(immersion && activeRaw.hidden) ? activeRaw : null;
-  const here = (desk.map?.nodes || []).find((n) => n.id === desk.map.current && !(immersion && n.hidden));
-
-  if (desk.hud.money && desk.inventory?.enabled && desk.inventory.money?.enabled && !(active && active.invEnabled === false)) {
-    const money = (desk.synergy?.charInventory && active) ? (active.money || { name: 'золото', amount: 0 }) : desk.inventory.money;
-    parts.push('<span class="hud-item">💰 ' + escapeHtml(money.name) + ': <b>' + escapeHtml(String(money.amount ?? 0)) + '</b></span>');
-  }
-
-  if (desk.hud.time && desk.world?.enabled) {
-    const time = [here?.time || desk.world.time, here?.weather || desk.world.weather, desk.world.date].filter(Boolean).join(' · ');
-    if (time) parts.push('<span class="hud-item">🕯️ ' + escapeHtml(time) + '</span>');
-  }
-
-  if (desk.inventory?.enabled && desk.inventory.weight?.enabled && !(active && active.invEnabled === false)) {
-    const scope = desk.synergy?.charInventory
-      ? desk.inventory.items.filter((i) => (i.owner || '') === (active?.id || ''))
-      : desk.inventory.items;
-    const total = scope.reduce((a, i) => a + (Number(i.weight) || 0) * (Number(i.qty) || 1), 0);
-    const limit = (desk.synergy?.charInventory && active?.weightLimit) ? active.weightLimit : desk.inventory.weight.limit;
-    const pct = limit > 0 ? Math.min(100, (total / limit) * 100) : 0;
-    parts.push('<span class="hud-item">⚖ <b>' + total.toFixed(1) + '</b>/' + limit + '<span class="hud-bar"><i style="width:' + pct.toFixed(0) + '%"></i></span></span>');
-  }
-
-  if (desk.hud.location && here) {
-    parts.push('<span class="hud-item">📍 ' + escapeHtml(here.name) + '</span>');
-  }
-
-  const html = '<button class="hud-pill" data-hud-toggle aria-label="Показать сведения">ℹ️</button>' + parts.join('');
-  if (hud.dataset.sig !== html) {
-    hud.dataset.sig = html;
-    hud.innerHTML = html;
-    hud.classList.remove('hud-flash');
-    void hud.offsetWidth;
-    hud.classList.add('hud-flash');
-  }
-  hud.hidden = !parts.length;
-}
-
 function renderMinimap(chat) {
   const box = el.minimap;
   if (!box) return;
@@ -3458,7 +3881,7 @@ function renderMinimap(chat) {
 
   const dots = nodes.map((n) => {
     const cur = n.id === desk.map.current;
-    return '<circle cx="' + sx(n.x ?? 500) + '" cy="' + sy(n.y ?? 320) + '" r="' + (cur ? 3.4 : 2.1) + '" fill="' + escapeHtml(n.color || (cur ? 'var(--accent)' : 'var(--muted)')) + '"' + (cur ? ' class="mm-cur"' : '') + '/>';
+    return '<circle cx="' + sx(n.x ?? 500) + '" cy="' + sy(n.y ?? 320) + '" r="' + (cur ? 3.4 : 2.1) + '" fill="' + (safeColor(n.color) || (cur ? 'var(--accent)' : 'var(--muted)')) + '"' + (cur ? ' class="mm-cur"' : '') + '/>';
   }).join('');
 
   const pos = settings.minimapPos;
@@ -3662,11 +4085,11 @@ async function maybeSummarize(chat) {
   const total = chat.messages.length;
   const covered = chat.summaryAt || 0;
   if (total < 30 || total - covered < 16) return;
-  if (chat.summarizing) return;
-  chat.summarizing = true;
+  if (summarizingChats.has(chat.id)) return;
+  summarizingChats.add(chat.id);
   const upto = total - 8;
   const chunk = chat.messages.slice(covered, upto).filter((m) => m.content);
-  if (!chunk.length) { chat.summarizing = false; return; }
+  if (!chunk.length) { summarizingChats.delete(chat.id); return; }
 
   const text = chunk.map((m) => `${m.role === 'user' ? 'Автор' : 'Модель'}: ${m.content}`).join('\n\n').slice(-12000);
   try {
@@ -3692,7 +4115,7 @@ async function maybeSummarize(chat) {
       saveChat(chat);
     }
   } catch { /* тихо */ } finally {
-    chat.summarizing = false;
+    summarizingChats.delete(chat.id);
   }
 }
 
@@ -3709,12 +4132,67 @@ function openMessageList() {
 }
 
 function scrollToMessage(id) {
+  ensureMessageRendered(id);
   const node = el.messages.querySelector(`[data-id="${id}"]`);
   if (!node) return;
   node.scrollIntoView({ block: 'center', behavior: 'smooth' });
   node.classList.remove('flash');
   void node.offsetWidth;
   node.classList.add('flash');
+}
+
+function extractChapters(chat) {
+  const out = [];
+  if (!chat || !Array.isArray(chat.messages)) return out;
+  chat.messages.forEach((m, i) => {
+    if (m.role !== 'assistant' || !m.content) return;
+    let inFence = false;
+    for (const line of String(m.content).split('\n')) {
+      if (/^\s*```/.test(line)) { inFence = !inFence; continue; }
+      if (inFence) continue;
+      const mm = line.match(/^(#{2,3})\s+(.*?)\s*#*\s*$/);
+      if (!mm) continue;
+      const text = mm[2].replace(/[*_`~]/g, '').replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').trim();
+      if (text) out.push({ level: mm[1].length, text, msgId: m.id, msgIndex: i });
+    }
+  });
+  return out;
+}
+
+function scrollToChapter(msgId, text) {
+  ensureMessageRendered(msgId);
+  const node = el.messages.querySelector(`[data-id="${msgId}"]`);
+  if (node) {
+    const norm = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
+    const heads = [...node.querySelectorAll('.ai-body h2, .ai-body h3')];
+    const target = heads.find((h) => norm(h.textContent) === norm(text))
+      || heads.find((h) => norm(text) && norm(h.textContent).includes(norm(text).slice(0, 30)));
+    if (target) {
+      target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      target.classList.remove('flash-h');
+      void target.offsetWidth;
+      target.classList.add('flash-h');
+      return;
+    }
+  }
+  scrollToMessage(msgId);
+}
+
+function openChatToc() {
+  const chat = currentChat();
+  if (!chat) return;
+  const chapters = extractChapters(chat);
+  if (!chapters.length) {
+    openSheetHtml('Оглавление', '<div class="empty">Заголовков глав (##) в истории пока нет. Попросите ИИ оформлять главы заголовками — они появятся здесь.</div>');
+    return;
+  }
+  openSheetHtml('Оглавление',
+    '<div class="list toc-list">' + chapters.map((c, j) =>
+      '<button class="msg-nav toc-item lvl' + c.level + '" data-toc-msg="' + c.msgId + '" data-toc-text="' + escapeHtml(c.text) + '">'
+      + '<span class="toc-n">' + (j + 1) + '</span>'
+      + '<span class="msg-nav-t">' + escapeHtml(c.text) + '</span>'
+      + '<span class="msg-nav-n">' + (c.msgIndex + 1) + '</span></button>').join('')
+    + '</div>');
 }
 
 function branchChat(id) {
@@ -4025,6 +4503,7 @@ function fillSettingsForm() {
   $('#skSmoothSpeed').value = String(settings.smoothSpeed || 80);
   $('#skMenuMode').value = settings.menuMode || 'long';
   $('#skConceal').checked = settings.conceal === true;
+  if ($('#skAskTool')) $('#skAskTool').checked = settings.askTool !== false;
   if ($('#skFont')) {
     $('#skFont').value = settings.font || 'system';
     $('#skFontSize').value = String(settings.fontSize || 15);
@@ -4038,6 +4517,7 @@ function fillSettingsForm() {
   }
   const accent = $('#skAccent');
   if (accent) accent.value = /^#[0-9a-f]{6}$/i.test(settings.accent || '') ? settings.accent : '#4d6bfe';
+  markGenrePresets();
   const guidesOn = $('#skGuides');
   if (guidesOn) guidesOn.checked = settings.toolGuides?.enabled !== false;
   const guideBox = $('#toolGuides');
@@ -4135,6 +4615,11 @@ function exportChat(kind) {
     return;
   }
 
+  if (kind === 'html') {
+    downloadBookHtml(chat);
+    return;
+  }
+
   const lines = [
     `# ${chat.title}`,
     '',
@@ -4151,6 +4636,65 @@ function exportChat(kind) {
   }
   download(`${safeName(chat.title)}.md`, lines.join('\n'), 'text/markdown');
   toast('Markdown сохранён');
+}
+
+const BOOK_CSS = `
+:root{color-scheme:light dark}
+body{margin:0;font-family:Georgia,'Times New Roman',serif;line-height:1.65;background:#f7f3ea;color:#262019}
+@media (prefers-color-scheme:dark){body{background:#14161c;color:#e6e1d5}}
+main{max-width:700px;margin:0 auto;padding:32px 18px 80px}
+h1{font-size:28px;line-height:1.25}
+.meta{opacity:.65;font-size:14px;margin-bottom:24px}
+.toc{background:rgba(127,127,127,.12);border-radius:12px;padding:14px 18px;margin-bottom:28px}
+.toc h2{margin:0 0 8px;font-size:18px}
+.toc ol{margin:0;padding-left:22px}
+.toc li.lvl3{margin-left:18px;font-size:.92em}
+.toc a{color:inherit;text-decoration:none}
+.toc a:hover{text-decoration:underline}
+.who{font-family:system-ui,sans-serif;font-size:11px;letter-spacing:.08em;text-transform:uppercase;opacity:.55;margin:26px 0 4px}
+.msg.user{background:rgba(127,127,127,.10);border-left:3px solid rgba(127,127,127,.4);padding:6px 14px;border-radius:0 10px 10px 0}
+.msg h2,.msg h3{scroll-margin-top:16px}
+pre{overflow-x:auto;background:rgba(127,127,127,.14);padding:10px 12px;border-radius:8px}
+code{font-family:ui-monospace,Consolas,monospace;font-size:.88em}
+img{max-width:100%}
+blockquote{border-left:3px solid rgba(127,127,127,.4);margin-left:0;padding-left:14px;opacity:.9}
+`.trim();
+
+function downloadBookHtml(chat) {
+  const esc = escapeHtml;
+  const chapters = extractChapters(chat);
+  const allIds = [];
+  const parts = [];
+  for (const m of chat.messages) {
+    if (m.role === 'user') {
+      if (m.content) parts.push('<div class="msg user"><div class="who">Вы</div>' + renderMarkdown(m.content) + '</div>');
+      continue;
+    }
+    if (!m.content && !m.reasoning) continue;
+    let html = renderMarkdown(m.content || '');
+    html = html.replace(/<h([23])(\s[^>]*)?>/g, (mm, lvl, attrs) => {
+      const id = 'ch' + allIds.length;
+      allIds.push(id);
+      return '<h' + lvl + (attrs || '') + ' id="' + id + '">';
+    });
+    let block = '<div class="msg ai"><div class="who">Deep Chat</div>';
+    if (m.reasoning) block += '<details><summary>Размышления</summary>' + renderMarkdown(m.reasoning) + '</details>';
+    block += html + '</div>';
+    parts.push(block);
+  }
+  const toc = chapters.length
+    ? '<nav class="toc"><h2>Оглавление</h2><ol>' + chapters.map((c, i) =>
+        '<li class="lvl' + c.level + '"><a href="#' + (allIds[i] || '') + '">' + esc(c.text) + '</a></li>').join('') + '</ol></nav>'
+    : '';
+  const model = chat.messages.find((m) => m.model)?.model || activeModel();
+  const doc = '<!doctype html>\n<html lang="ru">\n<head>\n<meta charset="utf-8">\n'
+    + '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+    + '<title>' + esc(chat.title || 'Чат') + '</title>\n<style>\n' + BOOK_CSS + '\n</style>\n</head>\n<body><main>\n'
+    + '<h1>' + esc(chat.title || 'Чат') + '</h1>\n'
+    + '<div class="meta">Модель: ' + esc(model) + ' · ' + esc(new Date(chat.createdAt).toLocaleString('ru-RU')) + ' · сообщений: ' + chat.messages.length + '</div>\n'
+    + toc + '\n' + parts.join('\n') + '\n</main></body>\n</html>';
+  download(`${safeName(chat.title)}.html`, doc, 'text/html');
+  toast('HTML-книга сохранена');
 }
 
 function exportAll() {
@@ -4173,22 +4717,28 @@ function exportAll() {
 
 async function importAll(file) {
   try {
+    if (file.size > 64 * 1024 * 1024) throw new Error('Файл слишком большой (лимит 64 МБ)');
     const text = await file.text();
     const data = JSON.parse(text);
     const list = Array.isArray(data) ? data : data?.chats;
     if (!Array.isArray(list)) throw new Error('В файле нет списка чатов');
+    if (list.length > 5000) throw new Error('В файле слишком много чатов (лимит 5000)');
 
     let added = 0;
     let updated = 0;
 
     for (const raw of list) {
       if (!raw || typeof raw.id !== 'string' || !Array.isArray(raw.messages)) continue;
+      // Не доверяем форме импортируемых данных: чистим сообщения и стол
+      // теми же нормализаторами, что и загрузка из хранилища.
+      const clean = normalize(raw);
+      clean.desk = raw.desk ? normalizeDesk(raw.desk) : defaultDesk();
       const existing = chats.find((c) => c.id === raw.id);
       if (!existing) {
-        chats.push(raw);
+        chats.push(clean);
         added++;
-      } else if ((raw.updatedAt || 0) > (existing.updatedAt || 0)) {
-        Object.assign(existing, raw);
+      } else if ((clean.updatedAt || 0) > (existing.updatedAt || 0)) {
+        Object.assign(existing, clean);
         updated++;
       }
     }
@@ -4344,40 +4894,89 @@ function printChat() {
   }, 120);
 }
 
-function openMessageSearch() {
+function openMessageSearch(global = false) {
   const chat = currentChat();
-  if (!chat || !chat.messages.length) { toast('Пока нет сообщений'); return; }
-  openSheetHtml('Поиск по сообщениям',
-    '<input id="msgSearch" type="search" placeholder="Найти в этом чате…" style="width:100%;margin-bottom:10px">'
+  if (!global && (!chat || !chat.messages.length)) { toast('Пока нет сообщений'); return; }
+  if (global && !chats.length) { toast('Чатов пока нет'); return; }
+  openSheetHtml(global ? 'Поиск по всем чатам' : 'Поиск по сообщениям',
+    '<div class="seg search-scope" role="group" aria-label="Область поиска">'
+    + '<button type="button" data-scope="chat">Этот чат</button>'
+    + '<button type="button" data-scope="all">Все чаты</button>'
+    + '</div>'
+    + '<input id="msgSearch" type="search" placeholder="Найти в этом чате…" style="width:100%;margin:10px 0">'
     + '<div id="msgSearchList" class="list"></div>');
 
   const input = document.getElementById('msgSearch');
   const list = document.getElementById('msgSearchList');
-  const render = () => {
-    const q = String(input.value || '').trim().toLowerCase();
-    if (!q) { list.innerHTML = '<p class="tool-hint">Введите слово или фразу.</p>'; return; }
-    const hits = [];
-    chat.messages.forEach((m, i) => {
-      const text = m.content || '';
-      const at = text.toLowerCase().indexOf(q);
+  const scopeBtns = [...input.parentElement.querySelectorAll('[data-scope]')];
+  let scope = global ? 'all' : 'chat';
+
+  const syncScope = () => {
+    scopeBtns.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.scope === scope)));
+    input.placeholder = scope === 'all' ? 'Найти во всех чатах…' : 'Найти в этом чате…';
+    const t = document.getElementById('editorTitle');
+    if (t) t.textContent = scope === 'all' ? 'Поиск по всем чатам' : 'Поиск по сообщениям';
+  };
+
+  const findIn = (c, q, plain) => {
+    const qLower = q.toLowerCase();
+    const out = [];
+    (c?.messages || []).forEach((m, i) => {
+      const text = plain ? stripMarkdown(m.content || '') : (m.content || '');
+      const at = text.toLowerCase().indexOf(qLower);
       if (at < 0) return;
       const from = Math.max(0, at - 40);
       const snippet = (from > 0 ? '…' : '') + text.slice(from, at + q.length + 60) + '…';
-      hits.push({ m, i, snippet, at: at - from + (from > 0 ? 1 : 0) });
+      out.push({ m, i, snippet, at: at - from + (from > 0 ? 1 : 0) });
     });
-    list.innerHTML = hits.length
-      ? hits.slice(0, 50).map((hit) => {
-        const before = hit.snippet.slice(0, hit.at);
-        const word = hit.snippet.slice(hit.at, hit.at + q.length);
-        const after = hit.snippet.slice(hit.at + q.length);
-        return '<button class="msg-nav" data-goto="' + hit.m.id + '">'
-          + '<span class="msg-nav-i">' + (hit.m.role === 'user' ? '🙋' : '🤖') + '</span>'
-          + '<span class="msg-nav-t">' + escapeHtml(before) + '<mark>' + escapeHtml(word) + '</mark>' + escapeHtml(after) + '</span>'
-          + '<span class="msg-nav-n">' + (hit.i + 1) + '</span></button>';
-      }).join('')
-      : '<div class="empty">Ничего не найдено.</div>';
+    return out;
   };
+
+  const hitHtml = (hit, q, chatId) => {
+    const before = hit.snippet.slice(0, hit.at);
+    const word = hit.snippet.slice(hit.at, hit.at + q.length);
+    const after = hit.snippet.slice(hit.at + q.length);
+    return '<button class="msg-nav gs-item" data-goto="' + hit.m.id + '"' + (chatId ? ' data-chat="' + chatId + '"' : '') + '>'
+      + '<span class="msg-nav-i">' + (hit.m.role === 'user' ? '🙋' : '🤖') + '</span>'
+      + '<span class="msg-nav-t">' + escapeHtml(before) + '<mark>' + escapeHtml(word) + '</mark>' + escapeHtml(after) + '</span>'
+      + '<span class="msg-nav-n">' + (hit.i + 1) + '</span></button>';
+  };
+
+  const render = () => {
+    const q = String(input.value || '').trim();
+    if (!q) { list.innerHTML = '<p class="tool-hint">Введите слово или фразу.</p>'; return; }
+    if (scope === 'chat') {
+      const hits = findIn(currentChat(), q, false);
+      list.innerHTML = hits.length
+        ? hits.slice(0, 50).map((h) => hitHtml(h, q)).join('')
+        : '<div class="empty">Ничего не найдено.</div>';
+      return;
+    }
+    let total = 0;
+    const groups = [];
+    for (const c of chats) {
+      if (total >= 80) break;
+      const hits = findIn(c, q, true);
+      if (hits.length) { groups.push({ c, hits }); total += hits.length; }
+    }
+    if (!total) { list.innerHTML = '<div class="empty">Ничего не найдено.</div>'; return; }
+    let html = '';
+    let shown = 0;
+    for (const g of groups) {
+      if (shown >= 80) break;
+      html += '<div class="gs-head">' + escapeHtml(g.c.title || 'Без названия') + '<span class="gs-count">' + g.hits.length + '</span></div>';
+      for (const h of g.hits) {
+        if (shown >= 80) break;
+        html += hitHtml(h, q, g.c.id);
+        shown++;
+      }
+    }
+    list.innerHTML = html;
+  };
+
+  scopeBtns.forEach((b) => b.addEventListener('click', () => { scope = b.dataset.scope; syncScope(); render(); }));
   input.addEventListener('input', render);
+  syncScope();
   render();
   input.focus();
 }
@@ -4593,6 +5192,7 @@ function bindSettings() {
   $('#skSmoothSpeed').addEventListener('change', (e) => save({ smoothSpeed: Number(e.target.value) || 80 }));
   $('#skMenuMode').addEventListener('change', (e) => save({ menuMode: e.target.value }));
   $('#skConceal').addEventListener('change', (e) => { save({ conceal: e.target.checked }); renderDesk(); renderAll(); });
+  $('#skAskTool')?.addEventListener('change', (e) => save({ askTool: e.target.checked }));
 
   $('#btnEye').addEventListener('click', () => {
     const f = $('#skKey');
@@ -4676,6 +5276,7 @@ function bindSettings() {
 
   $('#btnExportMd').addEventListener('click', () => exportChat('md'));
   $('#btnExportJson').addEventListener('click', () => exportChat('json'));
+  $('#btnExportHtml').addEventListener('click', () => exportChat('html'));
 
   $('#btnSettingsExport')?.addEventListener('click', () => {
     const copy = { ...settings };
@@ -4729,7 +5330,8 @@ function bindSettings() {
   $('#skMsgAvatars')?.addEventListener('change', (e) => saveUi({ msgAvatars: e.target.checked }));
 
   $('#skAccent')?.addEventListener('input', (e) => { settings = { ...settings, accent: e.target.value }; saveSettings(settings); applyAccent(); });
-  $('#btnAccentReset')?.addEventListener('click', () => { settings = { ...settings, accent: '' }; saveSettings(settings); applyAccent(); const a = $('#skAccent'); if (a) a.value = '#4d6bfe'; toast('Акцент сброшен'); });
+  $('#btnAccentReset')?.addEventListener('click', () => { settings = { ...settings, accent: '' }; saveSettings(settings); applyAccent(); const a = $('#skAccent'); if (a) a.value = '#4d6bfe'; markGenrePresets(); toast('Акцент сброшен'); });
+  $$('.preset-btn').forEach((b) => b.addEventListener('click', () => applyGenrePreset(b.dataset.preset)));
 
   $('#skGuides')?.addEventListener('change', (e) => {
     settings = { ...settings, toolGuides: { ...(settings.toolGuides || {}), enabled: e.target.checked } };
@@ -4869,12 +5471,6 @@ function bindEvents() {
     saveChat(chat);
     renderDesk();
     toast('Граф вписан в экран');
-  });
-
-  document.getElementById('hud')?.addEventListener('click', (e) => {
-    if (e.target.closest('[data-hud-toggle]')) {
-      e.currentTarget.classList.toggle('open');
-    }
   });
 
   elDeskBody().addEventListener('click', (e) => {
@@ -5119,14 +5715,6 @@ function bindEvents() {
       const chat = currentChat();
       const desk = deskOf(chat);
       if (desk) { desk.combat.enabled = t.checked; saveChat(chat); renderDesk(); }
-    } else if (t.dataset && t.dataset.hud) {
-      const chat = currentChat();
-      const desk = deskOf(chat);
-      if (desk) {
-        desk.hud = { ...desk.hud, [t.dataset.hud]: t.checked };
-        saveChat(chat);
-        updateHud(chat);
-      }
     } else if (t.dataset && t.dataset.syn) {
       const chat = currentChat();
       const desk = deskOf(chat);
@@ -5192,8 +5780,17 @@ function bindEvents() {
     const b = e.target.closest('[data-undo]');
     if (b) { undoJournalEntry(b.dataset.undo); closeEditor(); openJournal(); return; }
 
+    const toc = e.target.closest('[data-toc-msg]');
+    if (toc) { closeEditor(); scrollToChapter(toc.dataset.tocMsg, toc.dataset.tocText); return; }
+
     const go = e.target.closest('[data-goto]');
-    if (go) { closeEditor(); scrollToMessage(go.dataset.goto); return; }
+    if (go) {
+      closeEditor();
+      const cid = go.dataset.chat;
+      if (cid && cid !== currentChat()?.id) openChat(cid);
+      scrollToMessage(go.dataset.goto);
+      return;
+    }
 
     const m = e.target.closest('[data-msg]');
     if (!m) return;
@@ -5256,6 +5853,8 @@ function bindEvents() {
   });
 
   $('#btnChatSearch').addEventListener('click', () => { closeChatMenu(); openMessageSearch(); });
+  $('#btnChatGlobalSearch').addEventListener('click', () => { closeChatMenu(); openMessageSearch(true); });
+  $('#btnChatToc').addEventListener('click', () => { closeChatMenu(); openChatToc(); });
   $('#btnChatPins').addEventListener('click', () => { closeChatMenu(); openPinnedList(); });
   $('#btnChatTags').addEventListener('click', () => { closeChatMenu(); openChatTags(); });
   $('#btnPrintChat').addEventListener('click', () => { closeChatMenu(); printChat(); });
@@ -5446,20 +6045,50 @@ function bindEvents() {
   });
 
   let scrollSaveTimer = null;
+  let scrollIdleTimer = null;
   window.addEventListener('resize', () => { renderMinimap(currentChat()); });
 
   el.scroller.addEventListener('scroll', () => {
+    document.documentElement.classList.add('scrolling');
+    clearTimeout(scrollIdleTimer);
+    scrollIdleTimer = setTimeout(() => document.documentElement.classList.remove('scrolling'), 150);
     clearTimeout(scrollSaveTimer);
     scrollSaveTimer = setTimeout(() => {
       const c = currentChat();
-      if (c) c.scrollTop = el.scroller.scrollTop;
+      if (c) {
+        c.scrollTop = el.scroller.scrollTop;
+        if (Array.isArray(c.messages) && c.messages.length > VIRTUAL_MIN) {
+          const aid = firstVisibleMessageId();
+          if (aid) c.scrollAnchorId = aid;
+        }
+      }
+      updateChatStats();
     }, 250);
-    const b = $('#btnDown');
-    if (b) b.hidden = nearBottom();
+    syncDownBtn();
   }, { passive: true });
   $('#btnDown').addEventListener('click', () => scrollToBottom(true));
 
   el.messages.addEventListener('click', async (e) => {
+    // --- опросник ---
+    const askOpt = e.target.closest('[data-ask-opt]');
+    if (askOpt) {
+      const group = askOpt.closest('.ask-opts');
+      const on = askOpt.getAttribute('aria-pressed') === 'true';
+      if (!group?.classList.contains('multi')) {
+        group?.querySelectorAll('.ask-opt').forEach((b) => {
+          b.setAttribute('aria-pressed', 'false');
+          b.classList.remove('picked');
+        });
+      }
+      askOpt.setAttribute('aria-pressed', on ? 'false' : 'true');
+      askOpt.classList.toggle('picked', !on);
+      return;
+    }
+    const askSend = e.target.closest('[data-ask-send]');
+    if (askSend) { submitAsk(askSend.dataset.askSend); return; }
+    const askSkip = e.target.closest('[data-ask-skip]');
+    if (askSkip) { submitAsk(askSkip.dataset.askSkip, true); return; }
+
     const jb = e.target.closest('[data-journal-open]');
     if (jb) { openJournal(); return; }
     const more = e.target.closest('[data-more]');
@@ -5539,6 +6168,16 @@ function bindEvents() {
       const msg = currentChat()?.messages.find((m) => m.id === box.closest('.msg')?.dataset.id);
       if (msg) { msg.reasoningOpen = !open; saveChat(currentChat()); }
     }
+  });
+
+  // Enter в поле свободного ответа опросника = «Ответить»
+  el.messages.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    const input = e.target.closest?.('.ask-free');
+    if (!input) return;
+    e.preventDefault();
+    const id = input.closest('.ask-card')?.dataset.ask;
+    if (id) submitAsk(id);
   });
 
   document.addEventListener('keydown', (e) => {
@@ -5650,21 +6289,17 @@ async function boot() {
   bindEvents();
   bindPWA();
   const params = new URLSearchParams(location.search);
-  if (params.get('new') === '1') {
+  if (params.has('new')) {
     createChat();
     history.replaceState(null, '', location.pathname);
   } else if (params.get('desk') === '1') {
     openDesk('grid');
     history.replaceState(null, '', location.pathname);
+  } else if (params.get('open') === 'last' && chats.length) {
+    const last = [...chats].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
+    if (last && last.id !== currentId) { currentId = last.id; saveCurrent(currentId); }
+    history.replaceState(null, '', location.pathname);
   }
-
-
-  try {
-    if (new URLSearchParams(location.search).has('new')) {
-      createChat();
-      history.replaceState({}, '', location.pathname);
-    }
-  } catch { /* ignore */ }
 
   fillSettingsForm();
   applyTheme(settings.theme || 'dark');
@@ -5682,6 +6317,11 @@ async function boot() {
     toast(`История перенесена в надёжное хранилище: ${loaded.migrated} чатов`, 4200);
   }
 
+  if (loaded.mode === 'local') {
+    storageWarned = true;
+    toast('IndexedDB недоступен: история хранится в localStorage (лимит ~5 МБ). Скачайте резервную копию!', 7000);
+  }
+
   ensurePersistent().then(() => refreshStorage());
 
   if (!settings.apiKey) {
@@ -5695,8 +6335,11 @@ async function boot() {
 boot();
 
 
-/* отладочный доступ для автотестов */
-if (typeof window !== 'undefined') {
+/* Отладочный доступ для автотестов: только локально или с ?debug=1,
+   чтобы в проде на GitHub Pages эти хуки не были активны. */
+const DC_DEBUG = ['localhost', '127.0.0.1', '::1'].includes(location.hostname)
+  || new URLSearchParams(location.search).has('debug');
+if (DC_DEBUG && typeof window !== 'undefined') {
   window.__dcState = () => ({ chat: currentChat(), desk: currentChat()?.desk });
   window.__dcTools = () => toolDefinitions(deskOf(currentChat()), { enabled: settings.tools }).map((x) => x.function.name);
   window.__dcRefresh = () => { renderAll(); renderDesk(); };

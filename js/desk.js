@@ -37,6 +37,81 @@ function statsArray(input) {
   return [];
 }
 
+/** Теги предметов: строки или объекты, максимум 20, без пустых и дублей. */
+function tagsArray(input) {
+  const list = Array.isArray(input)
+    ? input
+    : (typeof input === 'string' && input.trim() ? input.split(/[,;]/) : []);
+  const seen = new Set();
+  return list
+    .map((t) => {
+      if (typeof t === 'string') return { name: t.trim() };
+      const name = String(t?.name || '').trim();
+      const color = safeColor(t?.color);
+      return name ? { name, ...(color ? { color } : {}) } : null;
+    })
+    .filter((t) => {
+      if (!t || !t.name) return false;
+      const key = t.name.toLowerCase();
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .slice(0, 20);
+}
+
+/**
+ * Цвета приходят из импорта стола и из ответов модели, а попадают в
+ * `style="…"` — поэтому пропускаем только заведомо безопасные значения.
+ */
+const COLOR_RE = /^(#[0-9a-f]{3,8}|var\(--[\w-]{1,40}\))$/i;
+
+export function safeColor(value) {
+  const s = String(value ?? '').trim();
+  return COLOR_RE.test(s) ? s : '';
+}
+
+/**
+ * id попадают в атрибуты HTML (`data-id="…"`) и в CSS-селекторы,
+ * поэтому всё, что пришло из импортированного стола, проверяем.
+ */
+const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+export function safeId(value) {
+  return typeof value === 'string' && ID_RE.test(value) ? value : '';
+}
+
+/** Приводит id записи к безопасному виду (новый id, если старый подозрительный). */
+function keepId(obj) {
+  obj.id = safeId(obj.id) || uid();
+  return obj;
+}
+
+/**
+ * Какая область стола меняется операцией и нужно ли проводить её
+ * через права и журнал. Раньше этот список жил только в app.js и новые
+ * операции (удаления, квесты, мир, скрытие) в него не попадали —
+ * модель правила их без подтверждения и без возможности отмены.
+ */
+export const OP_AREAS = {
+  add_lore: 'lore', lore_delete: 'lore',
+  add_note: 'notes', note_delete: 'notes',
+  inv_change: 'inv', money_change: 'inv', inv_delete: 'inv', weight_limit: 'inv', add_slot: 'inv',
+  add_location: 'map', link_locations: 'map', move_to: 'map', location_delete: 'map',
+  character_add: 'char', character_update: 'char', character_delete: 'char', relation_delete: 'char',
+  quest_add: 'quests', quest_done: 'quests', quest_delete: 'quests',
+  world_set: 'world',
+  hide_entity: 'conceal', reveal_entity: 'conceal',
+};
+
+/** Область правки для вызова инструмента ('' — операция только читает данные). */
+export function opArea(name, args) {
+  if (name === 'hide_entity' || name === 'reveal_entity') {
+    return String(args?.kind || '') === 'location' ? 'map' : 'char';
+  }
+  return OP_AREAS[name] || '';
+}
+
 /** Система слотов временно отключена (данные сохраняются). */
 export const SLOTS_ENABLED = false;
 export const BASE_SLOTS = [
@@ -57,29 +132,29 @@ export function defaultDesk() {
     lore: { mode: 'simple', entries: [] },
     characters: [],
     activeCharacter: null,
-    characterEnabled: true,
+    characterEnabled: false,
     quests: [],
     inventoryFilter: '',
-    world: { enabled: true, date: '', time: '', weather: '' },
+    world: { enabled: false, date: '', time: '', weather: '' },
     relations: [],
     relView: 'list',
     relMode: 'view',
-    hud: { money: true, time: true, location: true },
+    hud: { money: false, time: false, location: false },
     mode: 'edit',
     combat: { enabled: false, active: false, round: 1, turn: 0, list: [] },
-    synergy: { questDates: true, mapWeather: true, charInventory: true },
+    synergy: { questDates: false, mapWeather: false, charInventory: false },
     inventory: {
       enabled: false,
       money: { enabled: false, name: 'золото', amount: 0 },
       weight: { enabled: false, limit: 20 },
-      slotsEnabled: true,
+      slotsEnabled: false,
       slotLimits: { count: true, weight: false },
       slots: JSON.parse(JSON.stringify(BASE_SLOTS)),
       tagColors: {},
       items: [],
     },
     map: {
-      enabled: true,
+      enabled: false,
       view: 'list',
       move: 'ask',
       mode: 'view',
@@ -91,10 +166,10 @@ export function defaultDesk() {
     rng: { min: 1, max: 100, step: 1, count: 1, modifier: 0, advantage: 'none', log: [], last: null },
     assistant: {
       apiKey: '', baseUrl: '', model: '', useMainKey: false, prompt: ASSISTANT_PRESETS.coauthor,
-      seeHistory: true, historyLimit: 20, messages: [], customActions: [], configured: false,
-      perms: { lore: 'manual', notes: 'manual', inv: 'manual', char: 'manual', map: 'manual' },
+      seeHistory: false, historyLimit: 20, messages: [], customActions: [], configured: false,
+      perms: { lore: 'manual', notes: 'manual', inv: 'manual', char: 'manual', map: 'manual', quests: 'manual', world: 'manual' },
     },
-    perms: { lore: 'ask', inv: 'ask', notes: 'ask', map: 'auto', char: 'ask' },
+    perms: { lore: 'ask', inv: 'ask', notes: 'ask', map: 'ask', char: 'ask', quests: 'ask', world: 'ask', conceal: 'ask' },
     journal: [],
     pending: [],
   };
@@ -118,18 +193,21 @@ export function normalizeDesk(raw) {
     rng: { ...base.rng, ...(raw.rng || {}) },
     characters: Array.isArray(raw.characters) ? raw.characters : [],
     activeCharacter: raw.activeCharacter || null,
-    characterEnabled: raw.characterEnabled !== false,
+    // Флаг появился позже: если в сохранённом столе есть персонажи, а флага
+    // нет — система была включена, и выключать её молча нельзя.
+    characterEnabled: raw.characterEnabled === true
+      || (raw.characterEnabled === undefined && Array.isArray(raw.characters) && raw.characters.length > 0),
     map: { ...base.map, ...(raw.map || {}) },
     assistant: { ...base.assistant, ...(raw.assistant || {}) },
     perms: { ...base.perms, ...(raw.perms || {}) },
   };
 
   for (const key of ['notebook', 'notes']) {
-    d[key] = Array.isArray(raw[key]) ? raw[key].filter((x) => x && typeof x === 'object') : [];
+    d[key] = Array.isArray(raw[key]) ? raw[key].filter((x) => x && typeof x === 'object').map(keepId) : [];
   }
-  d.lore.entries = Array.isArray(d.lore.entries) ? d.lore.entries.filter((x) => x && typeof x === 'object') : [];
+  d.lore.entries = Array.isArray(d.lore.entries) ? d.lore.entries.filter((x) => x && typeof x === 'object').map(keepId) : [];
   d.inventory.items = Array.isArray(d.inventory.items) ? d.inventory.items.filter((x) => x && typeof x === 'object') : [];
-  d.assistant.messages = Array.isArray(d.assistant.messages) ? d.assistant.messages.filter((m) => m && m.role && typeof m.content === 'string') : [];
+  d.assistant.messages = Array.isArray(d.assistant.messages) ? d.assistant.messages.filter((m) => m && m.role && typeof m.content === 'string').map(keepId) : [];
   d.assistant.customActions = Array.isArray(d.assistant.customActions) ? d.assistant.customActions : [];
   d.journal = Array.isArray(d.journal) ? d.journal : [];
   d.pending = Array.isArray(d.pending) ? d.pending : [];
@@ -143,30 +221,51 @@ export function normalizeDesk(raw) {
       d.activeCharacter = d.characters[0].id;
     }
   }
-  d.characters = d.characters.map((c) => ({
-    hidden: !!c.hidden,
-    invEnabled: c.invEnabled !== false,
-    id: c.id || uid(),
-    name: String(c.name || ''),
-    description: String(c.description || ''),
-    money: { name: String(c.money?.name || 'золото'), amount: Number(c.money?.amount) || 0 },
-    weightLimit: Number.isFinite(Number(c.weightLimit)) && Number(c.weightLimit) > 0 ? Number(c.weightLimit) : 0,
-    stats: Array.isArray(c.stats) ? c.stats.filter((x) => x && x.k) : [],
-    abilities: Array.isArray(c.abilities)
-      ? c.abilities.filter((x) => x && x.id).map((a) => ({ ...a, tags: Array.isArray(a.tags) ? a.tags : [] }))
-      : [],
-  }));
+  d.characters = d.characters.map((c) => {
+    // {...c} — чтобы не терять поля, которых нет в списке (emoji, color,
+    // координаты узла графа relX/relY). Раньше они стирались при каждом
+    // запуске: normalizeDesk вызывается для всех чатов на старте.
+    const out = {
+      ...c,
+      hidden: !!c.hidden,
+      invEnabled: c.invEnabled !== false,
+      id: safeId(c.id) || uid(),
+      name: String(c.name || ''),
+      description: String(c.description || ''),
+      voice: typeof c.voice === 'string' ? c.voice : '',
+      emoji: typeof c.emoji === 'string' ? c.emoji.slice(0, 12) : '',
+      color: safeColor(c.color),
+      money: { name: String(c.money?.name || 'золото'), amount: Number(c.money?.amount) || 0 },
+      weightLimit: Number.isFinite(Number(c.weightLimit)) && Number(c.weightLimit) > 0 ? Number(c.weightLimit) : 0,
+      stats: Array.isArray(c.stats) ? c.stats.filter((x) => x && x.k) : [],
+      abilities: Array.isArray(c.abilities)
+        ? c.abilities.filter((x) => x && x.id).map((a) => ({ ...a, tags: Array.isArray(a.tags) ? a.tags : [] }))
+        : [],
+    };
+    // аватар из PNG-карточки — только если задан (не ломает форму старых записей)
+    if (!(typeof c.avatar === 'string' && c.avatar && c.avatar.length < 160000)) delete out.avatar;
+    for (const key of ['relX', 'relY']) {
+      if (Number.isFinite(Number(c[key]))) out[key] = Number(c[key]);
+      else delete out[key];
+    }
+    return out;
+  });
   if (!d.characters.some((c) => c.id === d.activeCharacter)) {
     d.activeCharacter = d.characters[0]?.id || null;
   }
-  d.map.nodes = Array.isArray(d.map.nodes) ? d.map.nodes.filter((n) => n && n.id).map((n) => ({ ...n, hidden: !!n.hidden, seen: n.seen !== false })) : [];
-  d.map.edges = Array.isArray(d.map.edges) ? d.map.edges.filter((e) => e && e.from && e.to) : [];
+  d.map.nodes = Array.isArray(d.map.nodes)
+    ? d.map.nodes.filter((n) => n && typeof n === 'object').map((n) => keepId({ ...n, hidden: !!n.hidden, seen: n.seen !== false }))
+    : [];
+  d.map.edges = Array.isArray(d.map.edges)
+    ? d.map.edges.filter((e) => e && safeId(e.from) && safeId(e.to)).map((e) => ({ ...e, from: safeId(e.from), to: safeId(e.to) }))
+    : [];
 
   if (!Array.isArray(d.inventory.slots) || !d.inventory.slots.length) {
     d.inventory.slots = JSON.parse(JSON.stringify(BASE_SLOTS));
   }
   d.inventory.tagColors = (d.inventory.tagColors && typeof d.inventory.tagColors === 'object') ? d.inventory.tagColors : {};
   d.inventory.items.forEach((it) => {
+    keepId(it);
     if (!Array.isArray(it.tags)) it.tags = [];
     if (typeof it.owner !== 'string') it.owner = '';
     if (!Array.isArray(it.stats)) it.stats = [];
@@ -174,17 +273,43 @@ export function normalizeDesk(raw) {
   });
 
   d.synergy = { ...base.synergy, ...(d.synergy || {}) };
-  d.quests = Array.isArray(d.quests) ? d.quests.filter((q) => q && q.id) : [];
+  d.quests = Array.isArray(d.quests) ? d.quests.filter((q) => q && typeof q === 'object').map(keepId) : [];
   d.world = { ...base.world, ...(d.world || {}) };
-  d.relations = Array.isArray(d.relations) ? d.relations.filter((r) => r && r.from && r.to).map((r) => ({ ...r, hidden: !!r.hidden })) : [];
+  d.relations = Array.isArray(d.relations)
+    ? d.relations.filter((r) => r && safeId(r.from) && safeId(r.to)).map((r) => keepId({ ...r, hidden: !!r.hidden }))
+    : [];
   d.assistant.perms = { ...base.assistant.perms, ...((d.assistant || {}).perms || {}) };
-  d.characters.forEach((c) => {
-    if (typeof c.voice !== 'string') c.voice = '';
-  });
   d.map.nodes.forEach((n) => {
-    if (typeof n.color !== 'string') n.color = '';
+    n.color = safeColor(n.color);
     if (typeof n.emoji !== 'string') n.emoji = '';
   });
+
+  // Генератор чисел: значения приходят из импорта и уходят в атрибуты формы,
+  // поэтому приводим их к числам, а не храним как есть.
+  d.rng = { ...base.rng, ...(d.rng || {}) };
+  const num = (v, dflt, lo, hi) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : dflt;
+  };
+  d.rng.min = num(d.rng.min, 1, -1000000, 1000000);
+  d.rng.max = num(d.rng.max, 100, -1000000, 1000000);
+  d.rng.step = num(d.rng.step, 1, 1, 1000000);
+  d.rng.count = num(d.rng.count, 1, 1, 20);
+  d.rng.modifier = num(d.rng.modifier, 0, -10000, 10000);
+  d.rng.advantage = ['none', 'adv', 'dis'].includes(d.rng.advantage) ? d.rng.advantage : 'none';
+  if (d.rng.last && typeof d.rng.last === 'object') {
+    d.rng.last = { notation: String(d.rng.last.notation || ''), detail: String(d.rng.last.detail || ''), total: d.rng.last.total };
+  } else {
+    d.rng.last = null;
+  }
+
+  // Цвета тегов тоже подставляются в стили
+  const tagColors = {};
+  for (const [name, value] of Object.entries(d.inventory.tagColors || {})) {
+    const color = safeColor(value);
+    if (name && color) tagColors[name] = color;
+  }
+  d.inventory.tagColors = tagColors;
   if (!d.lore.mode) d.lore.mode = 'simple';
     d.mode = d.mode === 'immersion' ? 'immersion' : 'edit';
   d.map.mode = d.map.mode === 'edit' ? 'edit' : 'view';
@@ -311,7 +436,7 @@ function inventoryBlocked(d) {
   return !!(active && active.invEnabled === false);
 }
 
-export function buildDeskContext(desk, { loreBudget = 6000, recentText = '', enabled = {} } = {}) {
+export function buildDeskContext(desk, { loreBudget = 6000, notesBudget, recentText = '', enabled = {} } = {}) {
   const parts = [];
   const d = normalizeDesk(desk);
 
@@ -327,13 +452,26 @@ export function buildDeskContext(desk, { loreBudget = 6000, recentText = '', ena
     }
   }
 
-  // Записки автора
+  // Записки автора (с бюджетом: закреплённые идут первыми)
   if (enabled.notes !== false && d.notes.length) {
-    const list = d.notes
+    const budget = Number.isFinite(notesBudget) ? notesBudget : Math.round(loreBudget * 0.5);
+    const sorted = d.notes
       .slice()
-      .sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0))
-      .map((n) => `- ${n.title || 'Без названия'}: ${n.text || ''}`.trim());
-    parts.push(`[ЗАПИСКИ АВТОРА — пожелания к стилю и сюжету]\n${list.join('\n')}`);
+      .sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0));
+    const lines = [];
+    let used = 0;
+    let skipped = 0;
+    for (const n of sorted) {
+      const line = `- ${n.title || 'Без названия'}: ${n.text || ''}`.trim();
+      const t = estimateTokens(line);
+      if (lines.length && used + t > budget) { skipped++; continue; }
+      lines.push(line);
+      used += t;
+    }
+    parts.push(
+      `[ЗАПИСКИ АВТОРА — пожелания к стилю и сюжету]\n${lines.join('\n')}` +
+      (skipped ? `\n\n(ещё ${skipped} записок не поместилось в бюджет контекста)` : '')
+    );
   }
 
   // Персонажи
@@ -480,7 +618,7 @@ export function snapshotArea(desk, area) {
   if (area === 'inv') return JSON.parse(JSON.stringify({ items: d.inventory.items, money: d.inventory.money, slots: d.inventory.slots }));
   if (area === 'notes') return JSON.parse(JSON.stringify(d.notes));
   if (area === 'map') return JSON.parse(JSON.stringify({ nodes: d.map.nodes, edges: d.map.edges, current: d.map.current }));
-  if (area === 'char') return JSON.parse(JSON.stringify({ characters: d.characters, activeCharacter: d.activeCharacter }));
+  if (area === 'char') return JSON.parse(JSON.stringify({ characters: d.characters, activeCharacter: d.activeCharacter, relations: d.relations }));
   if (area === 'quests') return JSON.parse(JSON.stringify(d.quests));
   if (area === 'world') return JSON.parse(JSON.stringify(d.world));
   if (area === 'combat') return JSON.parse(JSON.stringify(d.combat));
@@ -503,6 +641,8 @@ export function restoreArea(desk, area, snapshot) {
   } else if (area === 'char') {
     desk.characters = JSON.parse(JSON.stringify(snapshot.characters || []));
     desk.activeCharacter = snapshot.activeCharacter || null;
+    // удаление персонажа вычищает его связи — откат должен вернуть и их
+    if (Array.isArray(snapshot.relations)) desk.relations = JSON.parse(JSON.stringify(snapshot.relations));
   } else if (area === 'map') {
     desk.map.nodes = JSON.parse(JSON.stringify(snapshot.nodes || []));
     desk.map.edges = JSON.parse(JSON.stringify(snapshot.edges || []));
@@ -871,7 +1011,7 @@ export function toolDefinitions(desk, { assistant = false, enabled = {} } = {}) 
   }
 
 
-  if (on('lore') && d.lore.on && perms.lore !== 'manual') tools.push(SCHEMAS.lore_delete);
+  if (on('lore') && perms.lore !== 'manual') tools.push(SCHEMAS.lore_delete);
   if (on('notes') && perms.notes !== 'manual') tools.push(SCHEMAS.note_delete);
   if (on('inv') && d.inventory.enabled && !inventoryBlocked(d) && perms.inv !== 'manual') tools.push(SCHEMAS.inv_delete);
   if (on('quests') && perms.quests !== 'manual') tools.push(SCHEMAS.quest_delete);
@@ -879,7 +1019,7 @@ export function toolDefinitions(desk, { assistant = false, enabled = {} } = {}) 
   if (on('map') && d.map.enabled && (d.map.move || 'ask') !== 'manual') tools.push(SCHEMAS.location_delete);
 
 
-  if (d.concealEnabled) tools.push(SCHEMAS.hide_entity, SCHEMAS.reveal_entity);
+  if (d.concealEnabled && perms.conceal !== 'manual') tools.push(SCHEMAS.hide_entity, SCHEMAS.reveal_entity);
 
   return tools;
 }
@@ -899,6 +1039,123 @@ function slotIdByName(desk, name) {
 function findItem(desk, name) {
   const key = String(name || '').trim().toLowerCase();
   return desk.inventory.items.find((e) => String(e.name || '').trim().toLowerCase() === key);
+}
+
+/**
+ * Разбор карточки персонажа SillyTavern: PNG (чанки tEXt/iTXt с ключами
+ * «chara»/«ccv3», base64-JSON) или «голый» JSON. Возвращает карточку или null.
+ */
+export function parseCharacterCard(input) {
+  try {
+    const buf = input instanceof Uint8Array ? input : new Uint8Array(input);
+    if (!buf.length) return null;
+    if (buf[0] === 0x7b) { // '{' — JSON-файл
+      return normalizeCard(JSON.parse(new TextDecoder().decode(buf)));
+    }
+    if (!(buf.length > 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47)) return null;
+    const byteStr = (bytes) => { let s = ''; for (const b of bytes) s += String.fromCharCode(b); return s; };
+    let rawChara = null;
+    let rawCcv3 = null;
+    const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    let off = 8;
+    while (off + 12 <= buf.length) {
+      const len = view.getUint32(off);
+      const type = byteStr(buf.subarray(off + 4, off + 8));
+      const dataStart = off + 8;
+      const dataEnd = dataStart + len;
+      if (dataEnd + 4 > buf.length) break;
+      if (type === 'tEXt') {
+        const data = buf.subarray(dataStart, dataEnd);
+        const zero = data.indexOf(0);
+        if (zero > 0) {
+          const keyword = byteStr(data.subarray(0, zero));
+          const text = byteStr(data.subarray(zero + 1));
+          if (keyword === 'chara') rawChara = text;
+          else if (keyword === 'ccv3') rawCcv3 = text;
+        }
+      } else if (type === 'iTXt') {
+        const parsed = parseITXt(buf.subarray(dataStart, dataEnd));
+        if (parsed) {
+          if (parsed.keyword === 'chara') rawChara = parsed.text;
+          else if (parsed.keyword === 'ccv3') rawCcv3 = parsed.text;
+        }
+      }
+      if (type === 'IEND') break;
+      off = dataEnd + 4;
+    }
+    const raw = rawCcv3 || rawChara;
+    if (!raw) return null;
+    const bin = atob(raw.replace(/\s+/g, ''));
+    const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+    return normalizeCard(JSON.parse(new TextDecoder().decode(bytes)));
+  } catch {
+    return null;
+  }
+}
+
+function parseITXt(data) {
+  // keyword\0, флаг сжатия, метод сжатия, язык\0, перевод\0, текст (UTF-8)
+  let i = data.indexOf(0);
+  if (i <= 0) return null;
+  const keyword = new TextDecoder().decode(data.subarray(0, i));
+  i++;
+  const compressed = data[i];
+  i += 2;
+  if (compressed) return null;
+  let j = data.indexOf(0, i);
+  if (j < 0) return null;
+  i = j + 1;
+  j = data.indexOf(0, i);
+  if (j < 0) return null;
+  i = j + 1;
+  return { keyword, text: new TextDecoder().decode(data.subarray(i)) };
+}
+
+function normalizeCard(json) {
+  if (!json || typeof json !== 'object') return null;
+  const d = (json.data && typeof json.data === 'object') ? json.data : json;
+  const str = (v) => (typeof v === 'string' ? v : '');
+  const name = str(d.name).trim();
+  if (!name) return null;
+  const book = (d.character_book && typeof d.character_book === 'object') ? d.character_book : null;
+  const bookEntries = book && Array.isArray(book.entries) ? book.entries : [];
+  return {
+    name,
+    description: str(d.description),
+    personality: str(d.personality),
+    scenario: str(d.scenario),
+    first_mes: str(d.first_mes || d.firstMsg),
+    mes_example: str(d.mes_example),
+    system_prompt: str(d.system_prompt),
+    post_history_instructions: str(d.post_history_instructions),
+    creator: str(d.creator),
+    tags: Array.isArray(d.tags) ? d.tags.map(String).slice(0, 20) : [],
+    lore: bookEntries.slice(0, 50).map((e) => {
+      const keys = Array.isArray(e.keys) ? e.keys.map(String) : (e.key ? [String(e.key)] : []);
+      return {
+        name: str(e.name).trim() || keys[0] || 'Запись карточки',
+        text: str(e.content).slice(0, 4000),
+        tags: keys.join(', '),
+      };
+    }).filter((e) => e.text),
+  };
+}
+
+/** Приведение карточки к персонажу стола и записям лорбука. */
+export function characterFromCard(card) {
+  const cap = (s, n) => String(s || '').trim().slice(0, n);
+  const parts = [];
+  if (card.description) parts.push(cap(card.description, 2500));
+  if (card.personality) parts.push('Характер: ' + cap(card.personality, 1200));
+  if (card.scenario) parts.push('Сценарий: ' + cap(card.scenario, 1200));
+  if (card.system_prompt) parts.push('Инструкции: ' + cap(card.system_prompt, 1200));
+  const greeting = cap(card.first_mes, 600);
+  if (greeting) parts.push('Первая реплика (пример голоса): ' + greeting);
+  return {
+    name: card.name,
+    description: parts.join('\n\n').slice(0, 6000),
+    lore: card.lore || [],
+  };
 }
 
 /** Чистое применение операции к столу (без журнала и подтверждений). */
@@ -1145,7 +1402,9 @@ export function applyOp(desk, op) {
 
   if (op.kind === 'inv_change') {
     if (inventoryBlocked(d)) return { ok: false, error: 'У этого персонажа инвентарь отключён.' };
-    const { action, name } = op.args;
+    const action = String(op.args.action || '').trim();
+    const name = String(op.args.name || '').trim();
+    if (!name) return { ok: false, error: 'Нужно название предмета (name).' };
     if (action === 'remove') {
       const item = findItem(d, name);
       if (!item) return { ok: false, error: `Предмет «${name}» не найден.` };
@@ -1159,6 +1418,7 @@ export function applyOp(desk, op) {
       if (op.args.text !== undefined) item.text = String(op.args.text);
       if (op.args.weight !== undefined) item.weight = Number(op.args.weight) || 0;
       if (op.args.stats !== undefined) item.stats = statsArray(op.args.stats);
+      if (op.args.tags !== undefined) item.tags = tagsArray(op.args.tags);
       if (op.args.slot !== undefined) item.slot = slotIdByName(d, op.args.slot);
       item.updatedAt = Date.now();
       return { ok: true, area: 'inv', summary: `Инвентарь: изменён «${name}»`, data: item };
@@ -1167,13 +1427,18 @@ export function applyOp(desk, op) {
     const existing = findItem(d, name);
     if (existing) {
       existing.qty = (Number(existing.qty) || 1) + (Number(op.args.qty) || 1);
+      if (op.args.tags !== undefined) existing.tags = tagsArray(op.args.tags);
       existing.updatedAt = Date.now();
       return { ok: true, area: 'inv', summary: `Инвентарь: «${name}» ×${existing.qty}`, data: existing };
     }
     const item = {
-      id: uid(), name: String(name).trim(), qty: Number(op.args.qty) || 1,
+      id: uid(), name, qty: Number(op.args.qty) || 1,
       text: String(op.args.text || ''), weight: Number(op.args.weight) || 0,
-      stats: statsArray(op.args.stats), slot: slotIdByName(d, op.args.slot), updatedAt: Date.now(),
+      stats: statsArray(op.args.stats), tags: tagsArray(op.args.tags),
+      // владелец — активный персонаж: без него предмет выпадает из
+      // персонального инвентаря и не виден ни в контексте, ни в UI
+      owner: d.synergy.charInventory ? (d.activeCharacter || '') : '',
+      slot: slotIdByName(d, op.args.slot), updatedAt: Date.now(),
     };
     d.inventory.items.push(item);
     return { ok: true, area: 'inv', summary: `Инвентарь: добавлен «${name}»`, data: item };
@@ -1191,19 +1456,45 @@ export function queuePending(desk, op) {
 }
 
 export function describeOp(op) {
-  if (op.kind === 'add_lore') return `Лорбук: ${op.args.name}`;
-  if (op.kind === 'add_note') return `Записки: ${op.args.title}`;
-  if (op.kind === 'money_change') return `Деньги: ${Number(op.args.delta) > 0 ? '+' : ''}${op.args.delta}`;
-  if (op.kind === 'inv_change') {
-    const map = { add: 'добавить', update: 'изменить', remove: 'убрать' };
-    return `Инвентарь: ${map[op.args.action] || op.args.action} «${op.args.name}»`;
+  const a = op.args || {};
+  switch (op.kind) {
+    case 'add_lore': return `Лорбук: ${a.name || '—'}`;
+    case 'lore_delete': return `Лорбук: удалить «${a.name || '—'}»`;
+    case 'add_note': return `Записки: ${a.title || '—'}`;
+    case 'note_delete': return `Записки: удалить «${a.title || '—'}»`;
+    case 'money_change': return `Деньги: ${Number(a.delta) > 0 ? '+' : ''}${a.delta}`;
+    case 'weight_limit': return `Лимит веса: ${a.limit} кг`;
+    case 'inv_change': {
+      const map = { add: 'добавить', update: 'изменить', remove: 'убрать' };
+      return `Инвентарь: ${map[a.action] || a.action || 'правка'} «${a.name || '—'}»`;
+    }
+    case 'inv_delete': return `Инвентарь: удалить «${a.name || '—'}»`;
+    case 'add_location': return `Карта: ${a.name || '—'}`;
+    case 'link_locations': return `Карта: путь ${a.from || '?'} → ${a.to || '?'}`;
+    case 'move_to': return `Карта: переход в «${a.node || '—'}»`;
+    case 'location_delete': return `Карта: удалить «${a.name || '—'}»`;
+    case 'character_add': return `Персонаж: ${a.name || '—'}`;
+    case 'character_update': return `Персонаж: правка «${a.name || '—'}»`;
+    case 'character_delete': return `Персонаж: удалить «${a.name || '—'}»`;
+    case 'relation_delete': return `Связь: удалить ${a.from || '?'} → ${a.to || '?'}`;
+    case 'quest_add': return `Квест: ${a.title || '—'}`;
+    case 'quest_done': return `Квест выполнен: ${a.title || '—'}`;
+    case 'quest_delete': return `Квест: удалить «${a.title || '—'}»`;
+    case 'world_set': return 'Мир: время, дата или погода';
+    case 'hide_entity': return `Скрыть ${a.kind || 'запись'}: ${a.name || a.from || '—'}`;
+    case 'reveal_entity': return `Открыть ${a.kind || 'запись'}: ${a.name || a.from || '—'}`;
+    case 'add_slot': return `Слот: ${a.name || '—'}`;
+    default: return 'Правка стола';
   }
-  return 'Правка стола';
 }
 
 /** Выполняет вызов инструмента. Возвращает результат для модели. */
 export function runToolCall(desk, name, args) {
   const d = desk;
+
+  // Битая JSON-строка больше не превращается в «инструмент без аргументов»:
+  // иначе inv_change без параметров создавал предмет с именем «undefined».
+  if (args === null) return { ok: false, error: 'Не удалось разобрать аргументы вызова (невалидный JSON).' };
 
   if (name === 'roll_dice') {
     const res = rollDice(args?.notation);
@@ -1252,14 +1543,20 @@ export function runToolCall(desk, name, args) {
   return { ok: false, error: `Неизвестный инструмент «${name}».` };
 }
 
-/** Разбор аргументов от модели (она присылает строку JSON). */
+/**
+ * Разбор аргументов от модели (она присылает строку JSON).
+ * Пустая строка — «аргументов нет» ({}), битый JSON — null:
+ * вызывающая сторона обязана вернуть модели ошибку, а не выполнять
+ * инструмент с пустыми аргументами.
+ */
 export function safeParseArgs(raw) {
-  if (!raw) return {};
+  if (raw === undefined || raw === null || raw === '') return {};
   if (typeof raw === 'object') return raw;
   try {
-    return JSON.parse(raw);
+    const out = JSON.parse(String(raw));
+    return out && typeof out === 'object' ? out : null;
   } catch {
-    return {};
+    return null;
   }
 }
 

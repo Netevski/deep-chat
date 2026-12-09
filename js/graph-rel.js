@@ -5,9 +5,11 @@
 
 export function relationsSectionHtml(desk, escapeHtml) {
   const graph = desk.relView === 'graph';
+  // immersion нужен фильтру ниже — раньше он объявлялся после него,
+  // и раздел «Связи» падал с ReferenceError, как только появлялась первая связь
+  const immersion = !!(desk.concealEnabled && desk.mode === 'immersion');
   const relsAll = desk.relations || [];
   const relations = relsAll.filter((r) => !immersion || !r.hidden);
-  const immersion = !!(desk.concealEnabled && desk.mode === 'immersion');
   const chars = (desk.characters || []).filter((c) => !immersion || !c.hidden);
 
   const list = relations.length
@@ -36,13 +38,16 @@ export function relationsSectionHtml(desk, escapeHtml) {
       </div>
       <button class="mini-btn" data-a="rellabels">названия: ${desk.relLabels === false ? 'выкл' : 'вкл'}</button>
       <button class="mini-btn" data-a="relnew">＋ связь</button></div>
-    ${graph ? graphHtml(desk, escapeHtml) : list}
+    ${graph ? graphHtml(desk, escapeHtml, relations) : list}
   `;
 }
 
-export function graphHtml(desk, escapeHtml) {
+export function graphHtml(desk, escapeHtml, relations = null) {
   const chars = desk.characters || [];
   if (!chars.length) return '<div class="empty">Добавьте персонажей, чтобы увидеть граф связей.</div>';
+  // Раньше здесь использовалась переменная `relations` из другой функции —
+  // граф падал с ReferenceError. Теперь список приходит параметром.
+  const rels = Array.isArray(relations) ? relations : (desk.relations || []);
 
   const nodes = chars.map((c, i) => {
     const a = (i / Math.max(1, chars.length)) * Math.PI * 2 - Math.PI / 2;
@@ -53,9 +58,15 @@ export function graphHtml(desk, escapeHtml) {
     };
   });
   const byId = new Map(nodes.map((n) => [n.id, n]));
-  const cam = desk.relCam || { x: 0, y: 0, w: 1000, h: 640 };
+  const rawCam = desk.relCam || {};
+  const camNum = (v, dflt) => (Number.isFinite(Number(v)) ? Number(v) : dflt);
+  const cam = {
+    x: camNum(rawCam.x, 0), y: camNum(rawCam.y, 0),
+    w: Math.min(20000, Math.max(100, camNum(rawCam.w, 1000))),
+    h: Math.min(20000, Math.max(100, camNum(rawCam.h, 640))),
+  };
 
-  const edges = relations.map((r) => {
+  const edges = rels.map((r) => {
     const a = byId.get(r.from);
     const b = byId.get(r.to);
     if (!a || !b) return '';

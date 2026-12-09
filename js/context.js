@@ -13,40 +13,95 @@ export function estimateTokens(text) {
   return Math.ceil(cyr / 2.2 + other / 3.6) + 1;
 }
 
+/** Служебные токены на каждое сообщение (role, разделители, имя). */
+const MSG_OVERHEAD = 4;
+
+/** Сколько токенов занимает JSON-схема инструментов, которые уйдут в запрос. */
+export function toolsTokens(tools) {
+  if (!Array.isArray(tools) || !tools.length) return 0;
+  try {
+    return estimateTokens(JSON.stringify(tools));
+  } catch {
+    return 0;
+  }
+}
+
+/** Обрезает текст так, чтобы он уложился в лимит токенов (по оценке). */
+function truncateToTokens(text, maxTokens) {
+  const s = String(text || '');
+  if (maxTokens <= 0) return '';
+  if (estimateTokens(s) <= maxTokens) return s;
+  let lo = 0;
+  let hi = s.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (estimateTokens(s.slice(0, mid)) <= maxTokens) lo = mid;
+    else hi = mid - 1;
+  }
+  return s.slice(0, lo);
+}
+
 /**
  * @param {Array<{role:string,content:string}>} messages полная история (без system)
- * @param {{systemPrompt?:string, maxContext?:number, reserveOutput?:number, autoTrim?:boolean}} opts
- * @returns {{messages:Array, dropped:number, estimated:number, budget:number, note:string}}
+ * @param {{systemPrompt?:string, maxContext?:number, reserveOutput?:number, autoTrim?:boolean, toolsTokens?:number}} opts
+ * @returns {{messages:Array, dropped:number, estimated:number, budget:number, note:string, truncated?:boolean}}
  */
 export function buildPayload(messages, opts = {}) {
-  const { systemPrompt = '', maxContext = 64000, reserveOutput = 4096, autoTrim = true } = opts;
+  const {
+    systemPrompt = '', maxContext = 64000, reserveOutput = 4096,
+    autoTrim = true, toolsTokens: toolsBudget = 0,
+  } = opts;
 
   const sys = systemPrompt.trim() ? [{ role: 'system', content: systemPrompt.trim() }] : [];
-  const budget = Math.max(1500, maxContext - reserveOutput);
-  let used = sys.reduce((a, m) => a + estimateTokens(m.content), 0);
+  const reserve = Math.max(0, Number(toolsBudget) || 0);
+  // Схемы инструментов уходят в тот же запрос, что и история, — раньше они
+  // не вычитались из бюджета, и при большом наборе инструментов запрос
+  // выходил за окно модели.
+  const budget = Math.max(1500, maxContext - reserveOutput - reserve);
+  let used = sys.reduce((a, m) => a + estimateTokens(m.content) + MSG_OVERHEAD, 0);
+
+  const all = Array.isArray(messages) ? messages : [];
+  const totalAll = used + all.reduce((a, m) => a + estimateTokens(m.content) + MSG_OVERHEAD, 0);
 
   if (!autoTrim) {
-    return {
-      messages: [...sys, ...messages],
-      dropped: 0,
-      estimated: used + messages.reduce((a, m) => a + estimateTokens(m.content), 0),
-      budget,
-      note: '',
-    };
+    return { messages: [...sys, ...all], dropped: 0, estimated: totalAll, budget, note: '' };
   }
 
   const kept = [];
   let dropped = 0;
 
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i];
-    const t = estimateTokens(m.content);
+  for (let i = all.length - 1; i >= 0; i--) {
+    const m = all[i];
+    const t = estimateTokens(m.content) + MSG_OVERHEAD;
     if (used + t > budget && kept.length) {
       dropped = i + 1;
       break;
     }
     used += t;
     kept.unshift(m);
+  }
+
+  // Одиночное сообщение длиннее бюджета: раньше оно уходило как есть и
+  // гарантировало ошибку 400. Теперь обрезаем текст до остатка бюджета.
+  let truncated = false;
+  if (kept.length === 1 && used > budget) {
+    const last = kept[0];
+    const room = Math.max(200, budget - (used - estimateTokens(last.content) - MSG_OVERHEAD));
+    const cut = truncateToTokens(last.content, room);
+    if (cut.length < String(last.content || '').length) {
+      kept[0] = { ...last, content: cut + '\n\n[…текст обрезан по лимиту контекста]' };
+      truncated = true;
+    }
+    used = budget;
+  }
+
+  // Граница обрезки не должна начинать запрос с ответа ассистента:
+  // такие запросы модели часто отклоняют или трактуют неверно.
+  if (dropped > 0) {
+    while (kept.length && kept[0].role === 'assistant') {
+      kept.shift();
+      dropped++;
+    }
   }
 
   const out = [...sys];
@@ -58,5 +113,9 @@ export function buildPayload(messages, opts = {}) {
   }
   out.push(...kept);
 
-  return { messages: out, dropped, estimated: used, budget, note: dropped ? `опущено сообщений: ${dropped}` : '' };
+  const note = dropped
+    ? `опущено сообщений: ${dropped}`
+    : (truncated ? 'сообщение обрезано по лимиту контекста' : '');
+
+  return { messages: out, dropped, estimated: used, budget, note, truncated };
 }
