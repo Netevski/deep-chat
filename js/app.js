@@ -13,7 +13,7 @@ import {
   queuePending, snapshotArea, restoreArea, pushJournal, applyOp, describeOp, opArea, safeColor,
   assistantEnabled, buildAssistantPayload, ASSISTANT_PRESETS, QUICK_ACTIONS, LORE_CATEGORIES,
   rollInt, rollDice, pickRandom, parseDice,
-  parseCharacterCard, characterFromCard,
+  parseCharacterCard, characterFromCard, parseTableText,
 } from './desk.js';
 import {
   ASK_TOOL_NAME, askToolSchema, normalizeQuestions, askCardHtml, askSummaryHtml, askSignature,
@@ -21,7 +21,7 @@ import {
 } from './ask.js';
 
 /* ------------------------------- helpers ------------------------------- */
-const APP_VERSION = '1.27.1';
+const APP_VERSION = '1.28.0';
 const BOOT_TS = Date.now();
 const dicePlayed = new Map();
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -190,6 +190,81 @@ function toast(text, ms = 2400) {
     el.toast.classList.remove('show');
     setTimeout(() => { el.toast.hidden = true; }, 220);
   }, ms);
+}
+
+/**
+ * Свои диалоги вместо нативных confirm/prompt: в том же стиле, что всё
+ * приложение, с поддержкой Escape/Enter и возвратом фокуса.
+ * confirm → Promise<boolean>, prompt → Promise<string|null>.
+ */
+function uiDialog({ title = '', message = '', input = false, value = '', okText = 'OK', cancelText = 'Отмена', danger = false } = {}) {
+  return new Promise((resolve) => {
+    const prevFocus = document.activeElement;
+    const wrap = document.createElement('div');
+    wrap.className = 'ui-dialog-backdrop';
+    wrap.innerHTML = '<div class="ui-dialog" role="dialog" aria-modal="true" aria-label="'
+      + escapeHtml(title || message) + '">'
+      + (title ? '<div class="ui-dialog-title">' + escapeHtml(title) + '</div>' : '')
+      + '<div class="ui-dialog-msg">' + escapeHtml(message) + '</div>'
+      + (input ? '<input class="ui-dialog-input" type="text" value="' + escapeHtml(value) + '">' : '')
+      + '<div class="ui-dialog-btns">'
+      + '<button type="button" class="btn ui-dialog-cancel">' + escapeHtml(cancelText) + '</button>'
+      + '<button type="button" class="btn ' + (danger ? 'danger' : 'primary') + ' ui-dialog-ok">' + escapeHtml(okText) + '</button>'
+      + '</div></div>';
+    document.body.appendChild(wrap);
+    const inp = wrap.querySelector('.ui-dialog-input');
+    const cancelBtn = wrap.querySelector('.ui-dialog-cancel');
+    const okBtn = wrap.querySelector('.ui-dialog-ok');
+    let settled = false;
+    const done = (val) => {
+      if (settled) return;
+      settled = true;
+      wrap.remove();
+      try { prevFocus?.focus?.(); } catch { /* ignore */ }
+      resolve(val);
+    };
+    const cancelVal = input ? null : false;
+    cancelBtn.addEventListener('click', () => done(cancelVal));
+    okBtn.addEventListener('click', () => done(input ? inp.value : true));
+    wrap.addEventListener('mousedown', (e) => { if (e.target === wrap) done(cancelVal); });
+    wrap.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); done(cancelVal); }
+      if (e.key === 'Enter' && e.target !== cancelBtn) { e.preventDefault(); done(input ? inp.value : true); }
+    });
+    if (inp) { inp.focus(); inp.select(); }
+    else if (danger) cancelBtn.focus();
+    else okBtn.focus();
+  });
+}
+
+async function uiConfirm(message, { okText = 'Удалить', cancelText = 'Отмена', danger = true, title = '' } = {}) {
+  return uiDialog({ title, message, okText, cancelText, danger });
+}
+
+async function uiPrompt(message, value = '', { okText = 'Сохранить' } = {}) {
+  return uiDialog({ message, input: true, value, okText });
+}
+
+/** Картинка → dataURL разумного размера (для фона карты и аватаров). */
+async function fileToDataUrl(file) {
+  try {
+    const bmp = await createImageBitmap(file);
+    const maxDim = 1600;
+    const scale = Math.min(1, maxDim / Math.max(bmp.width, bmp.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(bmp.width * scale));
+    canvas.height = Math.max(1, Math.round(bmp.height * scale));
+    canvas.getContext('2d').drawImage(bmp, 0, 0, canvas.width, canvas.height);
+    try { bmp.close?.(); } catch { /* ignore */ }
+    return canvas.toDataURL('image/jpeg', 0.82);
+  } catch {
+    return new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(String(r.result));
+      r.onerror = () => reject(r.error || new Error('read failed'));
+      r.readAsDataURL(file);
+    });
+  }
 }
 
 async function copyText(text) {
@@ -411,7 +486,32 @@ function saveDraftSoon() {
 /* ------------------------------- рендеринг ------------------------------- */
 
 function scrollToBottom(smooth = false) {
+  followTail = true;
   el.scroller.scrollTo({ top: el.scroller.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
+}
+
+/** Снимок позиции чтения перед перерисовкой контента. */
+function captureScrollPos() {
+  if (followTail) return { following: true };
+  const chat = currentChat();
+  return {
+    following: false,
+    top: el.scroller.scrollTop,
+    anchorId: chat && chat.messages.length > VIRTUAL_MIN ? firstVisibleMessageId() : null,
+  };
+}
+
+/** Восстановление позиции после перерисовки (стриминг не должен дёргать чтение). */
+function restoreScrollPos(cap) {
+  if (!cap) return;
+  if (cap.following) { scrollToBottom(false); return; }
+  const node = cap.anchorId && byDataId(el.messages, cap.anchorId);
+  if (node) {
+    const sc = el.scroller;
+    sc.scrollTop += node.getBoundingClientRect().top - sc.getBoundingClientRect().top - 8;
+  } else {
+    el.scroller.scrollTop = cap.top;
+  }
 }
 
 function nearBottom() {
@@ -424,6 +524,9 @@ function nearBottom() {
 const downDoneIds = new Set();
 let downUnread = 0;
 let downChatId = null;
+/** Следование за хвостом: только пока пользователь у самого низа.
+    Ушёл читать вверх — перерисовки стриминга позицию не трогают. */
+let followTail = true;
 
 function syncDownBtn() {
   const b = document.getElementById('btnDown');
@@ -702,6 +805,7 @@ function toolEventInfo(ev) {
   const detail = pending ? 'ждёт подтверждения' : failed ? (out.error || 'ошибка') : (out.detail || out.choice || out.summary || '');
   const map = {
     roll_dice: ['🎲', 'Бросок ' + (a.notation || '')],
+    roll_table: ['📋', 'Таблица: ' + (a.name || '')],
     pick_random: ['🎲', 'Случайный выбор'],
     add_lore: ['📚', 'Лорбук: ' + (a.name || '')],
     add_note: ['🗒️', 'Записка: ' + (a.title || '')],
@@ -1401,18 +1505,26 @@ async function runCompletion(chat, asst) {
   }
 
   const smoothOn = settings.smoothOutput === true;
+  // Псевдо-стриминг: ответ сначала полностью пишется в фоне, затем плавно
+  // выводится отрывками с той же скоростью, что у плавного вывода, —
+  // без рывков сети. Во время «фона» виден только индикатор печати.
+  const pseudoOn = settings.pseudoStream === true;
+  const revealOn = smoothOn || pseudoOn;
   const smoothSpeed = Number(settings.smoothSpeed) || 80;
   let shown = 0;
   let revealRaf = 0;
   let flushFast = false;
   let revealResolve = null;
+  let streamDone = false;
   let lastTick = performance.now();
 
-  const revealDone = smoothOn ? new Promise((res) => { revealResolve = res; }) : null;
+  const revealDone = revealOn ? new Promise((res) => { revealResolve = res; }) : null;
 
   const paintRevealed = () => {
     asst._display = (asst.content || '').slice(0, Math.floor(shown));
+    const cap = captureScrollPos();
     updateMessageNode(asst);
+    restoreScrollPos(cap);
   };
 
   const revealTick = () => {
@@ -1420,6 +1532,17 @@ async function runCompletion(chat, asst) {
     const dt = Math.min(0.12, (now - lastTick) / 1000);
     lastTick = now;
     const len = (asst.content || '').length;
+    if (abort?.signal.aborted && shown < len) {
+      shown = len;
+      paintRevealed();
+      if (revealResolve) { revealResolve(); revealResolve = null; }
+      return;
+    }
+    if (pseudoOn && !streamDone) {
+      // ещё пишем в фоне: держим пустой дисплей, вывод начнётся по готовности
+      revealRaf = requestAnimationFrame(revealTick);
+      return;
+    }
     if (len > shown) {
       const backlog = len - shown;
       const rate = smoothSpeed * (1 + backlog / 600) * (flushFast ? 3 : 1);
@@ -1435,8 +1558,9 @@ async function runCompletion(chat, asst) {
     revealRaf = requestAnimationFrame(revealTick);
   };
 
-  if (smoothOn) {
+  if (revealOn) {
     asst._smooth = true;
+    if (pseudoOn) asst._display = '';
     lastTick = performance.now();
     revealRaf = requestAnimationFrame(revealTick);
   }
@@ -1451,7 +1575,9 @@ async function runCompletion(chat, asst) {
     const now = Date.now();
     if (now - lastPaint < 60) return;
     lastPaint = now;
+    const cap = captureScrollPos();
     updateMessageNode(asst);
+    restoreScrollPos(cap);
   };
   const schedulePaint = () => {
     if (!raf) raf = requestAnimationFrame(paint);
@@ -1481,7 +1607,7 @@ async function runCompletion(chat, asst) {
           }
           if (d.content) asst.content += d.content;
           asst.pending = true;
-          if (!smoothOn) schedulePaint();
+          if (!smoothOn && !pseudoOn) schedulePaint();
         },
         abort.signal
       );
@@ -1504,7 +1630,11 @@ async function runCompletion(chat, asst) {
         setTimeout(() => {
           ev.visible = true;
           const c = currentChat();
-          if (c && c.id === chat.id) updateMessageNode(asst);
+          if (c && c.id === chat.id) {
+            const cap = captureScrollPos();
+            updateMessageNode(asst);
+            restoreScrollPos(cap);
+          }
         }, 320 + slot * 420);
         messages.push({
           role: 'tool',
@@ -1513,9 +1643,12 @@ async function runCompletion(chat, asst) {
         });
       }
       saveChat(chat);
+      const cap = captureScrollPos();
       renderMessages();
+      restoreScrollPos(cap);
     }
 
+    streamDone = true;
     if (!asst.content && !asst.reasoning) {
       asst.error = 'Модель вернула пустой ответ.';
       asst.errorHint = 'Попробуйте переформулировать запрос или сменить модель в настройках.';
@@ -1529,10 +1662,21 @@ async function runCompletion(chat, asst) {
       asst.errorHint = e.hint || '';
     }
   } finally {
-    if (smoothOn) {
-      flushFast = true;
-      if (shown < (asst.content || '').length) {
-        await Promise.race([revealDone, new Promise((r) => setTimeout(r, 2500))]);
+    streamDone = true;
+    if (revealOn) {
+      if (pseudoOn && !smoothOn) {
+        // плавно выводим уже готовый текст; если вывод затянулся — форсим конец
+        const waitMs = Math.min(12000, 1500 + (asst.content || '').length * 6);
+        await Promise.race([revealDone, new Promise((r) => setTimeout(r, waitMs))]);
+        flushFast = true;
+        if (shown < (asst.content || '').length) {
+          await Promise.race([revealDone, new Promise((r) => setTimeout(r, 700))]);
+        }
+      } else {
+        flushFast = true;
+        if (shown < (asst.content || '').length) {
+          await Promise.race([revealDone, new Promise((r) => setTimeout(r, 2500))]);
+        }
       }
       cancelAnimationFrame(revealRaf);
       asst._display = undefined;
@@ -1555,7 +1699,11 @@ async function runCompletion(chat, asst) {
       chat.usage.out += outTok;
     } catch { /* ignore */ }
     saveChat(chat);
-    updateMessageNode(asst);
+    {
+      const cap = captureScrollPos();
+      updateMessageNode(asst);
+      restoreScrollPos(cap);
+    }
     maybeAutoTitle(chat, asst);
     renderChatList();
     updateSendState();
@@ -1760,6 +1908,7 @@ const DESK_TITLES = {
   character: 'Персонаж',
   map: 'Карта мира',
   quests: 'Квесты',
+  tables: 'Таблицы событий',
   world: 'Мир',
   cfg: 'Настройки стола',
   assistant: 'ИИ-помощник',
@@ -1819,7 +1968,7 @@ async function buildDossier(characterId) {
       700
     );
     if (!text) { toast('Модель не ответила'); return; }
-    if (ch.description && !confirm('Заменить текущее описание досье?')) return;
+    if (ch.description && !(await uiConfirm('Заменить текущее описание досье?', { okText: 'Заменить', danger: false }))) return;
     ch.description = text;
     ch.updatedAt = Date.now();
     saveChat(chat);
@@ -1941,6 +2090,7 @@ function renderDesk() {
     case 'lore': body.innerHTML = loreHtml(desk); break;
     case 'inv': body.innerHTML = invToolHtml(desk, escapeHtml, tagChips, settings.ui); break;
     case 'dice': body.innerHTML = diceHtml(desk); break;
+    case 'tables': body.innerHTML = tablesHtml(desk); break;
     case 'combat': body.innerHTML = combatHtml(desk); break;
     case 'character': body.innerHTML = characterHtml(desk); break;
     case 'map': body.innerHTML = mapHtml(desk); break;
@@ -2054,6 +2204,7 @@ function gridHtml(desk) {
     { t: 'inv', icon: ico('inv'), name: 'Инвентарь', sub: desk.inventory.enabled ? `${desk.inventory.items.length} предметов` : 'выключен' },
     ...(desk.combat?.enabled ? [{ t: 'combat', icon: ico('combat'), name: 'Бой', sub: desk.combat.active ? `раунд ${desk.combat.round}` : 'не начат' }] : []),
     { t: 'dice', icon: ico('dice'), name: 'Кубики', sub: desk.rng.log[0] ? desk.rng.log[0].detail : 'журнал пуст' },
+    { t: 'tables', icon: '📋', name: 'Таблицы', sub: (desk.tables || []).length ? (desk.tables || []).length + ' таблиц' : 'пока пусто' },
     { t: 'notebook', icon: ico('notebook'), name: 'Блокнот', sub: `${desk.notebook.length} записей · ИИ не видит` },
     { t: 'assistant', icon: ico('assistant'), name: 'ИИ-помощник', sub: asOn ? `${as.messages.length} сообщений` : 'не настроен' },
     { t: 'cfg', icon: ico('cfg'), name: 'Настройки стола', sub: 'инструменты и анимации' },
@@ -2063,7 +2214,7 @@ function gridHtml(desk) {
     { title: 'История', ids: ['lore', 'character', 'notes'] },
     { title: 'Мир', ids: ['map', 'quests', 'world'] },
     { title: 'Имущество', ids: ['inv'] },
-    { title: 'Инструменты', ids: ['dice', 'combat', 'notebook', 'assistant', 'cfg'] },
+    { title: 'Инструменты', ids: ['dice', 'tables', 'combat', 'notebook', 'assistant', 'cfg'] },
   ];
 
   const tileHtml = (x) => `<button class="tile${x.t === 'inv' && !desk.inventory.enabled ? ' off' : ''}${x.t === 'assistant' && !asOn ? ' off' : ''}" data-a="tool" data-v="${x.t}">
@@ -2343,13 +2494,13 @@ function openEditor({ title, fields, onSave }) {
     return `<section class="field"><label>${escapeHtml(f.label)}</label><input type="text" data-k="${f.key}" value="${escapeHtml(f.value ?? '')}" placeholder="${escapeHtml(f.placeholder || '')}"></section>`;
   }).join('') + '<div class="row-btns"><button class="btn primary" id="editorSave">Сохранить</button></div>';
 
-  $('#editorSave').onclick = () => {
+  $('#editorSave').onclick = async () => {
     const values = {};
     $$('[data-k]', body).forEach((n) => {
       values[n.dataset.k] = n.type === 'checkbox' ? n.checked : n.type === 'number' ? Number(n.value) : n.value;
     });
-    onSave(values);
-    closeEditor();
+    const ok = await onSave(values);
+    if (ok !== false) closeEditor();
   };
 
   $('#deskEditor').hidden = false;
@@ -2447,11 +2598,11 @@ function openEntryEditor(kind, id) {
   openEditor({
     title: item ? 'Изменить' : isNote ? 'Новая записка' : isLore ? 'Новая запись' : 'Новый предмет',
     fields,
-    onSave: (v) => {
+    onSave: async (v) => {
       if (isLore && !item) {
         const key = String(v.name || '').trim().toLowerCase();
         const dup = desk.lore.entries.find((e) => String(e.name || '').trim().toLowerCase() === key);
-        if (dup && !confirm('Запись «' + dup.name + '» уже есть. Создать ещё одну?')) return;
+        if (dup && !(await uiConfirm('Запись «' + dup.name + '» уже есть. Создать ещё одну?', { okText: 'Создать ещё', danger: false }))) return false;
       }
       if (item) {
         if (isLore) { item.name = v.name || 'Без названия'; item.category = v.category || ''; item.tags = v.tags || ''; item.hidden = !!v.hidden; }
@@ -3250,7 +3401,13 @@ function mapGraphHtml(desk) {
     };
   });
   const byId = new Map(nodes.map((n) => [n.id, n]));
-  const cam = m.cam || { x: 0, y: 0, w: 1000, h: 640 };
+  const camRaw = m.cam || {};
+  const camNum = (v, dflt) => (Number.isFinite(Number(v)) ? Number(v) : dflt);
+  const cam = {
+    x: camNum(camRaw.x, 0), y: camNum(camRaw.y, 0),
+    w: Math.min(20000, Math.max(100, camNum(camRaw.w, 1000))),
+    h: Math.min(20000, Math.max(100, camNum(camRaw.h, 640))),
+  };
 
   const edges = m.edges.map((e) => {
     const a = byId.get(e.from);
@@ -3279,6 +3436,7 @@ function mapGraphHtml(desk) {
     <defs><marker id="mgArrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--line)"/></marker><pattern id="mgGrid" width="40" height="40" patternUnits="userSpaceOnUse">
       <path d="M 40 0 L 0 0 0 40" fill="none" stroke="var(--line-soft)" stroke-width="1"/>
     </pattern></defs>
+    ${m.bgImage ? `<image href="${escapeHtml(m.bgImage)}" x="0" y="0" width="1000" height="640" preserveAspectRatio="xMidYMid slice" opacity="0.55"/>` : ''}
     <rect x="-50000" y="-50000" width="100000" height="100000" fill="url(#mgGrid)"/>
     <g class="mg-edges">${edges}</g>
     <g class="mg-nodes">${glyphs}</g>
@@ -3346,6 +3504,8 @@ function mapHtml(desk) {
       <div class="spacer-v"></div>
       <button class="mini-btn" data-a="mapnew">＋ локация</button>
       <button class="mini-btn" data-a="maplink">＋ путь</button>
+      <button class="mini-btn" data-a="mapbg" title="Картинка будет подложкой графа карты">🖼 фон</button>
+      ${m.bgImage ? '<button class="mini-btn" data-a="mapbgdel">убрать фон</button>' : ''}
     </div>
     <p class="tool-hint">Вы здесь: <b>${here ? escapeHtml(here.name) : 'не задано'}</b></p>
     ${graph ? mapGraphHtml(desk) : nodes}
@@ -3354,6 +3514,64 @@ function mapHtml(desk) {
     <p class="tool-hint">ИИ создаёт локации и пути в режиме «${desk.perms.map === 'manual' ? 'вручную' : desk.perms.map === 'ask' ? 'спрашивать' : 'свободно'}», а перемещается только с вашего подтверждения.</p>
     <button class="mini-btn" data-a="journal">Журнал правок (${desk.journal.length})</button>
   </div>`;
+}
+
+function tablesHtml(desk) {
+  const tables = desk.tables || [];
+  if (!tables.length) {
+    return '<div class="tool">'
+      + emptyArt('dice')
+      + '<div class="empty">Таблиц пока нет. Создайте первую: погода, случайные встречи, повороты сюжета — модель будет бросать по ним кубик сама.</div>'
+      + '<button class="btn primary" data-a="tablenew">＋ таблица</button></div>';
+  }
+  const cards = tables.map((t) => `
+    <div class="card">
+      <div class="card-main">
+        <div class="card-title">📋 ${escapeHtml(t.name)} <span class="card-meta">${escapeHtml(t.notation || '1d100')} · ${(t.rows || []).length} строк</span></div>
+        <div class="card-text">${(t.rows || []).slice(0, 6).map((r) => escapeHtml(r.from + (r.from !== r.to ? '–' + r.to : '') + ': ' + r.text)).join('<br>')}${(t.rows || []).length > 6 ? '<br>…' : ''}</div>
+      </div>
+      <div class="card-actions">
+        <button class="mini-btn" data-a="tableroll" data-id="${t.id}">🎲 бросить</button>
+        <button class="icon-btn small" data-a="tableedit" data-id="${t.id}" aria-label="Изменить">✎</button>
+        <button class="icon-btn small" data-a="tabledel" data-id="${t.id}" aria-label="Удалить">🗑</button>
+      </div>
+    </div>`).join('');
+  return `<div class="tool">
+    <div class="tool-bar"><h3 class="tool-title" style="margin:0">Таблицы случайных событий</h3><div class="spacer-v"></div>
+      <button class="mini-btn" data-a="tablenew">＋ таблица</button></div>
+    <div class="list">${cards}</div>
+    <p class="tool-hint">Модель бросает по таблицам сама (инструмент roll_table), результат попадает в журнал кубиков. Отключается в «Настройки стола».</p>
+  </div>`;
+}
+
+function openTableEditor(id) {
+  const chat = currentChat();
+  const desk = deskOf(chat);
+  const table = (desk.tables || []).find((t) => t.id === id) || null;
+  openEditor({
+    title: table ? 'Таблица событий' : 'Новая таблица',
+    fields: [
+      { key: 'name', label: 'Название', value: table?.name || '', placeholder: 'Погода' },
+      { key: 'notation', label: 'Формула броска', value: table?.notation || '1d100', placeholder: '1d100' },
+      {
+        key: 'entries', label: 'Строки «диапазон|текст» (по строке на диапазон)', type: 'textarea', rows: 10,
+        value: (table?.rows || []).map((r) => r.from + (r.from !== r.to ? '-' + r.to : '') + '|' + r.text).join('\n'),
+        placeholder: '1-20|Ясно и тепло\n21-50|Облачно\n51-80|Дождь\n81-100|Гроза',
+      },
+    ],
+    onSave: async (v) => {
+      const rows = parseTableText(v.entries || '');
+      if (!String(v.name || '').trim()) { toast('Нужно название таблицы'); return false; }
+      if (!rows.length) { toast('Не нашлось ни одной строки вида «1-20|текст»'); return false; }
+      const data = { name: String(v.name).trim().slice(0, 80), notation: String(v.notation || '1d100').trim() || '1d100', rows };
+      if (table) Object.assign(table, data);
+      else desk.tables.push({ id: uid(), ...data });
+      saveChat(chat);
+      renderDesk();
+      toast(table ? 'Таблица обновлена' : 'Таблица создана');
+      return true;
+    },
+  });
 }
 
 function openNodeEditor(id) {
@@ -3507,6 +3725,7 @@ const TOOL_LABELS = [
   ['quests', 'Квесты'],
   ['world', 'Мир'],
   ['dice', 'Кубики'],
+  ['tables', 'Таблицы событий'],
   ['assistant', 'Помощник'],
 ];
 
@@ -3690,7 +3909,7 @@ function bindSwipeCards(root) {
     sw.card.classList.toggle('swipe-ok', shift > 50);
   }, { passive: true });
 
-  const finish = () => {
+  const finish = async () => {
     if (!sw) return;
     const { card, dx, active, id } = sw;
     sw = null;
@@ -3705,7 +3924,7 @@ function bindSwipeCards(root) {
 
     if (kind === 'item') {
       if (dx < 0) {
-        if (!confirm('Выбросить предмет?')) return;
+        if (!(await uiConfirm('Выбросить предмет?'))) return;
         runToolCall(desk, 'inv_delete', { name: (desk.inventory.items.find((i) => i.id === itemId) || {}).name || '' });
         saveChat(chat); renderDesk();
         toast('Предмет выброшен');
@@ -3719,7 +3938,7 @@ function bindSwipeCards(root) {
       const q = (desk.quests || []).find((x) => x.id === itemId);
       if (!q) return;
       if (dx < 0) {
-        if (!confirm('Удалить квест?')) return;
+        if (!(await uiConfirm('Удалить квест?'))) return;
         desk.quests = desk.quests.filter((x) => x.id !== itemId);
         saveChat(chat); renderDesk();
         toast('Квест удалён');
@@ -3735,7 +3954,7 @@ function bindSwipeCards(root) {
   root.addEventListener('pointercancel', finish, { passive: true });
 }
 
-let deskAction = (e) => {
+let deskAction = async (e) => {
   const chat = currentChat();
   const desk = deskOf(chat);
   if (!desk) return;
@@ -3769,7 +3988,7 @@ let deskAction = (e) => {
     case 'chartoggle': desk.characterEnabled = !desk.characterEnabled; save(); break;
     case 'charswitch': desk.activeCharacter = btn.dataset.id; save(); break;
     case 'chardel': {
-      if (!confirm('Удалить персонажа?')) break;
+      if (!(await uiConfirm('Удалить персонажа?'))) break;
       desk.characters = desk.characters.filter((x) => x.id !== btn.dataset.id);
       if (desk.activeCharacter === btn.dataset.id) desk.activeCharacter = desk.characters[0]?.id || null;
       save();
@@ -3800,7 +4019,7 @@ let deskAction = (e) => {
     case 'abdel': {
       const ch = activeCharacter(desk);
       if (!ch) break;
-      if (!confirm('Удалить способность?')) break;
+      if (!(await uiConfirm('Удалить способность?'))) break;
       ch.abilities = ch.abilities.filter((x) => x.id !== btn.dataset.id);
       save();
       break;
@@ -3859,6 +4078,40 @@ let deskAction = (e) => {
     case 'setmode': desk.mode = btn.dataset.v === 'immersion' ? 'immersion' : 'edit'; save(); break;
     case 'rellabels': desk.relLabels = desk.relLabels === false; save(); break;
     case 'mapnew': openNodeEditor(null); break;
+    case 'mapbg': {
+      const inp = document.createElement('input');
+      inp.type = 'file';
+      inp.accept = 'image/*';
+      inp.onchange = async () => {
+        const f = inp.files?.[0];
+        if (!f) return;
+        try {
+          const dataUrl = await fileToDataUrl(f);
+          if (dataUrl.length > 900000) { toast('Картинка слишком большая — нужна поменьше'); return; }
+          desk.map.bgImage = dataUrl;
+          save();
+          toast('Фон карты установлен');
+        } catch { toast('Не удалось загрузить изображение'); }
+      };
+      inp.click();
+      break;
+    }
+    case 'mapbgdel': desk.map.bgImage = ''; save(); toast('Фон карты убран'); break;
+    case 'tablenew': openTableEditor(null); break;
+    case 'tableedit': openTableEditor(btn.dataset.id); break;
+    case 'tableroll': {
+      const t = (desk.tables || []).find((x) => x.id === btn.dataset.id);
+      const r = runToolCall(desk, 'roll_table', { name: t?.name || '' });
+      save();
+      toast(r.ok ? r.summary : (r.error || 'Не удалось бросить'), 4200);
+      break;
+    }
+    case 'tabledel': {
+      if (!(await uiConfirm('Удалить таблицу событий?'))) break;
+      desk.tables = (desk.tables || []).filter((x) => x.id !== btn.dataset.id);
+      save();
+      break;
+    }
     case 'mapedit': openNodeEditor(btn.dataset.id); break;
     case 'maplink': openLinkEditor(); break;
     case 'mapmove': {
@@ -3870,7 +4123,7 @@ let deskAction = (e) => {
       break;
     }
     case 'mapdel': {
-      if (!confirm('Удалить локацию и её пути?')) break;
+      if (!(await uiConfirm('Удалить локацию и её пути?'))) break;
       desk.map.nodes = desk.map.nodes.filter((n) => n.id !== btn.dataset.id);
       desk.map.edges = desk.map.edges.filter((e) => e.from !== btn.dataset.id && e.to !== btn.dataset.id);
       if (desk.map.current === btn.dataset.id) desk.map.current = desk.map.nodes[0]?.id || null;
@@ -3887,7 +4140,7 @@ let deskAction = (e) => {
       const arr = kind === 'lore' ? desk.lore.entries : kind === 'inv' ? desk.inventory.items : desk[kind];
       const item = arr.find((x) => x.id === id);
       if (!item) break;
-      if (!confirm(`Удалить «${item.name || item.title || 'запись'}»?`)) break;
+      if (!(await uiConfirm(`Удалить «${item.name || item.title || 'запись'}»?`))) break;
       const snap = kind === 'lore' || kind === 'inv' ? snapshotArea(desk, kind) : null;
       if (kind === 'lore') desk.lore.entries = desk.lore.entries.filter((x) => x.id !== id);
       else if (kind === 'inv') desk.inventory.items = desk.inventory.items.filter((x) => x.id !== id);
@@ -3980,7 +4233,7 @@ let deskAction = (e) => {
     }
 
     case 'slotdel': {
-      if (!confirm('Удалить слот? Предметы останутся, но без слота.')) break;
+      if (!(await uiConfirm('Удалить слот? Предметы останутся, но без слота.'))) break;
       desk.inventory.slots = (desk.inventory.slots || []).filter((s) => s.id !== btn.dataset.id);
       desk.inventory.items.forEach((i) => { if (i.slot === btn.dataset.id) i.slot = ''; });
       save();
@@ -4117,7 +4370,7 @@ let deskAction = (e) => {
 
     case 'asstcfg': openAssistantConfig(); break;
     case 'asstclear': {
-      if (!confirm('Очистить переписку с помощником?')) break;
+      if (!(await uiConfirm('Очистить переписку с помощником?'))) break;
       desk.assistant.messages = [];
       save();
       break;
@@ -4272,9 +4525,9 @@ function undoChat() {
   toast(`Отменено: ${last.label}`);
 }
 
-function deleteMessage(id, force = false) {
+async function deleteMessage(id, force = false) {
   const chat = currentChat();
-  if (!force && !confirm('Удалить сообщение? Действие можно отменить кнопкой ↶.')) return;
+  if (!force && !(await uiConfirm('Удалить сообщение? Действие можно отменить кнопкой ↶.'))) return;
   const idx = chat.messages.findIndex((m) => m.id === id);
   if (idx < 0) return;
   snapshotChat(chat, 'удаление сообщения');
@@ -4286,7 +4539,7 @@ function deleteMessage(id, force = false) {
   toast('Сообщение удалено');
 }
 
-function rollbackTo(id) {
+async function rollbackTo(id) {
   const chat = currentChat();
   const idx = chat.messages.findIndex((m) => m.id === id);
   if (idx < 0) return;
@@ -4295,7 +4548,7 @@ function rollbackTo(id) {
     toast('Это последнее сообщение');
     return;
   }
-  if (!confirm(`Удалить ${tail} сообщений после этого?`)) return;
+  if (!(await uiConfirm(`Удалить ${tail} сообщений после этого?`))) return;
   snapshotChat(chat, `откат (−${tail})`);
   chat.messages = chat.messages.slice(0, idx + 1);
   scrubAnchors(chat);
@@ -4669,6 +4922,7 @@ function fillSettingsForm() {
   $('#skAutoTrim').checked = settings.autoTrim !== false;
   if ($('#skAutoSummary')) $('#skAutoSummary').checked = settings.autoSummary === true;
   $('#skSmooth').checked = settings.smoothOutput === true;
+  if ($('#skPseudoStream')) $('#skPseudoStream').checked = settings.pseudoStream === true;
   $('#skSmoothSpeed').value = String(settings.smoothSpeed || 80);
   $('#skMenuMode').value = settings.menuMode || 'long';
   $('#skConceal').checked = settings.conceal === true;
@@ -5369,6 +5623,7 @@ function bindSettings() {
   $('#skAutoTrim').addEventListener('change', (e) => save({ autoTrim: e.target.checked }));
   $('#skAutoSummary')?.addEventListener('change', (e) => save({ autoSummary: e.target.checked }));
   $('#skSmooth').addEventListener('change', (e) => save({ smoothOutput: e.target.checked }));
+  $('#skPseudoStream')?.addEventListener('change', (e) => save({ pseudoStream: e.target.checked }));
   $('#skSmoothSpeed').addEventListener('change', (e) => save({ smoothSpeed: Number(e.target.value) || 80 }));
   $('#skMenuMode').addEventListener('change', (e) => save({ menuMode: e.target.value }));
   $('#skConceal').addEventListener('change', (e) => { save({ conceal: e.target.checked }); renderDesk(); renderAll(); });
@@ -5544,7 +5799,7 @@ function bindSettings() {
   });
 
   $('#btnClearAll').addEventListener('click', async () => {
-    if (!confirm('Удалить все чаты? Сначала лучше скачать резервную копию.')) return;
+    if (!(await uiConfirm('Удалить все чаты? Сначала лучше скачать резервную копию.'))) return;
     chats = [];
     currentId = null;
     await clearChats();
@@ -5996,9 +6251,9 @@ function bindEvents() {
     if (f) await importDesk(f);
   });
   $('#btnDeskJournal').addEventListener('click', () => { $('#deskMenu').hidden = true; openJournal(); });
-  $('#btnDeskClear').addEventListener('click', () => {
+  $('#btnDeskClear').addEventListener('click', async () => {
     const chat = currentChat();
-    if (!chat || !confirm('Очистить стол? Блокнот, записки, лорбук и инвентарь будут удалены.')) return;
+    if (!chat || !(await uiConfirm('Очистить стол? Блокнот, записки, лорбук и инвентарь будут удалены.'))) return;
     chat.desk = defaultDesk();
     saveChat(chat);
     $('#deskMenu').hidden = true;
@@ -6046,11 +6301,11 @@ function bindEvents() {
     document.body.classList.remove('focus-mode');
     if (settings.ui?.bookMode) setBookMode(false);
   });
-  $('#btnRename').addEventListener('click', () => {
+  $('#btnRename').addEventListener('click', async () => {
     const c = chats.find((x) => x.id === menuChatId);
     closeChatMenu();
     if (!c) return;
-    const name = prompt('Название чата', c.title || '');
+    const name = await uiPrompt('Название чата', c.title || '');
     if (name === null) return;
     c.title = name.trim() || 'Без названия';
     c.updatedAt = Date.now();
@@ -6064,7 +6319,7 @@ function bindEvents() {
     const c = chats.find((x) => x.id === id);
     closeChatMenu();
     if (!c) return;
-    if (!confirm(`Удалить чат «${c.title}»?`)) return;
+    if (!(await uiConfirm(`Удалить чат «${c.title}»?`))) return;
     await deleteChat(id);
   });
 
@@ -6242,6 +6497,9 @@ function bindEvents() {
 
   el.scroller.addEventListener('scroll', () => {
     const chatIdAtScroll = currentChat()?.id || null;
+    const distNow = el.scroller.scrollHeight - el.scroller.scrollTop - el.scroller.clientHeight;
+    if (distNow < 140) followTail = true;
+    else if (distNow > 240) followTail = false;
     document.documentElement.classList.add('scrolling');
     clearTimeout(scrollIdleTimer);
     scrollIdleTimer = setTimeout(() => document.documentElement.classList.remove('scrolling'), 150);

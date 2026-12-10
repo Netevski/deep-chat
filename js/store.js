@@ -24,6 +24,7 @@ export const DEFAULT_SETTINGS = {
   animations: 'none',
   autoSummary: false,
   smoothOutput: false,
+  pseudoStream: false,
   smoothSpeed: 80,
   menuMode: 'long',
   narrator: false,
@@ -32,7 +33,7 @@ export const DEFAULT_SETTINGS = {
   // Инструменты стола видны сразу: сами системы (карта, инвентарь,
   // персонажи, мир) всё равно выключены и включаются кнопкой на своём экране.
   // Скрывать плитки нельзя — стол выглядел пустым на первом запуске.
-  tools: { notebook: true, notes: true, lore: true, character: true, inv: true, dice: true, map: true, quests: true, world: true, assistant: true },
+  tools: { notebook: true, notes: true, lore: true, character: true, inv: true, dice: true, map: true, quests: true, world: true, assistant: true, tables: true },
   maxContext: 64000,
   autoTrim: true,
   conceal: false,

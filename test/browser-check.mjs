@@ -241,16 +241,17 @@ async function main() {
     return JSON.stringify({ x: 340, y: 150 });
   })()`));
   await touch({ x: emptyPoint.x, y: emptyPoint.y }, { x: emptyPoint.x - 200, y: emptyPoint.y + 4 });
-  check('стол открывается даже когда чатов ещё нет', await evaluate("document.querySelectorAll('.desk-grid .tile').length === 11"));
+  check('стол открывается даже когда чатов ещё нет', await evaluate("document.querySelectorAll('.desk-grid .tile').length === 12"));
   check('чат создан автоматически под стол', await evaluate("document.querySelectorAll('.chat-row').length >= 1"));
   await evaluate("document.getElementById('deskBack').click()");
   await sleep(500);
 
   // чистим созданный чат, чтобы следующий тест (миграция) стартовал с пустой базы
-  await evaluate("window.__origConfirm = window.confirm; window.confirm = () => true");
   await evaluate("document.getElementById('btnClearAll').click()");
+  await sleep(300);
+  check('своё окно подтверждения показано', await evaluate("!!document.querySelector('.ui-dialog-ok')"));
+  await evaluate("document.querySelector('.ui-dialog-ok')?.click()");
   await sleep(500);
-  await evaluate("window.confirm = window.__origConfirm");
   check('база очищена перед тестом миграции', await evaluate("document.querySelectorAll('.chat-row').length === 0"));
 
   console.log('\n== Настройки: новые блоки ==');
@@ -374,8 +375,9 @@ async function main() {
   await sleep(400);
   check('правка отменена', (await evaluate("document.querySelector('.msg-user .bubble').textContent")).includes('стриминг'));
 
-  await evaluate("window.__c = window.confirm; window.confirm = () => true");
   await evaluate("document.querySelector('[data-delmsg]').click()");
+  await sleep(300);
+  await evaluate("document.querySelector('.ui-dialog-ok')?.click()");
   await sleep(400);
   check('ответ удалён', await evaluate("document.querySelectorAll('.msg').length === 1"));
   await evaluate("document.getElementById('btnUndo').click()");
@@ -389,7 +391,6 @@ async function main() {
   await sleep(500);
   check('лента закрылась и перешли к сообщению', await evaluate("document.getElementById('deskEditor').hidden === true"));
   check('сообщение подсвечено', await evaluate("!!document.querySelector('.msg.flash')"));
-  await evaluate("window.confirm = window.__c");
 
   console.log('\n== Сохранность (IndexedDB) ==');
   await sleep(700);
@@ -445,7 +446,7 @@ async function main() {
   console.log('\n== Свайп влево: полное открытие стола ==');
   await touch({ x: rightPoint.x, y: rightPoint.y }, { x: rightPoint.x - 200, y: rightPoint.y + 6 });
   check('свайп справа налево открыл стол', await evaluate("document.getElementById('desk').hidden === false && document.getElementById('desk').classList.contains('open')"));
-  check('шесть инструментов на столе', await evaluate("document.querySelectorAll('.desk-grid .tile').length === 11"));
+  check('двенадцать инструментов на столе', await evaluate("document.querySelectorAll('.desk-grid .tile').length === 12"));
   await shot('desk-grid.png');
 
   console.log('\n== Свайп вправо закрывает стол ==');
@@ -501,7 +502,7 @@ async function main() {
 
   await evaluate("document.getElementById('btnDesk').click()");
   await sleep(450);
-  check('кнопка стола открывает сетку', await evaluate("document.querySelectorAll('.desk-grid .tile').length === 11"));
+  check('кнопка стола открывает сетку', await evaluate("document.querySelectorAll('.desk-grid .tile').length === 12"));
   console.log('\n== Стол: лорбук ==');
   await evaluate("document.querySelector('[data-a=\"tool\"][data-v=\"lore\"]').click()");
   await sleep(200);
@@ -663,7 +664,7 @@ async function main() {
   await sleep(250);
   await evaluate("document.getElementById('deskBack').click()");
   await sleep(250);
-  check('выключенный инструмент исчезает из сетки', await evaluate("document.querySelectorAll('.desk-grid .tile').length === 10"));
+  check('выключенный инструмент исчезает из сетки', await evaluate("document.querySelectorAll('.desk-grid .tile').length === 11"));
   await evaluate("document.querySelector('[data-a=\"tool\"][data-v=\"cfg\"]').click()");
   await sleep(250);
   await evaluate("document.querySelector('[data-tool=\"character\"]').click()");
@@ -732,7 +733,7 @@ async function main() {
 
   await evaluate("document.getElementById('deskBack').click()");
   await sleep(250);
-  check('назад ведёт к сетке', await evaluate("document.querySelectorAll('.desk-grid .tile').length === 11"));
+  check('назад ведёт к сетке', await evaluate("document.querySelectorAll('.desk-grid .tile').length === 12"));
   await evaluate("document.getElementById('deskBack').click()");
   await sleep(500);
 
@@ -1001,6 +1002,157 @@ async function main() {
   await evaluate("document.querySelector('[data-ask-toggle]')?.click()");
   await sleep(300);
   check('множественный выбор виден после разворота', await evaluate("document.querySelectorAll('.ask-summary-detail .ask-opt.picked').length >= 3"));
+
+  console.log('\n== Позиция чтения во время генерации и псевдо-стриминг ==');
+  await evaluate(`(() => {
+    const c = window.__dcState().chat;
+    window.__scrollBackup = c.messages;
+    c.messages = Array.from({ length: 30 }, (_, i) => ({
+      id: 'scroll' + (i + 1),
+      role: i % 2 ? 'assistant' : 'user',
+      content: (i % 2 ? 'Длинный ответ номер ' + (i + 1) + ' с текстом сцены для чтения. ' : 'Вопрос ' + (i + 1) + '. ')
+        + 'Ещё текст для высоты сообщения и прокрутки. '.repeat(3),
+      ts: Date.now() + i,
+    }));
+    window.__dcRefresh();
+    return true;
+  })()`);
+  await sleep(500);
+  await evaluate(`(() => {
+    const parts = ['Начало ответа про море. ', 'Середина ответа про ветер и берег. ', 'Конец ответа с длинным продолжением сцены. '.repeat(6)];
+    window.fetch = async () => {
+      const enc = new TextEncoder();
+      const stream = new ReadableStream({ start(ctrl) {
+        let i = 0;
+        const t = setInterval(() => {
+          if (i >= parts.length) {
+            clearInterval(t);
+            ctrl.enqueue(enc.encode('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + '\\n\\n'));
+            ctrl.close();
+            return;
+          }
+          ctrl.enqueue(enc.encode('data: ' + JSON.stringify({ choices: [{ delta: { content: parts[i++] } }] }) + '\\n\\n'));
+        }, 400);
+      } });
+      return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    };
+    return true;
+  })()`);
+  await evaluate(`(() => {
+    const i = document.getElementById('input');
+    i.value = 'продолжи сцену';
+    i.dispatchEvent(new Event('input', { bubbles: true }));
+    document.getElementById('btnSend').click();
+    return true;
+  })()`);
+  await sleep(900);
+  await evaluate("document.getElementById('scroller').scrollTop -= 900");
+  await sleep(200);
+  const firstVisExpr = `(() => {
+    const sc = document.getElementById('scroller');
+    const top = sc.getBoundingClientRect().top + 4;
+    for (const n of document.querySelectorAll('.messages .msg')) {
+      if (n.getBoundingClientRect().bottom > top) return n.dataset.id;
+    }
+    return null;
+  })()`;
+  const visDuring = await evaluate(firstVisExpr);
+  for (let i = 0; i < 30; i++) {
+    if (await evaluate("document.getElementById('btnStop').hidden === true")) break;
+    await sleep(300);
+  }
+  await sleep(400);
+  const visScrollAfter = await evaluate(firstVisExpr);
+  check('позиция чтения не прыгнула при окончании генерации', visDuring === visScrollAfter, visDuring + ' -> ' + visScrollAfter);
+  check('кнопка вниз показывает непрочитанное', await evaluate("document.getElementById('btnDown').hidden === false"));
+
+  // псевдо-стриминг: ответ приходит целиком в фоне, затем выводится плавно
+  await evaluate("window.__dcSet({ pseudoStream: true })");
+  await evaluate(sseScript('Псевдо ответ приходит целиком и печатается плавно, без рывков сети. '.repeat(14) + 'ФИНАЛЬНЫЙМАРКЕР', ''));
+  await evaluate(`(() => {
+    const i = document.getElementById('input');
+    i.value = 'псевдо тест';
+    i.dispatchEvent(new Event('input', { bubbles: true }));
+    document.getElementById('btnSend').click();
+    return true;
+  })()`);
+  let sawPartial = false;
+  let sawBusyWhilePartial = false;
+  for (let i = 0; i < 40; i++) {
+    await sleep(200);
+    const txt = await evaluate("[...document.querySelectorAll('.ai-body')].pop()?.textContent || ''");
+    const busyNow = await evaluate("document.getElementById('btnStop').hidden === false");
+    if (txt.length > 30 && !txt.includes('ФИНАЛЬНЫЙМАРКЕР')) {
+      sawPartial = true;
+      if (busyNow) sawBusyWhilePartial = true;
+    }
+    if (!busyNow) break;
+  }
+  check('псевдо-стриминг выводит текст постепенно', sawPartial);
+  check('во время вывода кнопка «стоп» ещё активна', sawBusyWhilePartial);
+  check('текст полностью выведен в конце', (await evaluate("[...document.querySelectorAll('.ai-body')].pop()?.textContent || ''")).includes('ФИНАЛЬНЫЙМАРКЕР'));
+  await evaluate("window.__dcSet({ pseudoStream: false })");
+  await evaluate(`(() => {
+    const c = window.__dcState().chat;
+    c.messages = window.__scrollBackup || [];
+    window.__dcRefresh();
+    return true;
+  })()`);
+  await sleep(400);
+
+  console.log('\n== Таблицы событий и фон карты ==');
+  await evaluate("document.getElementById('btnDesk').click()");
+  await sleep(400);
+  await evaluate("document.querySelector('[data-a=\"tool\"][data-v=\"tables\"]')?.click()");
+  await sleep(300);
+  check('экран таблиц открылся', await evaluate("!!document.querySelector('[data-a=\"tablenew\"]')"));
+  await evaluate("document.querySelector('[data-a=\"tablenew\"]').click()");
+  await sleep(300);
+  await evaluate(`(() => {
+    document.querySelector('#editorBody [data-k="name"]').value = 'Погода';
+    document.querySelector('#editorBody [data-k="notation"]').value = '1d1';
+    document.querySelector('#editorBody [data-k="entries"]').value = '1|Штиль';
+    document.getElementById('editorSave').click();
+    return true;
+  })()`);
+  await sleep(400);
+  check('таблица создана', (await evaluate("document.getElementById('deskBody').innerText")).includes('Погода'));
+  await evaluate("document.querySelector('[data-a=\"tableroll\"]')?.click()");
+  await sleep(300);
+  check('бросок по таблице показывает результат', (await evaluate("document.getElementById('toast').textContent || ''")).includes('Штиль'));
+  await evaluate(`(() => {
+    const d = window.__dcState().desk;
+    d.map.enabled = true;
+    d.map.view = 'graph';
+    d.map.bgImage = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAIAX8jx0gAAAABJRU5ErkJggg==';
+    if (!d.map.nodes.length) d.map.nodes.push({ id: 'bg1', name: 'Гавань', x: 500, y: 320, seen: true });
+    window.__dcRefresh();
+    return true;
+  })()`);
+  await evaluate("document.getElementById('deskBack').click()");
+  await sleep(250);
+  await openMap();
+  await sleep(300);
+  await evaluate("document.querySelector('[data-a=\"mapview\"][data-v=\"graph\"]')?.click()");
+  await sleep(400);
+  check('фон карты отрисован в графе', await evaluate("!!document.querySelector('#mapGraph image')"));
+  await evaluate("document.querySelector('[data-a=\"maplabels\"]')?.click()");
+  await sleep(300);
+  await call('Page.reload');
+  await waitReady();
+  await sleep(800);
+  await evaluate("document.getElementById('btnDesk').click()");
+  await sleep(400);
+  await openMap();
+  await sleep(300);
+  await evaluate("document.querySelector('[data-a=\"mapview\"][data-v=\"graph\"]')?.click()");
+  await sleep(400);
+  check('фон карты пережил перезагрузку', await evaluate("!!document.querySelector('#mapGraph image')"));
+  await evaluate("document.querySelector('[data-a=\"mapbgdel\"]')?.click()");
+  await sleep(300);
+  check('фон карты убирается кнопкой', await evaluate("!document.querySelector('#mapGraph image')"));
+  await evaluate("document.getElementById('deskBack')?.click()");
+  await sleep(200);
 
   console.log('\n== Плавный вывод ==');
   await evaluate("document.getElementById('btnModel').click()");

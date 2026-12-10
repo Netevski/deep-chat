@@ -134,6 +134,7 @@ export function defaultDesk() {
     activeCharacter: null,
     characterEnabled: false,
     quests: [],
+    tables: [],
     inventoryFilter: '',
     world: { enabled: false, date: '', time: '', weather: '' },
     relations: [],
@@ -162,6 +163,7 @@ export function defaultDesk() {
       edges: [],
       current: null,
       moveConfirm: true,
+      bgImage: '',
     },
     rng: { min: 1, max: 100, step: 1, count: 1, modifier: 0, advantage: 'none', log: [], last: null },
     assistant: {
@@ -274,6 +276,20 @@ export function normalizeDesk(raw) {
 
   d.synergy = { ...base.synergy, ...(d.synergy || {}) };
   d.quests = Array.isArray(d.quests) ? d.quests.filter((q) => q && typeof q === 'object').map(keepId) : [];
+  d.tables = Array.isArray(d.tables)
+    ? d.tables
+      .filter((t) => t && typeof t === 'object' && typeof t.name === 'string' && t.name.trim())
+      .map((t) => keepId({
+        ...t,
+        name: t.name.trim().slice(0, 80),
+        notation: typeof t.notation === 'string' && t.notation.trim() ? t.notation.trim() : '1d100',
+        rows: (Array.isArray(t.rows) ? t.rows : [])
+          .filter((r) => r && Number.isFinite(Number(r.from)) && Number.isFinite(Number(r.to)))
+          .map((r) => ({ from: Number(r.from), to: Number(r.to), text: String(r.text || '').slice(0, 300) }))
+          .slice(0, 100),
+      }))
+      .slice(0, 50)
+    : [];
   d.world = { ...base.world, ...(d.world || {}) };
   d.relations = Array.isArray(d.relations)
     ? d.relations.filter((r) => r && safeId(r.from) && safeId(r.to)).map((r) => keepId({ ...r, hidden: !!r.hidden }))
@@ -283,6 +299,11 @@ export function normalizeDesk(raw) {
     n.color = safeColor(n.color);
     if (typeof n.emoji !== 'string') n.emoji = '';
   });
+  // фон карты — dataURL картинки; ограничиваем размер, чтобы импорт
+  // не раздувал копию стола на мегабайты
+  d.map.bgImage = (typeof d.map.bgImage === 'string' && d.map.bgImage.startsWith('data:image/') && d.map.bgImage.length <= 900000)
+    ? d.map.bgImage
+    : '';
 
   // Генератор чисел: значения приходят из импорта и уходят в атрибуты формы,
   // поэтому приводим их к числам, а не храним как есть.
@@ -504,6 +525,12 @@ export function buildDeskContext(desk, { loreBudget = 6000, notesBudget, recentT
   if (enabled.quests !== false && d.quests.length) {
     const list = d.quests.map((q) => `- [${q.done ? 'x' : ' '}] ${q.title}${q.text ? `: ${q.text}` : ''}${d.synergy.questDates && q.due ? ` (срок: ${q.due})` : ''}`);
     parts.push(`[КВЕСТЫ]\n${list.join('\n')}`);
+  }
+
+  // Таблицы случайных событий
+  if (enabled.tables !== false && (d.tables || []).length) {
+    const lines = d.tables.map((t) => `- ${t.name} (${t.notation}): ${(t.rows || []).map((r) => `${r.from}–${r.to} ${r.text}`).join('; ')}`);
+    parts.push(`[ТАБЛИЦЫ СЛУЧАЙНЫХ СОБЫТИЙ — бросай roll_table по имени таблицы, результат — канон]\n${lines.join('\n')}`);
   }
 
   // Мир: время и погода
@@ -770,6 +797,20 @@ const SCHEMAS = {
       },
     },
   },
+  roll_table: {
+    type: 'function',
+    function: {
+      name: 'roll_table',
+      description: 'Бросить по таблице случайных событий автора (погода, случайные встречи, повороты сюжета). Результат — канон, не переигрывай его.',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: 'Название таблицы из списка в контексте' },
+        },
+        required: ['name'],
+      },
+    },
+  },
   add_lore: {
     type: 'function',
     function: {
@@ -982,6 +1023,7 @@ export function toolDefinitions(desk, { assistant = false, enabled = {} } = {}) 
   const perms = assistant ? { ...d.perms, ...(d.assistant.perms || {}) } : d.perms;
 
   if (on('dice')) tools.push(SCHEMAS.roll_dice, SCHEMAS.pick_random);
+  if (on('tables') && (d.tables || []).length) tools.push(SCHEMAS.roll_table);
   if (on('lore') && perms.lore !== 'manual') tools.push(SCHEMAS.add_lore);
   if (on('notes') && perms.notes !== 'manual') tools.push(SCHEMAS.add_note);
 
@@ -1488,6 +1530,49 @@ export function describeOp(op) {
   }
 }
 
+/**
+ * Разбор строк таблицы из редактора: «1-20|текст», «21–30: текст» или «5|текст».
+ * @returns {Array<{from:number,to:number,text:string}>}
+ */
+export function parseTableText(text) {
+  const rows = [];
+  for (const line of String(text || '').split('\n')) {
+    const m = line.match(/^\s*(\d+)\s*(?:[-\u2013\u2014]\s*(\d+))?\s*(?:\||:|\u2014|-)?\s*(.+?)\s*$/);
+    if (!m) continue;
+    const from = Number(m[1]);
+    const to = m[2] ? Number(m[2]) : from;
+    if (!Number.isFinite(from) || !Number.isFinite(to) || to < from) continue;
+    rows.push({ from, to, text: m[3].slice(0, 300) });
+    if (rows.length >= 100) break;
+  }
+  return rows.sort((a, b) => a.from - b.from);
+}
+
+/** Бросок по таблице случайных событий (инструмент roll_table). */
+export function rollTable(desk, args = {}) {
+  const d = desk;
+  const name = String(args?.name || args?.table || '').trim();
+  const table = (d.tables || []).find((t) => String(t.name).toLowerCase() === name.toLowerCase());
+  if (!table) return { ok: false, error: `Таблица «${name || '?'}» не найдена.` };
+  const roll = rollDice(table.notation || '1d100');
+  if (!roll.ok) return { ok: false, error: `У таблицы «${table.name}» битая формула (${table.notation}): ${roll.error}` };
+  const row = (table.rows || []).find((r) => roll.total >= r.from && roll.total <= r.to);
+  if (!d.rng || typeof d.rng !== 'object') d.rng = { log: [], last: null };
+  if (!Array.isArray(d.rng.log)) d.rng.log = [];
+  const detail = `${table.name}: ${roll.detail}` + (row ? ` → ${row.text}` : '');
+  d.rng.log.unshift({ id: uid(), ts: Date.now(), notation: roll.notation, detail, by: 'ИИ' });
+  d.rng.log = d.rng.log.slice(0, 50);
+  if (!row) {
+    return { ok: false, error: `Бросок ${roll.total} не попал ни в один диапазон таблицы «${table.name}».`, data: { total: roll.total } };
+  }
+  return {
+    ok: true,
+    summary: `Таблица «${table.name}»: ${roll.total} — ${row.text}`,
+    detail,
+    data: { table: table.name, total: roll.total, notation: roll.notation, result: row.text },
+  };
+}
+
 /** Выполняет вызов инструмента. Возвращает результат для модели. */
 export function runToolCall(desk, name, args) {
   const d = desk;
@@ -1517,6 +1602,7 @@ export function runToolCall(desk, name, args) {
 
 
 
+  if (name === 'roll_table') return rollTable(d, args);
   if (name === 'hide_entity' || name === 'reveal_entity') return applyOp(d, { kind: name, args: args || {} });
   if (name === 'lore_delete') return applyOp(d, { kind: 'lore_delete', args: args || {} });
   if (name === 'note_delete') return applyOp(d, { kind: 'note_delete', args: args || {} });

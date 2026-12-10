@@ -10,6 +10,7 @@ import {
   buildDeskContext, toolDefinitions, applyOp, snapshotArea, restoreArea,
   assistantEnabled, buildAssistantPayload, queuePending, runToolCall,
   parseCharacterCard, characterFromCard, safeParseArgs, opArea,
+  parseTableText, rollTable,
 } from '../js/desk.js';
 import {
   ASK_TOOL_NAME, askToolSchema, normalizeQuestions, askCardHtml, askSummaryHtml, askToolResult, collectAnswers,
@@ -842,6 +843,37 @@ console.log('\n== Опросник ==');
   const staleSummary = askSummaryHtml({ id: 'as3', questions: [{ question: '<b>Почему?</b>' }] }, escapeHtml);
   ok('итог без ответа экранирован', staleSummary.includes('&lt;b&gt;') && !staleSummary.includes('<b>Почему'));
   ok('пустой опросник итога не даёт', askSummaryHtml({ id: 'as4', questions: [] }, escapeHtml) === '');
+}
+
+console.log('\n== Таблицы случайных событий и фон карты ==');
+{
+  const rows = parseTableText('21-30|Облачно\n1-20: Ясно\nмусорная строка\n5|Точка\n40–50 — Ветер');
+  ok('строки таблицы разобраны', rows.length === 4, JSON.stringify(rows));
+  ok('строки отсортированы по началу', rows[0].from === 1 && rows[rows.length - 1].from === 40);
+  ok('одиночное число — диапазон из одного', rows.some((r) => r.from === 5 && r.to === 5 && r.text === 'Точка'));
+
+  const d = defaultDesk();
+  d.tables = [{ id: 't1', name: 'Погода', notation: '1d1', rows: [{ from: 1, to: 1, text: 'Штиль' }] }];
+  const rolled = rollTable(d, { name: 'погода' });
+  ok('бросок по таблице работает', rolled.ok && rolled.data.result === 'Штиль', JSON.stringify(rolled));
+  ok('бросок попал в журнал', d.rng.log.length === 1 && d.rng.log[0].detail.includes('Штиль'));
+  ok('неизвестная таблица — ошибка', rollTable(d, { name: 'Нет такой' }).ok === false);
+  ok('runToolCall знает roll_table', runToolCall(d, 'roll_table', { name: 'Погода' }).ok === true);
+  ok('инструмент roll_table доступен модели', toolDefinitions(d).some((x) => x.function.name === 'roll_table'));
+  ok('таблица в контексте', buildDeskContext(d).text.includes('ТАБЛИЦЫ СЛУЧАЙНЫХ СОБЫТИЙ') && buildDeskContext(d).text.includes('Штиль'));
+
+  d.tables = [{ id: 't2', name: 'Далёкая', notation: '1d1', rows: [{ from: 5, to: 10, text: 'Ветер' }] }];
+  ok('бросок мимо диапазонов — ошибка с итогом', rollTable(d, { name: 'Далёкая' }).ok === false);
+
+  const normTables = normalizeDesk({ tables: [{ id: 'x" bad', name: '  Погода ', notation: '1d100', rows: [{ from: '1', to: '20', text: 'Ясно' }, { from: 'x', to: 5, text: 'битая' }] }] });
+  ok('таблицы санитизируются', normTables.tables.length === 1 && normTables.tables[0].name === 'Погода' && normTables.tables[0].rows.length === 1 && /^[A-Za-z0-9_-]+$/.test(normTables.tables[0].id), JSON.stringify(normTables.tables));
+
+  const bgOk = normalizeDesk({ map: { nodes: [], bgImage: 'data:image/png;base64,iVBORw0KGgo=' } });
+  ok('валидный фон карты сохраняется', bgOk.map.bgImage.startsWith('data:image/png'), bgOk.map.bgImage.slice(0, 30));
+  const bgBad = normalizeDesk({ map: { nodes: [], bgImage: 'javascript:alert(1)' } });
+  ok('опасный фон карты отбрасывается', bgBad.map.bgImage === '');
+  const bgHuge = normalizeDesk({ map: { nodes: [], bgImage: 'data:image/png;base64,' + 'A'.repeat(900001) } });
+  ok('огромный фон карты отбрасывается', bgHuge.map.bgImage === '');
 }
 
 console.log(`\n──────────────────────────────\n  PASS: ${pass}   FAIL: ${fail}\n`);

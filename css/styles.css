@@ -2273,3 +2273,36 @@ html[data-bg-pattern="particles"] .bg-fx {
 .set-group-body .test-result { padding: 0 14px 10px; }
 .set-group-body .test-result:empty { border-top: 0; padding-bottom: 0; min-height: 0; }
 .set-group-body .about { padding: 2px 14px 12px; text-align: left; }
+/* ============================== свои диалоги ============================== */
+.ui-dialog-backdrop {
+  position: fixed; inset: 0; z-index: 120;
+  display: flex; align-items: flex-end; justify-content: center;
+  background: rgba(8, 10, 16, .55);
+  backdrop-filter: blur(3px);
+  animation: fade .18s ease both;
+}
+.ui-dialog {
+  width: 100%; max-width: 440px;
+  margin: 0 10px calc(10px + var(--safe-b, 0px));
+  background: var(--elev);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  padding: 18px;
+  box-shadow: var(--shadow);
+  animation: pop .25s cubic-bezier(.2, 1.2, .4, 1) both;
+}
+@media (min-width: 640px) {
+  .ui-dialog-backdrop { align-items: center; }
+  .ui-dialog { margin: 0; }
+}
+.ui-dialog-title { font-size: 15px; font-weight: 700; color: var(--text-strong); margin-bottom: 6px; }
+.ui-dialog-msg { font-size: 13.5px; color: var(--text-dim); line-height: 1.55; white-space: pre-wrap; }
+.ui-dialog-input {
+  width: 100%; margin-top: 12px; padding: 10px 12px;
+  border-radius: 11px; background: var(--inset);
+  border: 1px solid var(--line); color: var(--text);
+  font-size: 16px; font-family: inherit; outline: none;
+}
+.ui-dialog-input:focus { border-color: var(--accent); }
+.ui-dialog-btns { display: flex; gap: 8px; margin-top: 16px; }
+.ui-dialog-btns .btn { flex: 1; }
