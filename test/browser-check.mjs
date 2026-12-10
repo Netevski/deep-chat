@@ -224,6 +224,11 @@ async function main() {
   check('композер на месте', await evaluate("!!document.querySelector('#btnSend') && !!document.querySelector('#btnThink')"));
   check('тема по умолчанию — тёмная', (await evaluate('document.documentElement.dataset.theme')) === 'dark');
   check('настройки открылись без ключа', await evaluate("document.getElementById('settings').hidden === false"));
+  check('настройки разбиты на категории', await evaluate("document.querySelectorAll('.set-group').length === 6"));
+  check('заголовки категорий как в системных настройках', await evaluate("(document.querySelector('.set-group-title')?.textContent || '').includes('Подключение')"));
+  check('чипсов навигации больше нет', await evaluate("!document.querySelector('.set-nav')"));
+  check('тумблеры интерфейса чата отдельно от стола', await evaluate("!!document.querySelector('#uiTogglesChat [data-ui]') && !!document.querySelector('#uiToggles [data-ui]')"));
+  check('тумблер авто-конспекта на месте', await evaluate("!!document.getElementById('skAutoSummary')"));
 
   console.log('\n== Стол на пустом профиле (баг с пустыми плитками) ==');
   await evaluate("document.getElementById('settings').hidden = true");
@@ -900,7 +905,7 @@ async function main() {
       if (window.__askN === 1) {
         payload = chunk({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_ask', type: 'function', function: { name: 'ask_user', arguments: JSON.stringify({ intro: 'Уточню сцену', questions: [
           { question: 'Куда идёт герой?', options: ['в лес', 'в город'] },
-          { question: 'Каким тоном?', options: ['мрачно', 'тепло'] },
+          { question: 'Каким тоном?', multiple: true, maxSelections: 2, options: ['мрачно', 'тепло', 'нейтрально'] },
         ] }) } }] } }] })
           + chunk({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] });
       } else {
@@ -927,23 +932,75 @@ async function main() {
   await sleep(1000);
   check('карточка опросника появилась', await evaluate("!!document.querySelector('.ask-card.live')"));
   check('в карточке два вопроса', await evaluate("document.querySelectorAll('.ask-card .ask-q').length === 2"));
-  check('варианты ответа отрисованы', await evaluate("document.querySelectorAll('.ask-card .ask-opt').length === 4"));
-  await shot('ask-card.png');
+  check('варианты ответа отрисованы', await evaluate("document.querySelectorAll('.ask-card .ask-opt').length === 5"));
+  check('кнопка отправки сначала выключена', await evaluate("document.querySelector('[data-ask-send]').disabled === true"));
+  check('бейдж множественного выбора виден', (await evaluate("document.querySelectorAll('.ask-card .ask-q')[1].querySelector('.ask-kind')?.textContent || ''")).includes('можно несколько'));
   await evaluate("document.querySelectorAll('.ask-card .ask-q')[0].querySelector('.ask-opt').click()");
   await sleep(150);
-  check('вариант выбран', (await evaluate("document.querySelector('.ask-card .ask-opt[aria-pressed=\"true\"]')?.textContent")) === 'в лес');
+  check('вариант выбран', (await evaluate("document.querySelector('.ask-card .ask-opt[aria-pressed=\"true\"]')?.textContent.trim()")) === 'в лес');
+  check('вкладка первого вопроса отмечена сделанной', await evaluate("document.querySelector('[data-ask-tab=\"0\"]').classList.contains('done')"));
+  check('второй вопрос скрыт до перехода', await evaluate("document.querySelectorAll('.ask-card .ask-q')[1].hidden === true"));
+  await evaluate("document.querySelector('[data-ask-next]').click()");
+  await sleep(300);
+  check('по кнопке Далее показан второй вопрос', await evaluate("document.querySelectorAll('.ask-card .ask-q')[1].hidden === false && document.querySelectorAll('.ask-card .ask-q')[0].hidden === true"));
+  check('подпись шага обновилась', (await evaluate("document.querySelector('[data-ask-step-label]').textContent")).includes('Вопрос 2 из 2'));
+  check('кнопка назад активна на втором шаге', await evaluate("document.querySelector('[data-ask-back]').disabled === false"));
+  await evaluate("document.querySelector('[data-ask-tab=\"0\"]').click()");
+  await sleep(250);
+  check('переключение обратно по вкладке', await evaluate("document.querySelectorAll('.ask-card .ask-q')[0].hidden === false"));
+  await evaluate("document.querySelector('[data-ask-back]').click()");
+  await sleep(150);
+  check('кнопка назад на первом шаге выключена', await evaluate("document.querySelector('[data-ask-back]').disabled === true"));
+  await evaluate("document.querySelector('[data-ask-tab=\"1\"]').click()");
+  await sleep(250);
+  // множественный выбор: два варианта подряд можно отметить
+  await evaluate(`(() => {
+    const opts = document.querySelectorAll('.ask-card .ask-q')[1].querySelectorAll('.ask-opt');
+    opts[0].click(); opts[1].click();
+    return true;
+  })()`);
+  await sleep(150);
+  check('несколько вариантов выбрано сразу', await evaluate("[...document.querySelectorAll('.ask-card .ask-q')[1].querySelectorAll('.ask-opt')].filter((b) => b.getAttribute('aria-pressed') === 'true').length === 2"));
+  check('счётчик выбранного обновился', (await evaluate("document.querySelector('[data-ask-count=\"1\"]')?.textContent || ''")).includes('Выбрано: 2'));
+  // третий вариант сверх лимита maxSelections=2 не выбирается
+  await evaluate("document.querySelectorAll('.ask-card .ask-q')[1].querySelectorAll('.ask-opt')[2].click()");
+  await sleep(150);
+  check('лимит множественного выбора соблюдается', await evaluate("[...document.querySelectorAll('.ask-card .ask-q')[1].querySelectorAll('.ask-opt')].filter((b) => b.getAttribute('aria-pressed') === 'true').length === 2"));
+  check('кнопка отправки включилась после выбора', await evaluate("document.querySelector('[data-ask-send]').disabled === false && document.querySelector('[data-ask-send]').classList.contains('ready')"));
+  check('обе вкладки отмечены сделанными', await evaluate("document.querySelectorAll('.ask-tab.done').length === 2"));
+  await shot('ask-card.png');
   await evaluate("document.querySelector('.ask-card [data-ask-send]').click()");
-  await sleep(1200);
+  await sleep(1500);
   check('ответ ушёл модели как результат инструмента', await evaluate("(window.__askToolContent || '').includes('в лес')"), await evaluate("window.__askToolContent || ''"));
+  check('все выбранные варианты дошли до модели', await evaluate("(window.__askToolContent || '').includes('мрачно') && (window.__askToolContent || '').includes('тепло')"), await evaluate("window.__askToolContent || ''"));
   check('генерация продолжилась после ответа', (await evaluate("[...document.querySelectorAll('.ai-body')].pop()?.innerText || ''")).includes('Принято'));
-  check('карточка осталась с выбранным ответом', await evaluate("!!document.querySelector('.ask-card .ask-answer')"));
+  check('карточка свернулась в одну строку итога', await evaluate("!!document.querySelector('.ask-summary')"));
+  check('большой карточки в теле сообщения больше нет', await evaluate("!document.querySelector('.ai-body .ask-card')"));
+  check('итог стоит в начале сообщения', await evaluate(`(() => {
+    const s = document.querySelector('.ask-summary');
+    const b = s?.closest('.msg')?.querySelector('.ai-body');
+    return !!(s && b && (s.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING));
+  })()`));
+  check('текст итога содержит ответы', await evaluate(`(() => { const t = document.querySelector('.ask-summary-text')?.textContent || ''; return t.includes('в лес') && t.includes('мрачно'); })()`), await evaluate("document.querySelector('.ask-summary-text')?.textContent || ''"));
+  await shot('ask-summary.png');
+  await evaluate("document.querySelector('[data-ask-toggle]').click()");
+  await sleep(350);
+  check('итог разворачивается в полную карточку', await evaluate("!!document.querySelector('.ask-summary-detail .ask-answer')"));
+  check('выбранные варианты подсвечены после разворота', await evaluate("document.querySelectorAll('.ask-summary-detail .ask-opt.picked').length >= 3"));
+  check('кнопка итога показывает развёрнутость', await evaluate("document.querySelector('[data-ask-toggle]').getAttribute('aria-expanded') === 'true'"));
+  await evaluate("document.querySelector('[data-ask-toggle]').click()");
+  await sleep(200);
+  check('итог сворачивается обратно', await evaluate("document.querySelector('.ask-summary-detail').hidden === true"));
 
   await call('Page.reload');
   await waitReady();
   await sleep(1000);
   check('после перезагрузки вызов на месте', await evaluate("!!document.querySelector('.tool-ev')"));
   check('после перезагрузки анимация не повторяется', await evaluate("!document.querySelector('.tool-ev.anim-dice')"));
-  check('опросник пережил перезагрузку с ответом', await evaluate("!!document.querySelector('.ask-card .ask-answer')"));
+  check('опросник пережил перезагрузку одной строкой', await evaluate("!!document.querySelector('.ask-summary')"));
+  await evaluate("document.querySelector('[data-ask-toggle]')?.click()");
+  await sleep(300);
+  check('множественный выбор виден после разворота', await evaluate("document.querySelectorAll('.ask-summary-detail .ask-opt.picked').length >= 3"));
 
   console.log('\n== Плавный вывод ==');
   await evaluate("document.getElementById('btnModel').click()");
@@ -1730,6 +1787,62 @@ async function main() {
   await evaluate("window.__dcRefresh()");
   await sleep(300);
   check('скелетоны исчезают после рендера', (await evaluate("document.querySelectorAll('.skel-msg').length")) === 0);
+
+  console.log('\n== Виртуализация длинных чатов ==');
+  await evaluate(`(() => {
+    const c = window.__dcState().chat;
+    window.__virtBackup = c.messages;
+    c.messages = Array.from({ length: 200 }, (_, i) => ({
+      id: 'virt' + (i + 1),
+      role: i % 2 ? 'assistant' : 'user',
+      content: i % 2 ? 'Ответ номер ' + (i + 1) + ' с текстом для прокрутки и чтения.' : 'Вопрос ' + (i + 1),
+      ts: Date.now() + i,
+    }));
+    c.scrollAnchorId = undefined;
+    window.__dcRefresh();
+    return true;
+  })()`);
+  await sleep(600);
+  const virtCount1 = await evaluate("document.querySelectorAll('.messages .msg').length");
+  check('большой чат рендерит только окно снизу', virtCount1 <= 85, String(virtCount1));
+  check('есть кнопка догрузки ранних сообщений', await evaluate("!!document.getElementById('btnLoadEarlier')"));
+  await evaluate("document.getElementById('btnLoadEarlier').click()");
+  await sleep(600);
+  const virtCount2 = await evaluate("document.querySelectorAll('.messages .msg').length");
+  check('окно расширилось вверх на пакет', virtCount2 === 140, String(virtCount2));
+  check('первое сообщение окна — из догруженной пачки', await evaluate("document.querySelector('.messages .msg')?.dataset.id") === 'virt61');
+  check('ранее видимое сообщение осталось в окне', await evaluate("!!document.querySelector('[data-id=\"virt121\"]')"));
+  await evaluate("document.getElementById('btnNav').click()");
+  await sleep(400);
+  check('лента сообщений содержит ранние записи', await evaluate("!!document.querySelector('[data-goto=\"virt5\"]')"));
+  await evaluate("document.querySelector('[data-goto=\"virt5\"]').click()");
+  await sleep(800);
+  const virtCount3 = await evaluate("document.querySelectorAll('.messages .msg').length");
+  check('переход в начало рендерит ограниченное окно', virtCount3 <= 180 && virtCount3 > 100, String(virtCount3));
+  check('целевое сообщение отрисовано', await evaluate("!!document.querySelector('[data-id=\"virt5\"]')"));
+  check('появилась кнопка поздних сообщений', await evaluate("!!document.getElementById('btnLoadLater')"));
+  const firstVisNow = `(() => {
+    const sc = document.getElementById('scroller');
+    const top = sc.getBoundingClientRect().top + 4;
+    for (const n of document.querySelectorAll('.messages .msg')) {
+      if (n.getBoundingClientRect().bottom > top) return n.dataset.id;
+    }
+    return null;
+  })()`;
+  const visBefore = await evaluate(firstVisNow);
+  await evaluate("window.__dcRefresh()");
+  await sleep(600);
+  const visAfter = await evaluate(firstVisNow);
+  const visNum = (id) => (id && id.startsWith('virt') ? Number(id.slice(4)) : NaN);
+  check('renderAll сохраняет позицию чтения', Math.abs(visNum(visBefore) - visNum(visAfter)) <= 2, visBefore + ' -> ' + visAfter);
+  await evaluate(`(() => {
+    const c = window.__dcState().chat;
+    c.messages = window.__virtBackup || [];
+    c.scrollAnchorId = undefined;
+    window.__dcRefresh();
+    return true;
+  })()`);
+  await sleep(400);
 
   console.log('\n== Визуальные улучшения ==');
   await evaluate("document.getElementById('btnSettings').click()");

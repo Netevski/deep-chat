@@ -10,8 +10,12 @@
 
 export const ASK_TOOL_NAME = 'ask_user';
 
-/** Максимумы, чтобы модель не превратила уточнение в допрос. */
-export const ASK_LIMITS = { questions: 5, options: 8, optionLength: 160, questionLength: 400 };
+/**
+ * Только страховочные капы от битых/бешеных аргументов модели —
+ * не UX-лимиты: модель может задавать сколько нужно вопросов,
+ * а пользователь — выбирать сколько угодно вариантов.
+ */
+export const ASK_LIMITS = { questions: 20, options: 12, optionLength: 160, questionLength: 400 };
 
 /** JSON-схема инструмента для Chat Completions. */
 export function askToolSchema() {
@@ -25,7 +29,12 @@ export function askToolSchema() {
         + 'судьба персонажа, тон сцены, объём, жанр, ограничения. '
         + 'Не спрашивай о том, что уже есть в переписке или в столе. '
         + 'Давай 2–5 коротких вариантов ответа; свободный ответ пользователь может ввести всегда. '
-        + 'Не задавай больше 3 вопросов за раз и не используй этот инструмент для болтовни.',
+        + 'Если у вопроса несколько уместных ответов сразу (черты характера, теги, особенности, '
+        + 'что должно обязательно случиться), ставь multiple: true — пользователь сможет выбрать '
+        + 'несколько вариантов; через maxSelections можно ограничить максимум, '
+        + 'по умолчанию такого ограничения нет — можно выбрать все подходящие. '
+        + 'Задавай столько вопросов, сколько нужно для верного решения; '
+        + 'не превращай уточнение в допрос и не спрашивай о необязательном.',
       parameters: {
         type: 'object',
         properties: {
@@ -35,7 +44,7 @@ export function askToolSchema() {
           },
           questions: {
             type: 'array',
-            description: 'Вопросы пользователю, 1–3 штуки.',
+            description: 'Вопросы пользователю — столько, сколько нужно для решения.',
             minItems: 1,
             maxItems: ASK_LIMITS.questions,
             items: {
@@ -48,7 +57,8 @@ export function askToolSchema() {
                   items: { type: 'string' },
                   maxItems: ASK_LIMITS.options,
                 },
-                multiple: { type: 'boolean', description: 'Можно выбрать несколько вариантов.' },
+                multiple: { type: 'boolean', description: 'Можно выбрать несколько вариантов ответа (по умолчанию — только один).' },
+                maxSelections: { type: 'integer', minimum: 2, description: 'Максимум выбранных вариантов при multiple: true. Не указывай, если можно выбрать сколько угодно — по умолчанию ограничения нет.' },
                 free: { type: 'boolean', description: 'Разрешить свой вариант ответа (по умолчанию разрешён, если нет options).' },
               },
               required: ['question'],
@@ -93,10 +103,21 @@ export function normalizeQuestions(raw) {
       if (options.length >= ASK_LIMITS.options) break;
     }
 
+    const multiple = (source.multiple === true || source.multi === true) && options.length > 1;
+    // Лимит выбора имеет смысл только при multiple: приводим к 2..options.length
+    let maxSelections = null;
+    if (multiple) {
+      const rawMax = Number(source.maxSelections ?? source.max ?? source.limitSelections);
+      if (Number.isFinite(rawMax) && rawMax >= 2) {
+        maxSelections = Math.min(options.length, Math.floor(rawMax));
+      }
+    }
+
     questions.push({
       question,
       options,
-      multiple: source.multiple === true || source.multi === true,
+      multiple,
+      maxSelections,
       // без вариантов свободный ответ обязателен, иначе вопрос не на что ответить
       free: source.free !== false || !options.length,
     });
@@ -113,8 +134,8 @@ export function askSignature(ask, live) {
     id: ask.id,
     live: !!live,
     skipped: !!ask.skipped,
-    answers: (ask.answers || []).map((a) => [a.q, a.a]),
-    questions: (ask.questions || []).map((q) => [q.question, q.options, q.multiple, q.free]),
+    answers: (ask.answers || []).map((a) => [a.q, a.a, a.picks || a.selected || null]),
+    questions: (ask.questions || []).map((q) => [q.question, q.options, q.multiple, q.maxSelections ?? null, q.free]),
   });
 }
 
@@ -124,53 +145,169 @@ export function askSignature(ask, live) {
  * @param {(s:string)=>string} esc экранирование (escapeHtml из markdown.js)
  * @param {{live?:boolean}} opts live — ждём ответ прямо сейчас
  */
+const CHECK_SVG = '<svg class="ask-check" viewBox="0 0 12 10" fill="none" aria-hidden="true"><path d="M1 5.2 4.2 8.2 11 1.6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const SEND_ARROW = '<svg class="ask-send-arrow" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12h13M13 6l6 6-6 6" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
 export function askCardHtml(ask, esc, { live = false } = {}) {
   if (!ask || !Array.isArray(ask.questions) || !ask.questions.length) return '';
   const e = typeof esc === 'function' ? esc : (s) => String(s ?? '');
   const answered = Array.isArray(ask.answers) && ask.answers.length > 0;
   const skipped = ask.skipped === true;
   const open = live && !answered && !skipped;
+  const total = ask.questions.length;
 
-  const head = '<div class="ask-head"><span class="ask-ico">❓</span>'
+  const status = open
+    ? '<span class="ask-status live"><i class="ask-dot-live" aria-hidden="true"></i>ждёт ответ</span>'
+    : skipped
+      ? '<span class="ask-status skipped">пропущено</span>'
+      : answered
+        ? '<span class="ask-status done">✓ ответ получен</span>'
+        : '<span class="ask-status">без ответа</span>';
+
+  const subtitle = open
+    ? '<span class="ask-subtitle" data-ask-step-label>Вопрос 1 из ' + total + '</span>'
+    : '<span class="ask-subtitle">' + total + ' ' + (total === 1 ? 'вопрос' : total < 5 ? 'вопроса' : 'вопросов') + '</span>';
+  const head = '<div class="ask-head">'
+    + '<span class="ask-ico" aria-hidden="true">' + (answered ? '✓' : skipped ? '–' : '❓') + '</span>'
+    + '<span class="ask-head-main">'
     + '<span class="ask-title">' + (open ? 'Нужно уточнение' : (skipped ? 'Вопросы пропущены' : 'Уточняющие вопросы')) + '</span>'
+    + subtitle
+    + '</span>'
+    + status
     + '</div>';
+
+  // Живая карточка — пошаговая, как у ИИ-агентов: вкладки вопросов сверху,
+  // виден один вопрос, переключаться можно в любую сторону.
+  const steps = open
+    ? '<div class="ask-steps" role="tablist" aria-label="Вопросы">'
+      + ask.questions.map((q, qi) => (
+        '<button type="button" class="ask-tab' + (qi === 0 ? ' current' : '') + '" data-ask-tab="' + qi + '"'
+        + ' role="tab" aria-selected="' + (qi === 0 ? 'true' : 'false') + '"'
+        + ' aria-label="Вопрос ' + (qi + 1) + ': ' + e(q.question) + '">'
+        + '<span class="ask-tab-num">' + (qi + 1) + '</span>'
+        + '<span class="ask-tab-check" aria-hidden="true">' + CHECK_SVG + '</span>'
+        + '</button>'
+      )).join('')
+      + '</div>'
+    : '';
+
+  const progressPct = answered ? 100 : 0;
+  const progress = open
+    ? ''
+    : '<div class="ask-progress" aria-hidden="true"><i data-ask-progress style="width:' + progressPct + '%"></i></div>';
 
   const intro = ask.intro ? '<div class="ask-intro">' + e(ask.intro) + '</div>' : '';
 
   const body = ask.questions.map((q, qi) => {
-    const answer = answered ? (ask.answers.find((a) => a.q === q.question)?.a || '') : '';
-    const options = (q.options || []).map((opt, oi) => (
-      '<button type="button" class="ask-opt"'
-      + ' data-ask-opt="' + qi + ':' + oi + '"'
-      + ' data-ask-q="' + qi + '" aria-pressed="false"'
-      + (open ? '' : ' disabled') + '>' + e(opt) + '</button>'
-    )).join('');
+    const found = answered ? ask.answers.find((a) => a.q === q.question) : null;
+    const answer = found?.a || '';
+    // Отмеченные варианты: из picks (новый формат) или из строки ответа (старые)
+    const picked = new Set(
+      Array.isArray(found?.picks) ? found.picks
+        : Array.isArray(found?.selected) ? found.selected
+          : answer ? answer.split(', ').map((s) => s.trim()).filter(Boolean)
+            : [],
+    );
+
+    const kind = q.multiple
+      ? '<span class="ask-kind multi">можно несколько' + (q.maxSelections ? ' · до ' + q.maxSelections : '') + '</span>'
+      : (q.options || []).length ? '<span class="ask-kind single">один ответ</span>' : '';
+
+    const options = (q.options || []).map((opt, oi) => {
+      const isPicked = picked.has(opt);
+      const mark = q.multiple
+        ? '<span class="ask-mark" aria-hidden="true">' + CHECK_SVG + '</span>'
+        : '<span class="ask-mark" aria-hidden="true"><i class="ask-dot-radio"></i></span>';
+      return '<button type="button" class="ask-opt' + (isPicked ? ' picked' : '') + '" style="--oi:' + oi + '"'
+        + ' data-ask-opt="' + qi + ':' + oi + '"'
+        + ' data-ask-q="' + qi + '" aria-pressed="' + (isPicked ? 'true' : 'false') + '"'
+        + (open ? '' : ' disabled') + '>' + mark + '<span class="ask-opt-label">' + e(opt) + '</span></button>';
+    }).join('');
 
     const freeInput = q.free || !(q.options || []).length
-      ? '<input class="ask-free" data-ask-free="' + qi + '" type="text" autocomplete="off" spellcheck="false"'
-        + ' maxlength="500" placeholder="' + (answered ? e(answer) || 'Свой ответ' : 'Свой ответ — необязательно') + '"'
-        + (open ? '' : ' disabled') + ' value="">'
+      ? '<label class="ask-free-wrap"><span class="ask-free-ico" aria-hidden="true">✎</span>'
+        + '<input class="ask-free" data-ask-free="' + qi + '" type="text" autocomplete="off" spellcheck="false"'
+        + ' maxlength="500" placeholder="' + (answered ? 'Свой вариант' : 'Свой ответ — необязательно') + '"'
+        + (open ? '' : ' disabled') + ' value=""></label>'
       : '';
 
-    return '<li class="ask-q">'
-      + '<div class="ask-text">' + e(q.question) + '</div>'
-      + (options ? '<div class="ask-opts' + (q.multiple ? ' multi' : '') + '">' + options + '</div>' : '')
+    const count = q.multiple
+      ? '<div class="ask-count" data-ask-count="' + qi + '" aria-live="polite">'
+        + 'Выбрано: ' + picked.size + (q.maxSelections ? ' из ' + q.maxSelections : '') + '</div>'
+      : '';
+
+    const answerBlock = answered && answer
+      ? '<div class="ask-answer">' + CHECK_SVG
+        + '<span class="ask-answer-main"><span class="ask-answer-label">Ваш ответ</span>'
+        + '<span class="ask-answer-text">' + e(answer) + '</span></span></div>'
+      : '';
+
+    const qid = 'ask-q-' + e(ask.id) + '-' + qi;
+    return '<li class="ask-q" style="--qi:' + qi + '"' + (open && qi > 0 ? ' hidden' : '') + '>'
+      + '<div class="ask-q-head"><span class="ask-num" aria-hidden="true">' + String(qi + 1).padStart(2, '0') + '</span>'
+      + '<span class="ask-text" id="' + qid + '">' + e(q.question) + '</span>' + kind + '</div>'
+      + (options ? '<div class="ask-opts' + (q.multiple ? ' multi' : '') + '" role="group" aria-labelledby="' + qid + '"'
+        + (q.maxSelections ? ' data-max="' + q.maxSelections + '"' : '') + '>' + options + '</div>' : '')
       + freeInput
-      + (answered && answer ? '<div class="ask-answer">' + e(answer) + '</div>' : '')
+      + count
+      + answerBlock
       + '</li>';
   }).join('');
 
   const actions = open
     ? '<div class="ask-actions">'
-      + '<button type="button" class="btn primary" data-ask-send="' + e(ask.id) + '">Ответить</button>'
-      + '<button type="button" class="btn" data-ask-skip="' + e(ask.id) + '">Пропустить</button>'
+      + '<span class="ask-hint" data-ask-hint>Выберите вариант или напишите свой ответ</span>'
+      + '<button type="button" class="btn ask-back" data-ask-back disabled><span aria-hidden="true">←</span><span>Назад</span></button>'
+      + '<button type="button" class="btn ask-skip" data-ask-skip="' + e(ask.id) + '">Пропустить</button>'
+      + '<button type="button" class="btn ask-next" data-ask-next><span>Далее</span><span aria-hidden="true">→</span></button>'
+      + '<button type="button" class="btn primary ask-send" data-ask-send="' + e(ask.id) + '" disabled>'
+      + '<span>Отправить ответ</span>' + SEND_ARROW + '</button>'
       + '</div>'
     : (!answered && !skipped
       ? '<div class="ask-note">Вопрос остался без ответа: ответьте в новом сообщении или попросите модель спросить снова.</div>'
       : '');
 
-  return '<div class="ask-card' + (open ? ' live' : '') + '" data-ask="' + e(ask.id) + '">'
-    + head + intro + '<ol class="ask-list">' + body + '</ol>' + actions + '</div>';
+  const stateCls = open ? ' live' : answered ? ' done' : skipped ? ' skipped' : '';
+  return '<div class="ask-card' + stateCls + '" data-ask="' + e(ask.id) + '"' + (open ? ' data-ask-idx="0"' : '') + '">'
+    + head + steps + progress + intro + '<ol class="ask-list">' + body + '</ol>' + actions + '</div>';
+}
+
+const CHEVRON_SVG = '<svg class="ask-chev-svg" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m6 9 6 6 6-6" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+/**
+ * Компактный итог после ответа: одна строка в начале сообщения вместо
+ * большой карточки. Полная карточка подгружается по клику в detail.
+ * @param {{id:string,questions:Array,answers?:Array,skipped?:boolean}} ask
+ * @param {(s:string)=>string} esc
+ */
+export function askSummaryHtml(ask, esc) {
+  if (!ask || !Array.isArray(ask.questions) || !ask.questions.length) return '';
+  const e = typeof esc === 'function' ? esc : (s) => String(s ?? '');
+  const answered = Array.isArray(ask.answers) && ask.answers.length > 0;
+  const skipped = ask.skipped === true;
+
+  const parts = ask.questions
+    .map((q) => ask.answers?.find((a) => a.q === q.question)?.a || '')
+    .filter(Boolean);
+  const text = skipped
+    ? 'пропущено'
+    : parts.length
+      ? parts.join(' · ')
+      : ask.questions.map((q) => q.question).join(' · ');
+  const label = skipped ? 'Уточнение' : answered ? 'Уточнение' : 'Без ответа';
+  const icon = answered ? '✓' : skipped ? '–' : '?';
+
+  return '<div class="ask-summary' + (skipped ? ' skipped' : '') + '" data-ask-summary="' + e(ask.id) + '">'
+    + '<button type="button" class="ask-summary-btn" data-ask-toggle="' + e(ask.id) + '" aria-expanded="false">'
+    + '<span class="ask-summary-ico" aria-hidden="true">' + icon + '</span>'
+    + '<span class="ask-summary-main">'
+    + '<span class="ask-summary-label">' + label + '</span>'
+    + '<span class="ask-summary-text" title="' + e(text) + '">' + e(text) + '</span>'
+    + '</span>'
+    + '<span class="ask-summary-chev" aria-hidden="true">' + CHEVRON_SVG + '</span>'
+    + '</button>'
+    + '<div class="ask-summary-detail" hidden></div>'
+    + '</div>';
 }
 
 /**
@@ -187,7 +324,12 @@ export function askToolResult(payload) {
     };
   }
   const clean = answers
-    .map((a) => ({ question: String(a?.q || ''), answer: String(a?.a || '') }))
+    .map((a) => ({
+      question: String(a?.q || ''),
+      answer: String(a?.a || ''),
+      // выбранные варианты отдельно от строки: модели так удобнее
+      ...(Array.isArray(a?.picks) && a.picks.length ? { selected: a.picks.map(String) } : {}),
+    }))
     .filter((a) => a.question && a.answer);
   if (!clean.length) return { ok: false, error: 'Пользователь не ответил ни на один вопрос.' };
   return { ok: true, answers: clean };
@@ -208,7 +350,12 @@ export function collectAnswers(questions, rows) {
     const free = String(row.free || '').trim();
     if (free) parts.push(free);
     if (!parts.length) return;
-    out.push({ q: q.question, a: parts.join(', ').slice(0, 600) });
+    out.push({
+      q: q.question,
+      a: parts.join(', ').slice(0, 600),
+      ...(picked.length ? { picks: [...picked] } : {}),
+      ...(free ? { free } : {}),
+    });
   });
   return out;
 }

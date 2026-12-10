@@ -16,16 +16,19 @@ import {
   parseCharacterCard, characterFromCard,
 } from './desk.js';
 import {
-  ASK_TOOL_NAME, askToolSchema, normalizeQuestions, askCardHtml, askSignature,
+  ASK_TOOL_NAME, askToolSchema, normalizeQuestions, askCardHtml, askSummaryHtml, askSignature,
   askToolResult, collectAnswers,
 } from './ask.js';
 
 /* ------------------------------- helpers ------------------------------- */
-const APP_VERSION = '1.26.1';
+const APP_VERSION = '1.27.1';
 const BOOT_TS = Date.now();
 const dicePlayed = new Map();
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+/** Экранирование для подстановки id в селекторы: битый id не должен ронять querySelector */
+const cssEsc = (s) => (window.CSS?.escape ? CSS.escape(String(s)) : String(s).replace(/["\\[\]]/g, '\\$&'));
+const byDataId = (root, id) => root.querySelector(`[data-id="${cssEsc(id)}"]`);
 
 const el = {
   scroller: $('#scroller'),
@@ -274,7 +277,7 @@ function applyReading() {
   root.classList.toggle('bubble-cards', ui.bubbleStyle === 'cards');
   root.classList.toggle('bubble-minimal', ui.bubbleStyle === 'minimal');
   root.classList.toggle('book-mode', ui.bookMode === true);
-  root.dataset.bgIntensity = ui.bgIntensity || 'normal';
+  root.dataset.bgIntensity = ui.bgIntensity || 'low';
   const exitBook = document.getElementById('btnExitBook');
   if (exitBook) exitBook.hidden = ui.bookMode !== true;
   root.dataset.bgPattern = ui.bgPattern || 'waves';
@@ -343,7 +346,7 @@ function applyGenrePreset(name) {
   if (!p) return;
   settings = {
     ...settings, theme: p.theme, accent: p.accent, font: p.font,
-    ui: { ...settings.ui, bgPattern: p.pattern, bgIntensity: p.intensity || settings.ui?.bgIntensity || 'normal' },
+    ui: { ...settings.ui, bgPattern: p.pattern, bgIntensity: p.intensity || settings.ui?.bgIntensity || 'low' },
   };
   saveSettings(settings);
   applyTheme(p.theme);
@@ -452,19 +455,88 @@ function noteDoneMessage(m) {
 const VIRTUAL_MIN = 120;
 const VIRTUAL_WINDOW = 80;
 const VIRTUAL_BATCH = 60;
+const VIEW_MAX = 180; // верхняя граница числа DOM-узлов окна (и вверх, и вниз)
 let viewAnchorId = null;      // id первого сообщения в окне (null — нижнее окно)
+let viewAnchorIdx = 0;        // индекс якоря: запасной вариант, если сообщение удалили
 let viewChatId = null;
 let viewLastId = null;        // id последнего сообщения при прошлом рендере
-let viewPendingAnchor = null; // якорь от openChat (до первого рендера)
+let viewPendingAnchor = null; // якорь от openChat/boot (до первого рендера)
 let loadObs = null;
+let windowShifting = false;   // сдвиг окна вверх/вниз уже выполняется
+
+function lastAssistantId(msgs) {
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    if (msgs[i].role === 'assistant') return msgs[i].id;
+  }
+  return null;
+}
 
 function viewStartIndex(msgs) {
   if (!msgs || msgs.length <= VIRTUAL_MIN) return 0;
-  const last = msgs[msgs.length - 1];
-  if (last && (last.id !== viewLastId || last.pending)) viewAnchorId = null;
-  if (!viewAnchorId) return Math.max(0, msgs.length - VIRTUAL_WINDOW);
-  const i = msgs.findIndex((m) => m.id === viewAnchorId);
-  return i >= 0 ? i : Math.max(0, msgs.length - VIRTUAL_WINDOW);
+  // Окно НЕ сбрасываем при новом последнем сообщении: суффиксное окно
+  // само подхватит хвост, а чтение вверх не должно терять позицию.
+  // Явный сброс в нижнее окно делают отправка сообщения и смена чата.
+  if (!viewAnchorId) {
+    viewAnchorIdx = Math.max(0, msgs.length - VIRTUAL_WINDOW);
+    return viewAnchorIdx;
+  }
+  let i = msgs.findIndex((m) => m.id === viewAnchorId);
+  if (i < 0) {
+    // якорное сообщение удалили — ближайший выживший индекс
+    i = Math.min(Math.max(0, viewAnchorIdx), Math.max(0, msgs.length - VIRTUAL_WINDOW));
+    viewAnchorId = msgs[i]?.id || null;
+  }
+  viewAnchorIdx = i;
+  return i;
+}
+
+/** Явный переход к нижнему окну (своё сообщение отправлено). */
+function resetViewToBottom(msgs) {
+  viewAnchorId = null;
+  viewAnchorIdx = msgs ? Math.max(0, msgs.length - VIRTUAL_WINDOW) : 0;
+  viewLastId = msgs?.length ? msgs[msgs.length - 1].id : null;
+}
+
+/** Чистка якорей после удаления/отката сообщений. */
+function scrubAnchors(chat) {
+  if (!chat || !Array.isArray(chat.messages)) return;
+  if (chat.scrollAnchorId && !chat.messages.some((m) => m.id === chat.scrollAnchorId)) {
+    chat.scrollAnchorId = undefined;
+  }
+  if (viewAnchorId && currentChat() === chat && !chat.messages.some((m) => m.id === viewAnchorId)) {
+    const i = Math.min(Math.max(0, viewAnchorIdx), Math.max(0, chat.messages.length - 1));
+    viewAnchorId = chat.messages[i]?.id || null;
+    viewAnchorIdx = i;
+  }
+}
+
+/** Окно восстановления позиции для чата: якорь − 40 сообщений контекста. */
+function pendingAnchorFor(chat) {
+  if (!chat || !Array.isArray(chat.messages) || chat.messages.length <= VIRTUAL_MIN || !chat.scrollAnchorId) return null;
+  const ai = chat.messages.findIndex((m) => m.id === chat.scrollAnchorId);
+  return ai >= 0 ? chat.messages[Math.max(0, ai - 40)].id : null;
+}
+
+/**
+ * Повторные замеры после кадров: content-visibility уточняет высоты
+ * пропущенных элементов постепенно, один замер врёт на сотни пикселей.
+ * Корректируем, пока узел не встанет на место (или пользователь не
+ * проскроллит сам — тогда не мешаем).
+ */
+function stabilizeScroll(node, chat, relTop) {
+  const sc = el.scroller;
+  let expected = sc.scrollTop;
+  let tries = 0;
+  const step = () => {
+    if (!node.isConnected || currentChat() !== chat) return;
+    if (Math.abs(sc.scrollTop - expected) > 24) return;
+    const delta = (node.getBoundingClientRect().top - sc.getBoundingClientRect().top) - relTop;
+    if (Math.abs(delta) <= 1) return;
+    sc.scrollTop += delta;
+    expected = sc.scrollTop;
+    if (++tries < 10) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
 }
 
 function ensureMessageRendered(id) {
@@ -475,36 +547,66 @@ function ensureMessageRendered(id) {
   const idx = msgs.findIndex((m) => m.id === id);
   if (idx < 0) return;
   if (idx < viewStartIndex(msgs)) {
-    viewAnchorId = msgs[Math.max(0, idx - 40)].id;
+    viewAnchorIdx = Math.max(0, idx - 40);
+    viewAnchorId = msgs[viewAnchorIdx].id;
     viewLastId = msgs[msgs.length - 1]?.id || null;
     renderMessages();
   }
 }
 
-function loadEarlierMessages() {
+/**
+ * Сдвиг окна рендера с сохранением позиции чтения: запоминаем первое
+ * видимое сообщение и его смещение, перерисовываем окно от нового якоря
+ * и возвращаем сообщение на то же место (плюс замер после кадра ниже).
+ */
+function shiftWindow(newStart) {
   const chat = currentChat();
   if (!chat || !Array.isArray(chat.messages)) return;
   const msgs = chat.messages;
-  let start = viewAnchorId ? msgs.findIndex((m) => m.id === viewAnchorId) : Math.max(0, msgs.length - VIRTUAL_WINDOW);
-  if (start < 0) start = Math.max(0, msgs.length - VIRTUAL_WINDOW);
-  if (start <= 0) return;
-  const newStart = Math.max(0, start - VIRTUAL_BATCH);
+  const start = viewStartIndex(msgs);
+  const firstVisId = firstVisibleMessageId();
+  const beforeNode = (firstVisId && byDataId(el.messages, firstVisId)) || byDataId(el.messages, msgs[start]?.id);
+  const rel0 = beforeNode ? beforeNode.getBoundingClientRect().top - el.scroller.getBoundingClientRect().top : 8;
+  const beforeId = beforeNode?.dataset.id || null;
+
+  viewAnchorIdx = newStart;
+  viewAnchorId = msgs[newStart]?.id || null;
+  viewLastId = msgs[msgs.length - 1]?.id || null;
+  renderMessages();
+
   const sc = el.scroller;
-  const h0 = sc.scrollHeight;
-  const lastAiId = [...msgs].reverse().find((m) => m.role === 'assistant')?.id;
-  const frag = document.createDocumentFragment();
-  msgs.slice(newStart, start).forEach((m) => frag.appendChild(messageNode(m, m.id === lastAiId)));
-  const sent = document.getElementById('btnLoadEarlier');
-  if (sent) sent.before(frag);
-  else el.messages.prepend(frag);
-  viewAnchorId = msgs[newStart].id;
-  sc.scrollTop += sc.scrollHeight - h0;
-  if (newStart <= 0) {
-    sent?.remove();
-    loadObs?.disconnect();
-  } else if (sent) {
-    sent.textContent = '↑ более ранние сообщения (' + newStart + ')';
+  const node = (beforeId && byDataId(el.messages, beforeId)) || byDataId(el.messages, msgs[start]?.id);
+  if (node) {
+    const target = beforeId && node.dataset.id === beforeId ? rel0 : 8;
+    sc.scrollTop += (node.getBoundingClientRect().top - sc.getBoundingClientRect().top) - target;
+    stabilizeScroll(node, chat, target);
+  } else if (newStart + VIEW_MAX >= msgs.length) {
+    scrollToBottom(false);
   }
+}
+
+function loadEarlierMessages() {
+  if (windowShifting) return;
+  const chat = currentChat();
+  if (!chat || !Array.isArray(chat.messages)) return;
+  const msgs = chat.messages;
+  const start = viewStartIndex(msgs);
+  if (start <= 0) return;
+  windowShifting = true;
+  shiftWindow(Math.max(0, start - VIRTUAL_BATCH));
+  requestAnimationFrame(() => { windowShifting = false; });
+}
+
+function loadLaterMessages() {
+  if (windowShifting) return;
+  const chat = currentChat();
+  if (!chat || !Array.isArray(chat.messages)) return;
+  const msgs = chat.messages;
+  const start = viewStartIndex(msgs);
+  if (Math.min(msgs.length, start + VIEW_MAX) >= msgs.length) return;
+  windowShifting = true;
+  shiftWindow(Math.min(Math.max(0, msgs.length - VIRTUAL_WINDOW), start + VIRTUAL_BATCH));
+  requestAnimationFrame(() => { windowShifting = false; });
 }
 
 function armLoadEarlierObserver() {
@@ -513,7 +615,7 @@ function armLoadEarlierObserver() {
   const sent = document.getElementById('btnLoadEarlier');
   if (!sent || !('IntersectionObserver' in window)) return;
   loadObs = new IntersectionObserver((entries) => {
-    if (entries.some((e) => e.isIntersecting)) loadEarlierMessages();
+    if (!windowShifting && entries.some((e) => e.isIntersecting)) loadEarlierMessages();
   }, { root: el.scroller, rootMargin: '600px 0px' });
   loadObs.observe(sent);
 }
@@ -530,10 +632,13 @@ function firstVisibleMessageId() {
 
 function restoreAnchorScroll(chat) {
   if (!chat || !Array.isArray(chat.messages) || chat.messages.length <= VIRTUAL_MIN || !chat.scrollAnchorId) return false;
-  const node = el.messages.querySelector(`[data-id="${chat.scrollAnchorId}"]`);
+  const node = byDataId(el.messages, chat.scrollAnchorId);
   if (!node) return false;
   const sc = el.scroller;
-  sc.scrollTop += node.getBoundingClientRect().top - sc.getBoundingClientRect().top - 8;
+  const adj = () => { sc.scrollTop += node.getBoundingClientRect().top - sc.getBoundingClientRect().top - 8; };
+  adj();
+  // content-visibility уточняет высоты пропущенных элементов после кадра
+  stabilizeScroll(node, chat, 8);
   return true;
 }
 
@@ -542,13 +647,18 @@ function placeReadDivider(chat) {
   if (chat && Array.isArray(chat.messages) && chat.messages.length > VIRTUAL_MIN && chat.scrollAnchorId) {
     const idx = chat.messages.findIndex((m) => m.id === chat.scrollAnchorId);
     if (idx >= 0 && idx < chat.messages.length - 2) {
-      const node = el.messages.querySelector(`[data-id="${chat.scrollAnchorId}"]`);
+      const node = byDataId(el.messages, chat.scrollAnchorId);
       if (node) {
         const div = document.createElement('div');
         div.className = 'read-divider';
         div.setAttribute('aria-hidden', 'true');
         div.textContent = 'вы читали до сюда';
+        // разделитель вставляется перед якорем и сдвигает его вниз —
+        // компенсируем скролл, иначе позиция «прочтения» уезжает
+        const scrollerEl = el.scroller;
+        const top0 = node.getBoundingClientRect().top;
         node.before(div);
+        if (scrollerEl) scrollerEl.scrollTop += node.getBoundingClientRect().top - top0;
         return;
       }
     }
@@ -826,7 +936,7 @@ function renderMessages() {
   const msgs = chat ? chat.messages : [];
   el.welcome.hidden = msgs.length > 0;
   el.messages.innerHTML = '';
-  el.messages.classList.toggle('huge', msgs.length > 120);
+  el.messages.classList.toggle('huge', msgs.length > VIRTUAL_MIN);
   loadObs?.disconnect();
   loadObs = null;
 
@@ -847,11 +957,27 @@ function renderMessages() {
   msgs.forEach((m) => noteDoneMessage(m));
 
   const start = chat ? viewStartIndex(msgs) : 0;
-  if (msgs.length > VIRTUAL_MIN && start < msgs.length) viewAnchorId = msgs[start]?.id || null;
+  if (msgs.length > VIRTUAL_MIN && start < msgs.length) {
+    viewAnchorId = msgs[start]?.id || null;
+    viewAnchorIdx = start;
+  }
   viewLastId = msgs.length ? msgs[msgs.length - 1].id : null;
-  const slice = msgs.slice(start);
+  // Окно ограничено с обеих сторон: якорь у начала истории больше не
+  // рендерит весь хвост чата (было: slice от якоря до конца без лимита).
+  const end = msgs.length > VIRTUAL_MIN ? Math.min(msgs.length, start + VIEW_MAX) : msgs.length;
+  const slice = msgs.slice(start, end);
 
-  const lastAiId = [...msgs].reverse().find((m) => m.role === 'assistant')?.id;
+  // не даём служебным множествам расти бесконечно за сессию
+  if (seenMessages.size > 4000) {
+    let n = 0;
+    for (const id of seenMessages) { seenMessages.delete(id); if (++n >= 1000) break; }
+  }
+  if (expandedMsgs.size > 2000) {
+    let n = 0;
+    for (const id of expandedMsgs) { expandedMsgs.delete(id); if (++n >= 500) break; }
+  }
+
+  const lastAiId = lastAssistantId(msgs);
   const frag = document.createDocumentFragment();
   if (start > 0) {
     const sent = document.createElement('button');
@@ -863,6 +989,15 @@ function renderMessages() {
     frag.appendChild(sent);
   }
   slice.forEach((m) => frag.appendChild(messageNode(m, m.id === lastAiId)));
+  if (end < msgs.length) {
+    const sentDown = document.createElement('button');
+    sentDown.type = 'button';
+    sentDown.className = 'load-earlier load-later';
+    sentDown.id = 'btnLoadLater';
+    sentDown.textContent = '↓ более поздние сообщения (' + (msgs.length - end) + ')';
+    sentDown.addEventListener('click', () => loadLaterMessages());
+    frag.appendChild(sentDown);
+  }
 
   const cards = pendingCardsHtml(deskOf(chat));
   if (cards) {
@@ -876,12 +1011,14 @@ function renderMessages() {
 }
 
 function updateMessageNode(m) {
-  const node = el.messages.querySelector(`[data-id="${m.id}"]`);
-  if (!node) return;
+  const node = byDataId(el.messages, m.id);
+  // сообщения вне текущего окна нет в DOM: данные уже в объекте,
+  // при следующем рендере окна всё покажется. Возвращаем false для вызывающих.
+  if (!node) return false;
 
   const chat = currentChat();
   const msgs = chat ? chat.messages : [];
-  const isLast = [...msgs].reverse().find((x) => x.role === 'assistant')?.id === m.id;
+  const isLast = lastAssistantId(msgs) === m.id;
 
   let rbox = node.querySelector('.reasoning');
   if (m.reasoning) {
@@ -958,10 +1095,18 @@ function updateMessageNode(m) {
   }
 
   noteDoneMessage(m);
+  return true;
 }
 
-function renderAll({ keepScroll = false } = {}) {
-  const stick = keepScroll ? nearBottom() : false;
+function renderAll({ keepScroll = true } = {}) {
+  // По умолчанию позиция чтения сохраняется: раньше renderAll всегда
+  // бросал вниз, и любая настройка/правка теряла место в длинном чате.
+  const chatBefore = currentChat();
+  const stick = keepScroll && chatBefore ? nearBottom() : false;
+  const anchorId = (keepScroll && chatBefore && chatBefore.messages.length > VIRTUAL_MIN)
+    ? firstVisibleMessageId()
+    : null;
+  const topBefore = el.scroller.scrollTop;
   renderMessages();
   renderChatList();
   updateModelPill();
@@ -976,8 +1121,18 @@ function renderAll({ keepScroll = false } = {}) {
   applyAccent();
   renderMinimap(currentChat());
   renderStatusChips(currentChat());
-  if (!keepScroll) scrollToBottom(false);
-  else if (stick) scrollToBottom(false);
+  if (!keepScroll) { scrollToBottom(false); return; }
+  const chatNow = currentChat();
+  if (!chatNow || chatNow !== chatBefore) return; // смену чата восстанавливает openChat/boot
+  if (stick) { scrollToBottom(false); return; }
+  const node = anchorId && byDataId(el.messages, anchorId);
+  if (node) {
+    const sc = el.scroller;
+    sc.scrollTop += node.getBoundingClientRect().top - sc.getBoundingClientRect().top - 8;
+    stabilizeScroll(node, chatNow, 8);
+  } else if (chatNow.messages.length <= VIRTUAL_MIN) {
+    el.scroller.scrollTop = topBefore;
+  }
 }
 
 let tagFilter = '';
@@ -1115,14 +1270,17 @@ function openChat(id) {
   el.input.value = chat?.draft || '';
   autoGrow();
   saveCurrent(currentId);
-  viewPendingAnchor = null;
-  if (chat && Array.isArray(chat.messages) && chat.messages.length > VIRTUAL_MIN && chat.scrollAnchorId) {
-    const ai = chat.messages.findIndex((m) => m.id === chat.scrollAnchorId);
-    if (ai >= 0) viewPendingAnchor = chat.messages[Math.max(0, ai - 40)].id;
+  viewPendingAnchor = pendingAnchorFor(chat);
+  if (chat && Array.isArray(chat.messages) && chat.messages.length > VIRTUAL_MIN && chat.scrollAnchorId && !viewPendingAnchor) {
+    // якорь указывает на удалённое сообщение — не тащим его в будущее
+    chat.scrollAnchorId = undefined;
+    saveChat(chat);
   }
   renderAll();
   const restoredByAnchor = restoreAnchorScroll(chat);
-  if (!restoredByAnchor && chat && Number.isFinite(chat.scrollTop)) el.scroller.scrollTop = chat.scrollTop;
+  // Пиксельный fallback имеет смысл только у не-виртуальных чатов:
+  // у больших раскладка окна другая, и старый scrollTop ведёт не туда.
+  if (!restoredByAnchor && chat && chat.messages.length <= VIRTUAL_MIN && Number.isFinite(chat.scrollTop)) el.scroller.scrollTop = chat.scrollTop;
   placeReadDivider(chat);
   updateSendState();
   closeDrawer();
@@ -1142,6 +1300,7 @@ async function sendAnother() {
   if (seed) asst.seed = seed;
   chat.messages.push(asst);
   chat.updatedAt = Date.now();
+  resetViewToBottom(chat.messages);
   saveChat(chat);
   renderAll();
   scrollToBottom(true);
@@ -1182,6 +1341,7 @@ async function sendMessage(rawText) {
 
   el.input.value = '';
   autoGrow();
+  resetViewToBottom(chat.messages);
   saveChat(chat);
   renderAll();
   scrollToBottom(true);
@@ -1568,6 +1728,7 @@ function continueStory() {
 async function deleteChat(id) {
   const c = chats.find((x) => x.id === id);
   if (!c) return;
+  if (busy && currentId === id) { toast('Дождитесь окончания ответа'); return; }
   chats = chats.filter((x) => x.id !== id);
   if (currentId === id) {
     currentId = chats[0]?.id || null;
@@ -2417,7 +2578,7 @@ async function handleAskTool(tc, chat, asst) {
   asst.ask = ask;
   asst.pending = false;
   saveChat(chat);
-  if (el.messages.querySelector(`[data-id="${asst.id}"]`)) updateMessageNode(asst);
+  if (byDataId(el.messages, asst.id)) updateMessageNode(asst);
   else renderMessages();
   scrollToBottom(true);
   beep(520, 0.08, 'sine');
@@ -2448,8 +2609,91 @@ function waitForAnswer(ask) {
   });
 }
 
+/**
+ * Обновляет служебные элементы карточки по текущему выбору:
+ * счётчики «выбрано N», прогресс-бар, доступность кнопки отправки и подсказку.
+ */
+function refreshAskCard(card) {
+  if (!card) return;
+  const items = [...card.querySelectorAll('.ask-q')];
+  let answeredCount = 0;
+
+  items.forEach((li, qi) => {
+    const picks = li.querySelectorAll('.ask-opt[aria-pressed="true"]').length;
+    const free = li.querySelector('.ask-free')?.value.trim() || '';
+    const has = picks > 0 || !!free;
+    if (has) answeredCount += 1;
+    li.classList.toggle('answered', has);
+    const tab = card.querySelector(`[data-ask-tab="${qi}"]`);
+    if (tab) tab.classList.toggle('done', has);
+
+    const countEl = li.querySelector('[data-ask-count]');
+    if (countEl) {
+      const max = li.querySelector('.ask-opts')?.dataset.max;
+      countEl.textContent = 'Выбрано: ' + picks + (max ? ' из ' + max : '');
+      countEl.classList.toggle('has', picks > 0);
+    }
+  });
+
+  const bar = card.querySelector('[data-ask-progress]');
+  if (bar && items.length) bar.style.width = Math.round((answeredCount / items.length) * 100) + '%';
+
+  const send = card.querySelector('[data-ask-send]');
+  if (send) {
+    send.disabled = answeredCount === 0;
+    send.classList.toggle('ready', answeredCount > 0);
+  }
+  const hint = card.querySelector('[data-ask-hint]');
+  if (hint) {
+    hint.textContent = answeredCount
+      ? 'Отвечено: ' + answeredCount + ' из ' + items.length
+      : 'Выберите вариант или напишите свой ответ';
+  }
+  syncAskSteps(card);
+}
+
+/**
+ * Пошаговая навигация живой карточки: виден один вопрос, вкладки-вопросы
+ * наверху переключают любой шаг, «Далее» на последнем шаге уступает
+ * место кнопке отправки. Номер шага живёт в dataset карточки (не в данных).
+ */
+function syncAskSteps(card) {
+  if (!card?.classList.contains('live')) return;
+  const steps = [...card.querySelectorAll('.ask-q')];
+  if (!steps.length) return;
+  let idx = Number(card.dataset.askIdx || 0);
+  idx = Math.min(Math.max(0, idx), steps.length - 1);
+  card.dataset.askIdx = idx;
+  steps.forEach((li, i) => { li.hidden = i !== idx; });
+  card.querySelectorAll('[data-ask-tab]').forEach((tab, i) => {
+    const cur = i === idx;
+    tab.classList.toggle('current', cur);
+    tab.setAttribute('aria-selected', cur ? 'true' : 'false');
+  });
+  const label = card.querySelector('[data-ask-step-label]');
+  if (label) label.textContent = 'Вопрос ' + (idx + 1) + ' из ' + steps.length;
+  const back = card.querySelector('[data-ask-back]');
+  if (back) back.disabled = idx === 0;
+  const next = card.querySelector('[data-ask-next]');
+  if (next) next.hidden = idx >= steps.length - 1;
+  const send = card.querySelector('[data-ask-send]');
+  if (send) send.hidden = idx < steps.length - 1;
+}
+
+function askGoTo(card, idx) {
+  if (!card) return;
+  card.dataset.askIdx = idx;
+  syncAskSteps(card);
+  const active = card.querySelectorAll('.ask-q')[Number(card.dataset.askIdx || 0)];
+  if (active) {
+    active.classList.remove('step-in');
+    void active.offsetWidth;
+    active.classList.add('step-in');
+  }
+}
+
 /** Ответ из карточки: читает выбор вариантов и свободный текст. */
-function submitAsk(askId, skipped = false) {
+async function submitAsk(askId, skipped = false) {
   const waiter = askWaiters.get(askId);
   if (!waiter) { toast('Вопрос уже неактуален'); return; }
   const chat = currentChat();
@@ -2469,6 +2713,14 @@ function submitAsk(askId, skipped = false) {
     if (!answers.length) { toast('Выберите вариант или введите свой ответ'); return; }
   }
 
+  // короткая анимация отправки: карточка «принимает» ответ, потом перерисуется в done
+  const card = el.messages.querySelector(`.ask-card[data-ask="${askId}"]`);
+  if (card && !card.classList.contains('sent')) {
+    card.classList.add('sent');
+    card.querySelectorAll('button, input').forEach((node) => { node.disabled = true; });
+    await new Promise((r) => setTimeout(r, 380));
+  }
+
   waiter.cleanup();
   waiter.resolve({ answers, skipped });
 }
@@ -2486,19 +2738,59 @@ function rejectAskWaiters() {
  * Подпись сравнивается, чтобы не стирать ввод пользователя.
  */
 function paintAsk(node, m) {
-  const body = node?.querySelector('.ai-body');
-  if (!body) return;
-  const live = !!(m?.ask && askWaiters.has(m.ask.id));
-  const existing = body.querySelector('.ask-card');
-  if (!m?.ask) { existing?.remove(); return; }
+  if (!node) return;
+  const body = node.querySelector('.ai-body');
+  const summary = node.querySelector('.ask-summary');
+  const cardInBody = body?.querySelector('.ask-card');
+  if (!m?.ask) { summary?.remove(); cardInBody?.remove(); return; }
+
+  const live = askWaiters.has(m.ask.id);
   const sig = askSignature(m.ask, live);
-  if (existing && existing.dataset.sig === sig) return;
-  const html = askCardHtml(m.ask, escapeHtml, { live });
-  if (!html) { existing?.remove(); return; }
-  if (existing) existing.outerHTML = html;
-  else body.insertAdjacentHTML('beforeend', html);
-  const card = body.querySelector('.ask-card');
-  if (card) card.dataset.sig = sig;
+
+  if (live) {
+    // ждём ответ: живая карточка — в теле сообщения, где модель спросила
+    summary?.remove();
+    if (!body) return;
+    if (cardInBody && cardInBody.dataset.sig === sig) { refreshAskCard(cardInBody); return; }
+    const html = askCardHtml(m.ask, escapeHtml, { live: true });
+    if (!html) { cardInBody?.remove(); return; }
+    if (cardInBody) cardInBody.outerHTML = html;
+    else body.insertAdjacentHTML('beforeend', html);
+    const card = body.querySelector('.ask-card');
+    if (card) { card.dataset.sig = sig; refreshAskCard(card); }
+    return;
+  }
+
+  // ответ получен (или пропущено): вместо большой карточки — одна строка
+  // итога в самом начале сообщения, полная карточка — по клику
+  cardInBody?.remove();
+  if (summary && summary.dataset.sig === sig) return;
+  const html = askSummaryHtml(m.ask, escapeHtml);
+  if (!html) { summary?.remove(); return; }
+  summary?.remove();
+  const wrap = document.createElement('div');
+  wrap.innerHTML = html;
+  const el = wrap.firstElementChild;
+  if (!el) return;
+  el.dataset.sig = sig;
+  const head = node.querySelector('.ai-head');
+  if (head) head.after(el);
+  else node.prepend(el);
+}
+
+/** Разворот/сворачивание итога опросника в начале сообщения. */
+function toggleAskSummary(summary) {
+  const detail = summary.querySelector('.ask-summary-detail');
+  const btn = summary.querySelector('[data-ask-toggle]');
+  if (!detail || !btn) return;
+  const open = summary.classList.toggle('open');
+  detail.hidden = !open;
+  btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  if (open && !detail.firstElementChild) {
+    const id = summary.dataset.askSummary;
+    const msg = currentChat()?.messages.find((x) => x.ask && x.ask.id === id);
+    if (msg) detail.innerHTML = askCardHtml(msg.ask, escapeHtml, { live: false });
+  }
 }
 
 
@@ -3219,7 +3511,8 @@ const TOOL_LABELS = [
 ];
 
 function applyAnim() {
-  document.documentElement.dataset.anim = settings.animations || 'full';
+  // дефолт в store.js — 'none'; фолбэк обязан совпадать, иначе при отсутствующем ключе анимации включатся сами
+  document.documentElement.dataset.anim = settings.animations || 'none';
 }
 
 function setNarrator(on) {
@@ -3986,6 +4279,7 @@ function deleteMessage(id, force = false) {
   if (idx < 0) return;
   snapshotChat(chat, 'удаление сообщения');
   chat.messages.splice(idx, 1);
+  scrubAnchors(chat);
   chat.updatedAt = Date.now();
   saveChat(chat);
   renderAll();
@@ -4004,6 +4298,7 @@ function rollbackTo(id) {
   if (!confirm(`Удалить ${tail} сообщений после этого?`)) return;
   snapshotChat(chat, `откат (−${tail})`);
   chat.messages = chat.messages.slice(0, idx + 1);
+  scrubAnchors(chat);
   chat.updatedAt = Date.now();
   saveChat(chat);
   renderAll();
@@ -4133,7 +4428,7 @@ function openMessageList() {
 
 function scrollToMessage(id) {
   ensureMessageRendered(id);
-  const node = el.messages.querySelector(`[data-id="${id}"]`);
+  const node = byDataId(el.messages, id);
   if (!node) return;
   node.scrollIntoView({ block: 'center', behavior: 'smooth' });
   node.classList.remove('flash');
@@ -4161,7 +4456,7 @@ function extractChapters(chat) {
 
 function scrollToChapter(msgId, text) {
   ensureMessageRendered(msgId);
-  const node = el.messages.querySelector(`[data-id="${msgId}"]`);
+  const node = byDataId(el.messages, msgId);
   if (node) {
     const norm = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
     const heads = [...node.querySelectorAll('.ai-body h2, .ai-body h3')];
@@ -4229,133 +4524,6 @@ function branchChat(id) {
   autoGrow();
   renderAll();
   toast('Ветка создана — сообщение не отправлено');
-}
-
-let variantState = null;
-
-async function openVariantsLegacy(id) {
-  const chat = currentChat();
-  const idx = chat.messages.findIndex((m) => m.id === id);
-  const msg = idx >= 0 ? chat.messages[idx] : null;
-  if (!msg) return;
-
-  variantState = { id, list: [] };
-  openSheetHtml('Три варианта', '<div class="empty" id="variantStatus">Генерирую…</div>');
-
-  const history = buildHistory(chat, idx).slice(-12);
-  const instruction = 'Предложи ровно три РАЗНЫХ варианта продолжения. Раздели их строкой из трёх дефисов. Без нумерации и пояснений.';
-
-  try {
-    let text = '';
-    await streamChat(
-      {
-        baseUrl: settings.baseUrl,
-        apiKey: settings.apiKey,
-        model: activeModel(),
-        messages: [...history, { role: 'user', content: instruction }],
-        temperature: Math.min(1.1, (settings.temperature || 0.7) + 0.1),
-        maxTokens: 1200,
-      },
-      (d) => { if (d.content) text += d.content; },
-      new AbortController().signal
-    );
-    const list = text.split(/^\s*---\s*$/m).map((x) => x.trim()).filter(Boolean).slice(0, 3);
-    variantState.list = list;
-    renderVariants(list);
-  } catch (e) {
-    const st = document.getElementById('variantStatus');
-    if (st) st.textContent = e.message || 'Не удалось сгенерировать';
-  }
-}
-
-async function openVariants(id) {
-  const chat = currentChat();
-  const idx = chat.messages.findIndex((m) => m.id === id);
-  const msg = idx >= 0 ? chat.messages[idx] : null;
-  if (!msg) return;
-
-  toast('Генерирую три варианта…', 2600);
-  const history = buildHistory(chat, idx).slice(-12);
-  const instruction = 'Предложи ровно три РАЗНЫХ варианта продолжения. Раздели их строкой из трёх дефисов. Без нумерации и пояснений.';
-
-  try {
-    let text = '';
-    await streamChat(
-      {
-        baseUrl: settings.baseUrl,
-        apiKey: settings.apiKey,
-        model: activeModel(),
-        messages: [...history, { role: 'user', content: instruction }],
-        temperature: Math.min(1.1, (settings.temperature || 0.7) + 0.1),
-        maxTokens: 1200,
-      },
-      (d) => { if (d.content) text += d.content; },
-      new AbortController().signal
-    );
-    const list = text.split(/^\s*---\s*$/m).map((x) => x.trim()).filter(Boolean).slice(0, 3);
-    if (!list.length) { toast('Не удалось разобрать варианты'); return; }
-    snapshotChat(chat, 'варианты');
-    msg.variants = list;
-    msg.variantIndex = 0;
-    msg.content = list[0];
-    chat.updatedAt = Date.now();
-    saveChat(chat);
-    renderAll();
-    toast(list.length > 1 ? 'Готово: листайте стрелками под ответом' : 'Готово', 3000);
-  } catch (e) {
-    toast(e.message || 'Ошибка генерации', 4000);
-  }
-}
-
-function renderVariants(list) {
-  const body = $('#editorBody');
-  if (!body) return;
-  const cards = list.map((v, i) => `
-    <div class="variant">
-      <div class="variant-head">Вариант ${i + 1}</div>
-      <div class="variant-text">${renderMarkdown(v)}</div>
-      <button class="btn primary" data-variant="${i}">Выбрать этот</button>
-    </div>`).join('');
-
-  body.innerHTML = `<div class="variant-scroll">${cards}</div>
-    <div class="field"><label>Свой вариант</label>
-      <textarea id="variantOwn" rows="4" placeholder="Напишите свой текст…"></textarea></div>
-    <button class="btn" id="variantOwnApply">Применить свой</button>`;
-
-  body.querySelectorAll('[data-variant]').forEach((btn) => {
-    btn.addEventListener('click', () => applyVariant(variantState.list[Number(btn.dataset.variant)]));
-  });
-  const own = document.getElementById('variantOwnApply');
-  if (own) own.addEventListener('click', () => applyVariant(document.getElementById('variantOwn')?.value || ''));
-}
-
-function applyVariant(text) {
-  if (!text || !variantState) { closeEditor(); return; }
-  const chat = currentChat();
-  const msg = chat.messages.find((m) => m.id === variantState.id);
-  if (msg) {
-    snapshotChat(chat, 'выбор варианта');
-    msg.content = text;
-    msg.updatedAt = Date.now();
-    chat.updatedAt = Date.now();
-    saveChat(chat);
-    renderAll();
-  }
-  closeEditor();
-  toast('Вариант применён');
-}
-
-function switchVariant(id, dir) {
-  const chat = currentChat();
-  const msg = chat.messages.find((m) => m.id === id);
-  if (!msg || !msg.variants || msg.variants.length < 2) return;
-  const n = msg.variants.length;
-  msg.variantIndex = ((msg.variantIndex || 0) + dir + n) % n;
-  msg.content = msg.variants[msg.variantIndex];
-  msg.updatedAt = Date.now();
-  chat.updatedAt = Date.now();
-  saveChat(chat);
-  renderAll();
 }
 
 function openTagColor(name) {
@@ -4499,6 +4667,7 @@ function fillSettingsForm() {
   $('#skMax').value = String(settings.maxTokens ?? 4096);
   $('#skSys').value = settings.systemPrompt || '';
   $('#skAutoTrim').checked = settings.autoTrim !== false;
+  if ($('#skAutoSummary')) $('#skAutoSummary').checked = settings.autoSummary === true;
   $('#skSmooth').checked = settings.smoothOutput === true;
   $('#skSmoothSpeed').value = String(settings.smoothSpeed || 80);
   $('#skMenuMode').value = settings.menuMode || 'long';
@@ -4510,7 +4679,7 @@ function fillSettingsForm() {
     $('#skLineHeight').value = String(settings.lineHeight || 1.6);
     $('#skDensity').value = settings.ui?.density || 'normal';
     $('#skBubbleStyle').value = settings.ui?.bubbleStyle || 'bubbles';
-    $('#skBgIntensity').value = settings.ui?.bgIntensity || 'normal';
+    $('#skBgIntensity').value = settings.ui?.bgIntensity || 'low';
     $('#skBgPattern').value = settings.ui?.bgPattern || 'waves';
     $('#skBookMode').checked = settings.ui?.bookMode === true;
     $('#skMsgAvatars').checked = settings.ui?.msgAvatars !== false;
@@ -4530,18 +4699,28 @@ function fillSettingsForm() {
         + '<button type="button" class="mini-btn" data-guide-reset="' + key + '">Сброс</button></div>';
     }).join('');
   }
-  const uiBox = $('#uiToggles');
-  if (uiBox) {
-    uiBox.innerHTML = Object.entries(UI_LABELS).map(([k, label]) =>
-      '<label class="check"><input type="checkbox" data-ui="' + k + '"' + (settings.ui?.[k] !== false ? ' checked' : '') + '><span>' + label + '</span></label>'
+  // Тумблеры интерфейса делим на столовые и чатовые — раньше все 22 жили
+  // одним списком в «Интерфейсе стола», хотя половина относится к чату.
+  const UI_DESK_KEYS = ['deskSections', 'previews', 'badges', 'graphHighlight', 'weightBar', 'avatars', 'detailSheet', 'kanban', 'timeline', 'fog', 'dossier', 'continuity'];
+  const UI_CHAT_KEYS = ['minimap', 'statusChips', 'journal', 'movingGrid', 'viewTransitions', 'swipeActions', 'chatStats', 'compact', 'sound', 'autoTitle'];
+  // sound/compact читаются как ===true, остальные тумблеры — «выкл только если false».
+  // Генератор обязан показывать фактическое состояние, а не «вкл при отсутствии ключа».
+  const UI_ON_ONLY = new Set(['sound', 'compact']);
+  const uiChecked = (k) => (UI_ON_ONLY.has(k) ? settings.ui?.[k] === true : settings.ui?.[k] !== false);
+  const fillUiBox = (box, keys) => {
+    if (!box) return;
+    box.innerHTML = keys.filter((k) => UI_LABELS[k]).map((k) =>
+      '<label class="check"><input type="checkbox" data-ui="' + k + '"' + (uiChecked(k) ? ' checked' : '') + '><span>' + UI_LABELS[k] + '</span></label>'
     ).join('');
-    uiBox.querySelectorAll('[data-ui]').forEach((cb) => cb.addEventListener('change', () => {
+    box.querySelectorAll('[data-ui]').forEach((cb) => cb.addEventListener('change', () => {
       settings = { ...settings, ui: { ...settings.ui, [cb.dataset.ui]: cb.checked } };
       saveSettings(settings);
       renderDesk();
       renderAll();
     }));
-  }
+  };
+  fillUiBox($('#uiToggles'), UI_DESK_KEYS);
+  fillUiBox($('#uiTogglesChat'), UI_CHAT_KEYS);
   $('#skMaxCtx').value = String(settings.maxContext ?? 64000);
   applyTheme(settings.theme || 'dark');
 }
@@ -5188,6 +5367,7 @@ function bindSettings() {
   $('#skMax').addEventListener('input', (e) => save({ maxTokens: clamp(Number(e.target.value) || 4096, 64, 8192) }));
   $('#skMaxCtx').addEventListener('input', (e) => save({ maxContext: clamp(Number(e.target.value) || 64000, 4000, 131072) }));
   $('#skAutoTrim').addEventListener('change', (e) => save({ autoTrim: e.target.checked }));
+  $('#skAutoSummary')?.addEventListener('change', (e) => save({ autoSummary: e.target.checked }));
   $('#skSmooth').addEventListener('change', (e) => save({ smoothOutput: e.target.checked }));
   $('#skSmoothSpeed').addEventListener('change', (e) => save({ smoothSpeed: Number(e.target.value) || 80 }));
   $('#skMenuMode').addEventListener('change', (e) => save({ menuMode: e.target.value }));
@@ -6046,16 +6226,31 @@ function bindEvents() {
 
   let scrollSaveTimer = null;
   let scrollIdleTimer = null;
-  window.addEventListener('resize', () => { renderMinimap(currentChat()); });
+  let resizeAnchorTimer = null;
+  window.addEventListener('resize', () => {
+    renderMinimap(currentChat());
+    // смена ориентации/тулбара сдвигает раскладку — возвращаем якорь,
+    // только если пользователь всё ещё на нём
+    clearTimeout(resizeAnchorTimer);
+    resizeAnchorTimer = setTimeout(() => {
+      const c = currentChat();
+      if (c && c.messages.length > VIRTUAL_MIN && c.scrollAnchorId && firstVisibleMessageId() === c.scrollAnchorId) {
+        restoreAnchorScroll(c);
+      }
+    }, 180);
+  });
 
   el.scroller.addEventListener('scroll', () => {
+    const chatIdAtScroll = currentChat()?.id || null;
     document.documentElement.classList.add('scrolling');
     clearTimeout(scrollIdleTimer);
     scrollIdleTimer = setTimeout(() => document.documentElement.classList.remove('scrolling'), 150);
     clearTimeout(scrollSaveTimer);
     scrollSaveTimer = setTimeout(() => {
-      const c = currentChat();
-      if (c) {
+      // пишем только в тот чат, из которого скроллили: таймер без захвата
+      // вписывал позицию нового чата в старый при быстром переключении
+      const c = chats.find((x) => x.id === chatIdAtScroll);
+      if (c && currentId === chatIdAtScroll) {
         c.scrollTop = el.scroller.scrollTop;
         if (Array.isArray(c.messages) && c.messages.length > VIRTUAL_MIN) {
           const aid = firstVisibleMessageId();
@@ -6070,11 +6265,47 @@ function bindEvents() {
 
   el.messages.addEventListener('click', async (e) => {
     // --- опросник ---
-    const askOpt = e.target.closest('[data-ask-opt]');
+    const askToggle = e.target.closest('[data-ask-toggle]');
+    if (askToggle) {
+      const s = askToggle.closest('.ask-summary');
+      if (s) toggleAskSummary(s);
+      return;
+    }
+    const askTab = e.target.closest('[data-ask-tab]');
+    if (askTab) { askGoTo(askTab.closest('.ask-card'), Number(askTab.dataset.askTab)); return; }
+    const askBack = e.target.closest('[data-ask-back]');
+    if (askBack && !askBack.disabled) {
+      const c = askBack.closest('.ask-card');
+      askGoTo(c, Number(c?.dataset.askIdx || 0) - 1);
+      return;
+    }
+    const askNext = e.target.closest('[data-ask-next]');
+    if (askNext) {
+      const c = askNext.closest('.ask-card');
+      askGoTo(c, Number(c?.dataset.askIdx || 0) + 1);
+      return;
+    }
+    const askOpt = e.target.closest('[data-ask-opt]:not(:disabled)');
     if (askOpt) {
       const group = askOpt.closest('.ask-opts');
+      const card = askOpt.closest('.ask-card');
       const on = askOpt.getAttribute('aria-pressed') === 'true';
-      if (!group?.classList.contains('multi')) {
+      const isMulti = group?.classList.contains('multi');
+
+      // множественный выбор с лимитом: сверх максимума — отказ с анимацией
+      if (!on && isMulti) {
+        const max = Number(group?.dataset.max || 0);
+        const selected = group?.querySelectorAll('.ask-opt[aria-pressed="true"]').length || 0;
+        if (max && selected >= max) {
+          askOpt.classList.remove('shake');
+          void askOpt.offsetWidth;
+          askOpt.classList.add('shake');
+          toast('Можно выбрать не больше ' + max + (max === 1 ? ' вариант' : max < 5 ? ' варианта' : ' вариантов'));
+          return;
+        }
+      }
+
+      if (!isMulti) {
         group?.querySelectorAll('.ask-opt').forEach((b) => {
           b.setAttribute('aria-pressed', 'false');
           b.classList.remove('picked');
@@ -6082,6 +6313,8 @@ function bindEvents() {
       }
       askOpt.setAttribute('aria-pressed', on ? 'false' : 'true');
       askOpt.classList.toggle('picked', !on);
+      try { if (navigator.vibrate && navigator.userActivation?.isActive) navigator.vibrate(6); } catch { /* ignore */ }
+      refreshAskCard(card);
       return;
     }
     const askSend = e.target.closest('[data-ask-send]');
@@ -6170,14 +6403,24 @@ function bindEvents() {
     }
   });
 
-  // Enter в поле свободного ответа опросника = «Ответить»
+  // ввод свободного ответа сразу обновляет прогресс и кнопку отправки
+  el.messages.addEventListener('input', (e) => {
+    const input = e.target.closest?.('.ask-free');
+    if (input) refreshAskCard(input.closest('.ask-card'));
+  });
+
+  // Enter в поле свободного ответа = «Далее», на последнем вопросе — отправить
   el.messages.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter') return;
     const input = e.target.closest?.('.ask-free');
     if (!input) return;
     e.preventDefault();
-    const id = input.closest('.ask-card')?.dataset.ask;
-    if (id) submitAsk(id);
+    const card = input.closest('.ask-card');
+    if (!card) return;
+    const idx = Number(card.dataset.askIdx || 0);
+    const total = card.querySelectorAll('.ask-q').length;
+    if (idx < total - 1) askGoTo(card, idx + 1);
+    else if (card.dataset.ask) submitAsk(card.dataset.ask);
   });
 
   document.addEventListener('keydown', (e) => {
@@ -6304,7 +6547,18 @@ async function boot() {
   fillSettingsForm();
   applyTheme(settings.theme || 'dark');
   applyAnim();
+  // Восстановление позиции — тем же путём, что в openChat: раньше boot
+  // всегда открывал низ ленты, хотя scrollAnchorId лежал в хранилище.
+  viewPendingAnchor = pendingAnchorFor(currentChat());
   renderAll();
+  const bootChat = currentChat();
+  if (bootChat) {
+    const restored = restoreAnchorScroll(bootChat);
+    if (!restored && bootChat.messages.length <= VIRTUAL_MIN && Number.isFinite(bootChat.scrollTop)) {
+      el.scroller.scrollTop = bootChat.scrollTop;
+    }
+    placeReadDivider(bootChat);
+  }
   autoGrow();
   updateSendState();
   refreshBackupNote();

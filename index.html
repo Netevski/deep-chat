@@ -196,6 +196,12 @@
     </div>
 
     <div class="sheet-body">
+      <div class="set-group" data-set-group="api">
+        <div class="set-group-head">
+          <h3 class="set-group-title">Подключение</h3>
+          <p class="set-group-sub">API-ключ, адрес и модель</p>
+        </div>
+        <div class="set-group-body">
       <section class="field">
         <label for="skKey">API-ключ</label>
         <div class="input-row">
@@ -229,6 +235,20 @@
         </datalist>
       </section>
 
+      <div class="row-btns">
+        <button id="btnTest" class="btn">Проверить ключ</button>
+        <button id="btnInstall" class="btn hidden">Установить</button>
+      </div>
+      <p id="testResult" class="test-result"></p>
+        </div>
+      </div>
+
+      <div class="set-group" data-set-group="model">
+        <div class="set-group-head">
+          <h3 class="set-group-title">Модель и контекст</h3>
+          <p class="set-group-sub">температура, промпт, обрезка истории</p>
+        </div>
+        <div class="set-group-body">
       <section class="field">
         <label for="skTemp">Температура · <span id="tempVal">0.75</span></label>
         <input id="skTemp" type="range" min="0" max="2" step="0.05" value="0.75">
@@ -253,6 +273,45 @@
         </div>
       </section>
 
+      <section class="field">
+        <label for="skSmooth">Плавный вывод</label>
+        <label class="check">
+          <input id="skSmooth" type="checkbox">
+          <span>Печатать ответ постепенно, без рывков</span>
+        </label>
+        <select id="skSmoothSpeed">
+          <option value="40">Медленно · 40 симв/с</option>
+          <option value="80">Обычно · 80 симв/с</option>
+          <option value="140">Быстро · 140 симв/с</option>
+        </select>
+        <p class="hint">Если модель отдаёт текст рывками, включите — вывод станет ровным. При отставании скорость автоматически растёт.</p>
+      </section>
+
+      <section class="field">
+        <label>Длинные истории</label>
+        <label class="check">
+          <input id="skAutoTrim" type="checkbox">
+          <span>Сжимать контекст автоматически</span>
+        </label>
+        <div class="input-row" style="align-items:center;gap:10px">
+          <input id="skMaxCtx" type="number" min="4000" max="131072" step="1000" inputmode="numeric" style="max-width:120px">
+          <span class="hint" style="margin:0">токенов контекста</span>
+        </div>
+        <label class="check">
+          <input id="skAutoSummary" type="checkbox">
+          <span>Авто-конспект ранней истории</span>
+        </label>
+        <p class="hint">Когда переписка перерастает окно, старые сообщения не отправляются в запрос, но остаются в истории. Так роман не упирается в ошибку 400. Авто-конспект дополнительно прячет прочитанное в блок «РАНЕЕ В ИСТОРИИ» (платный запрос раз в ~16 сообщений).</p>
+      </section>
+        </div>
+      </div>
+
+      <div class="set-group" data-set-group="look">
+        <div class="set-group-head">
+          <h3 class="set-group-title">Оформление и чтение</h3>
+          <p class="set-group-sub">темы, шрифты, вид сообщений</p>
+        </div>
+        <div class="set-group-body">
       <section class="field">
         <label>Тема</label>
         <div class="theme-grid" id="themeGrid">
@@ -342,8 +401,31 @@
         <label class="check"><input id="skMsgAvatars" type="checkbox"><span>Аватары у сообщений</span></label>
       </section>
 
-      <div class="sep"></div>
+      <section class="field">
+        <label for="skMenuMode">Меню сообщения</label>
+        <select id="skMenuMode">
+          <option value="long">Долгое нажатие</option>
+          <option value="double">Двойной тап</option>
+        </select>
+      </section>
 
+      <section class="field">
+        <label>Интерфейс чата</label>
+        <div id="uiTogglesChat" class="ui-toggles"></div>
+      </section>
+
+      <div class="row-btns">
+        <button id="btnMinimapReset" class="btn">Сбросить позицию мини-карты</button>
+      </div>
+        </div>
+      </div>
+
+      <div class="set-group" data-set-group="desk">
+        <div class="set-group-head">
+          <h3 class="set-group-title">Стол и инструкции</h3>
+          <p class="set-group-sub">системы стола, скрытие, опросник</p>
+        </div>
+        <div class="set-group-body">
       <section class="field">
         <label>Инструкции для модели</label>
         <label class="check">
@@ -377,28 +459,15 @@
         <p class="hint">В чате появляется карточка с вариантами («какой поворот выбрать», «какой тон сцены»). Ответ уходит модели, и она продолжает уже с учётом выбора. Выключите, если не хотите, чтобы модель переспрашивала.</p>
       </section>
 
-      <section class="field">
-        <label for="skMenuMode">Меню сообщения</label>
-        <select id="skMenuMode">
-          <option value="long">Долгое нажатие</option>
-          <option value="double">Двойной тап</option>
-        </select>
-      </section>
+        </div>
+      </div>
 
-      <section class="field">
-        <label for="skSmooth">Плавный вывод</label>
-        <label class="check">
-          <input id="skSmooth" type="checkbox">
-          <span>Печатать ответ постепенно, без рывков</span>
-        </label>
-        <select id="skSmoothSpeed">
-          <option value="40">Медленно · 40 симв/с</option>
-          <option value="80">Обычно · 80 симв/с</option>
-          <option value="140">Быстро · 140 симв/с</option>
-        </select>
-        <p class="hint">Если модель отдаёт текст рывками, включите — вывод станет ровным. При отставании скорость автоматически растёт.</p>
-      </section>
-
+      <div class="set-group" data-set-group="data">
+        <div class="set-group-head">
+          <h3 class="set-group-title">Данные и копии</h3>
+          <p class="set-group-sub">хранилище, экспорт и импорт</p>
+        </div>
+        <div class="set-group-body">
       <section class="field">
         <label>Память и сохранность</label>
         <div class="storage-card">
@@ -415,30 +484,6 @@
         <input id="importFile" type="file" accept="application/json,.json" hidden>
       </section>
 
-      <section class="field">
-        <label>Длинные истории</label>
-        <label class="check">
-          <input id="skAutoTrim" type="checkbox">
-          <span>Сжимать контекст автоматически</span>
-        </label>
-        <div class="input-row" style="align-items:center;gap:10px">
-          <input id="skMaxCtx" type="number" min="4000" max="131072" step="1000" inputmode="numeric" style="max-width:120px">
-          <span class="hint" style="margin:0">токенов контекста</span>
-        </div>
-        <p class="hint">Когда переписка перерастает окно, старые сообщения не отправляются в запрос, но остаются в истории. Так роман не упирается в ошибку 400.</p>
-      </section>
-
-      <div class="row-btns">
-        <button id="btnTest" class="btn">Проверить ключ</button>
-        <button id="btnInstall" class="btn hidden">Установить</button>
-      </div>
-      <p id="testResult" class="test-result"></p>
-
-      <button id="btnDiagnostics" class="btn block">Диагностика</button>
-      <button id="btnUpdate" class="btn block">Обновить приложение</button>
-      <p class="hint">Если после обновления что-то не появилось — нажмите кнопку выше: она сбрасывает кэш и перезагружает приложение.</p>
-
-      <div class="sep"></div>
       <div class="row-btns">
         <button id="btnExportMd" class="btn">Экспорт .md</button>
         <button id="btnExportJson" class="btn">Экспорт .json</button>
@@ -449,11 +494,23 @@
         <button id="btnSettingsImport" class="btn">Импорт настроек</button>
       </div>
       <input id="settingsImportFile" type="file" accept="application/json,.json" hidden>
-      <div class="row-btns">
-        <button id="btnMinimapReset" class="btn">Сбросить позицию мини-карты</button>
+        </div>
       </div>
-      <button id="btnClearAll" class="btn danger">Удалить все чаты</button>
-      <p class="about">Deep Chat <span id="appVersion">v1.26.1</span> · свой ключ, свои лимиты.<br>С версии 1.26.1 — опросник, надёжные права ИИ на стол и граф связей.</p>
+
+      <div class="set-group" data-set-group="app">
+        <div class="set-group-head">
+          <h3 class="set-group-title">Приложение</h3>
+          <p class="set-group-sub">обслуживание, версия, удаление данных</p>
+        </div>
+        <div class="set-group-body">
+      <button id="btnDiagnostics" class="btn block">Диагностика</button>
+      <button id="btnUpdate" class="btn block">Обновить приложение</button>
+      <p class="hint">Если после обновления что-то не появилось — нажмите кнопку выше: она сбрасывает кэш и перезагружает приложение.</p>
+
+      <button id="btnClearAll" class="btn danger block">Удалить все чаты</button>
+      <p class="about">Deep Chat <span id="appVersion">v1.27.1</span> · свой ключ, свои лимиты.<br>С версии 1.26.1 — опросник, надёжные права ИИ на стол и граф связей.</p>
+        </div>
+      </div>
     </div>
   </div>
 </div>

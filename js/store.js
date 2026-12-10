@@ -163,6 +163,9 @@ export function normalize(chat) {
       .map((m) => (safeId(m.id) ? m : { ...m, id: uid() }))
     : [];
   c.title = typeof c.title === 'string' && c.title.trim() ? c.title : 'Без названия';
+  // якорь скролла подставляется в селекторы при восстановлении позиции —
+  // битое значение из импорта не должно ронять открытие чата
+  c.scrollAnchorId = safeId(c.scrollAnchorId) || undefined;
   c.createdAt = Number(c.createdAt) || Date.now();
   c.updatedAt = Number(c.updatedAt) || c.createdAt;
   return c;

@@ -12,7 +12,7 @@ import {
   parseCharacterCard, characterFromCard, safeParseArgs, opArea,
 } from '../js/desk.js';
 import {
-  ASK_TOOL_NAME, askToolSchema, normalizeQuestions, askCardHtml, askToolResult, collectAnswers,
+  ASK_TOOL_NAME, askToolSchema, normalizeQuestions, askCardHtml, askSummaryHtml, askToolResult, collectAnswers,
 } from '../js/ask.js';
 
 let pass = 0;
@@ -770,6 +770,78 @@ console.log('\n== Опросник ==');
   ];
   const collected = collectAnswers([{ question: 'Q1' }, { question: 'Q2' }], rows);
   ok('ответы собраны из карточки', collected.length === 1 && collected[0].a === 'a, b, своё', JSON.stringify(collected));
+  ok('выбранные варианты сохранены отдельно', JSON.stringify(collected[0].picks) === '["a","b"]', JSON.stringify(collected[0].picks));
+  ok('результат инструмента несёт selected', askToolResult({ answers: collected }).answers[0].selected.join(',') === 'a,b');
+
+  // --- множественный выбор и его лимит ---
+  const multiNorm = normalizeQuestions({
+    questions: [
+      { question: 'Черты?', multiple: true, maxSelections: 99, options: ['a', 'b', 'c'] },
+      { question: 'Один?', multiple: false, maxSelections: 2, options: ['x', 'y'] },
+      { question: 'Без вариантов', multiple: true, options: [] },
+    ],
+  });
+  ok('maxSelections ограничен числом вариантов', multiNorm.questions[0].maxSelections === 3, String(multiNorm.questions[0].maxSelections));
+  ok('у одиночного вопроса лимита нет', multiNorm.questions[1].multiple === false && multiNorm.questions[1].maxSelections === null);
+  ok('без вариантов multiple не нужен', multiNorm.questions[2].multiple === false);
+  const manyQ = normalizeQuestions({ questions: Array.from({ length: 8 }, (_, i) => ({ question: 'Вопрос ' + (i + 1) + '?', options: ['да', 'нет'] })) });
+  ok('вопросов может быть больше пяти — тройка не зашита', manyQ.ok && manyQ.questions.length === 8, String(manyQ.questions?.length));
+  ok('в схеме нет instruction «больше 3»', !askToolSchema().function.description.includes('больше 3'));
+  ok('без maxSelections лимита выбора нет', normalizeQuestions({ questions: [{ question: 'Q', multiple: true, options: ['a', 'b', 'c', 'd'] }] }).questions[0].maxSelections === null);
+
+  const schemaProps = askToolSchema().function.parameters.properties.questions.items.properties;
+  ok('в схеме есть maxSelections', !!schemaProps.maxSelections);
+  ok('в описании схемы множественный выбор объяснён', askToolSchema().function.description.includes('multiple'));
+
+  const multiCard = askCardHtml({
+    id: 'am',
+    questions: [{ question: 'Черты героя?', options: ['храбрый', 'хитрый', 'добрый'], multiple: true, maxSelections: 2, free: true }],
+  }, escapeHtml, { live: true });
+  ok('карточка помечает множественный выбор', multiCard.includes('ask-opts multi') && multiCard.includes('data-max="2"'));
+  ok('бейдж «можно несколько» виден', multiCard.includes('можно несколько'));
+  ok('чекбокс-марк есть у вариантов', multiCard.includes('ask-check'));
+  ok('счётчик выбранного есть', multiCard.includes('data-ask-count="0"') && multiCard.includes('Выбрано: 0'));
+  ok('кнопка отправки сначала выключена', /data-ask-send="am" disabled/.test(multiCard));
+
+  const multiAnswered = askCardHtml({
+    id: 'am',
+    questions: [{ question: 'Черты героя?', options: ['храбрый', 'хитрый', 'добрый'], multiple: true, maxSelections: 2, free: true }],
+    answers: [{ q: 'Черты героя?', a: 'храбрый, добрый', picks: ['храбрый', 'добрый'] }],
+  }, escapeHtml, { live: false });
+  ok('выбранные варианты отмечены после ответа', (multiAnswered.match(/picked/g) || []).length >= 2, String((multiAnswered.match(/picked/g) || []).length));
+  ok('статус «ответ получен»', multiAnswered.includes('ответ получен'));
+  ok('подпись карточки компактная', !live.includes('коротко ответьте'));
+
+  // --- пошаговый вид живой карточки ---
+  const stepper = askCardHtml({
+    id: 'st1',
+    questions: [
+      { question: 'Куда?', options: ['в лес', 'в город'] },
+      { question: 'Тон?', options: ['мрачно'], multiple: false },
+    ],
+  }, escapeHtml, { live: true });
+  ok('вкладки вопросов отрисованы', stepper.includes('data-ask-tab="0"') && stepper.includes('data-ask-tab="1"'));
+  ok('подпись шага на месте', stepper.includes('data-ask-step-label') && stepper.includes('Вопрос 1 из 2'));
+  ok('второй шаг скрыт до перехода', stepper.includes('--qi:1" hidden'), stepper.slice(stepper.indexOf('--qi:1"') - 20, stepper.indexOf('--qi:1"') + 30));
+  ok('кнопки навигации есть', stepper.includes('data-ask-back') && stepper.includes('data-ask-next'));
+  ok('в завершённой карточке навигации нет', !multiAnswered.includes('data-ask-tab') && !multiAnswered.includes('data-ask-next'));
+
+  // --- свёрнутый итог одной строкой ---
+  const summary = askSummaryHtml({
+    id: 'as1',
+    questions: [{ question: 'Куда?', options: ['в лес'] }, { question: 'Тон?', options: ['мрачно'] }],
+    answers: [{ q: 'Куда?', a: 'в лес' }, { q: 'Тон?', a: 'мрачно, тепло' }],
+  }, escapeHtml);
+  ok('итог — одна строка с ответами', summary.includes('ask-summary') && summary.includes('в лес') && summary.includes('мрачно, тепло'), summary.slice(0, 160));
+  ok('итог разворачивается по клику', summary.includes('data-ask-toggle="as1"') && summary.includes('aria-expanded="false"') && summary.includes('hidden'));
+  ok('итог без большой карточки', !summary.includes('ask-card live'));
+
+  const skippedSummary = askSummaryHtml({ id: 'as2', questions: [{ question: 'Q?' }], skipped: true }, escapeHtml);
+  ok('пропущенный опросник свёрнут аккуратно', skippedSummary.includes('skipped') && skippedSummary.includes('пропущено'));
+
+  const staleSummary = askSummaryHtml({ id: 'as3', questions: [{ question: '<b>Почему?</b>' }] }, escapeHtml);
+  ok('итог без ответа экранирован', staleSummary.includes('&lt;b&gt;') && !staleSummary.includes('<b>Почему'));
+  ok('пустой опросник итога не даёт', askSummaryHtml({ id: 'as4', questions: [] }, escapeHtml) === '');
 }
 
 console.log(`\n──────────────────────────────\n  PASS: ${pass}   FAIL: ${fail}\n`);

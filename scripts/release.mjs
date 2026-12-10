@@ -24,7 +24,8 @@ if (!['patch', 'minor', 'major'].includes(bump)) {
 }
 
 function read(rel) {
-  return fs.readFileSync(path.join(ROOT, rel), 'utf8');
+  // BOM в package.json ломает JSON.parse — срезаем на чтении
+  return fs.readFileSync(path.join(ROOT, rel), 'utf8').replace(/^\uFEFF/, '');
 }
 function write(rel, text) {
   fs.writeFileSync(path.join(ROOT, rel), text);
