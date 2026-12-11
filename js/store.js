@@ -64,6 +64,7 @@ export const DEFAULT_SETTINGS = {
     swipeActions: false,
     density: 'normal',
     bubbleStyle: 'bubbles',
+    bgAnim: true,
     bookMode: false,
     msgAvatars: false,
     bgIntensity: 'low',

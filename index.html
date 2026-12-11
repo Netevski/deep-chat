@@ -136,11 +136,6 @@
     </div>
     <p class="disclaimer">Свой ключ · свои лимиты. Ответы могут содержать ошибки.</p>
   </footer>
-  <nav class="bottom-nav">
-    <button data-nav="chats">Чаты</button>
-    <button data-nav="desk">Стол</button>
-    <button data-nav="settings">Настройки</button>
-  </nav>
 </div>
 
 <!-- ================= drawer ================= -->
@@ -196,14 +191,18 @@
   <div class="sheet-backdrop" data-close-sheet></div>
   <div class="sheet-panel" role="dialog" aria-modal="true" aria-label="Настройки">
     <div class="sheet-head">
-      <h2>Настройки</h2>
+      <button id="btnSettingsBack" class="icon-btn" aria-label="Назад" hidden>
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5 8 12l7 7"/></svg>
+      </button>
+      <h2 id="settingsTitle">Настройки</h2>
       <button class="icon-btn" data-close-sheet aria-label="Закрыть">
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
       </button>
     </div>
 
     <div class="sheet-body">
-      <div class="set-group" data-set-group="api">
+      <div id="settingsRoot" class="set-root"></div>
+      <div class="set-group set-page" data-set-group="api">
         <div class="set-group-head">
           <h3 class="set-group-title">Подключение</h3>
           <p class="set-group-sub">API-ключ, адрес и модель</p>
@@ -250,7 +249,7 @@
         </div>
       </div>
 
-      <div class="set-group" data-set-group="model">
+      <div class="set-group set-page" data-set-group="model">
         <div class="set-group-head">
           <h3 class="set-group-title">Модель и контекст</h3>
           <p class="set-group-sub">температура, промпт, обрезка истории</p>
@@ -264,7 +263,7 @@
 
       <section class="field">
         <label for="skMax">Максимум токенов в ответе</label>
-        <input id="skMax" type="number" min="64" max="8192" step="64" inputmode="numeric">
+        <input id="skMax" type="number" min="64" max="65536" step="64" inputmode="numeric">
       </section>
 
       <section class="field">
@@ -310,7 +309,7 @@
           <span>Сжимать контекст автоматически</span>
         </label>
         <div class="input-row" style="align-items:center;gap:10px">
-          <input id="skMaxCtx" type="number" min="4000" max="131072" step="1000" inputmode="numeric" style="max-width:120px">
+          <input id="skMaxCtx" type="number" min="4000" max="1000000" step="1000" inputmode="numeric" style="max-width:140px">
           <span class="hint" style="margin:0">токенов контекста</span>
         </div>
         <label class="check">
@@ -322,7 +321,7 @@
         </div>
       </div>
 
-      <div class="set-group" data-set-group="look">
+      <div class="set-group set-page" data-set-group="look">
         <div class="set-group-head">
           <h3 class="set-group-title">Оформление и чтение</h3>
           <p class="set-group-sub">темы, шрифты, вид сообщений</p>
@@ -415,6 +414,7 @@
         </div>
         <label class="check"><input id="skBookMode" type="checkbox"><span>Режим книги — узкая колонка для чтения</span></label>
         <label class="check"><input id="skMsgAvatars" type="checkbox"><span>Аватары у сообщений</span></label>
+        <label class="check"><input id="skBgAnim" type="checkbox" checked><span>Анимация фона (дрейф волн)</span></label>
       </section>
 
       <section class="field">
@@ -436,7 +436,7 @@
         </div>
       </div>
 
-      <div class="set-group" data-set-group="desk">
+      <div class="set-group set-page" data-set-group="desk">
         <div class="set-group-head">
           <h3 class="set-group-title">Стол и инструкции</h3>
           <p class="set-group-sub">системы стола, скрытие, опросник</p>
@@ -478,7 +478,7 @@
         </div>
       </div>
 
-      <div class="set-group" data-set-group="data">
+      <div class="set-group set-page" data-set-group="data">
         <div class="set-group-head">
           <h3 class="set-group-title">Данные и копии</h3>
           <p class="set-group-sub">хранилище, экспорт и импорт</p>
@@ -513,7 +513,7 @@
         </div>
       </div>
 
-      <div class="set-group" data-set-group="app">
+      <div class="set-group set-page" data-set-group="app">
         <div class="set-group-head">
           <h3 class="set-group-title">Приложение</h3>
           <p class="set-group-sub">обслуживание, версия, удаление данных</p>
@@ -524,7 +524,7 @@
       <p class="hint">Если после обновления что-то не появилось — нажмите кнопку выше: она сбрасывает кэш и перезагружает приложение.</p>
 
       <button id="btnClearAll" class="btn danger block">Удалить все чаты</button>
-      <p class="about">Deep Chat <span id="appVersion">v1.28.6</span> · свой ключ, свои лимиты.<br>С версии 1.26.1 — опросник, надёжные права ИИ на стол и граф связей.</p>
+      <p class="about">Deep Chat <span id="appVersion">v1.30.1</span> · свой ключ, свои лимиты.<br>С версии 1.26.1 — опросник, надёжные права ИИ на стол и граф связей.</p>
         </div>
       </div>
     </div>

@@ -223,12 +223,52 @@ async function main() {
   check('подсказки про сюжет/персонажа', await evaluate("(document.querySelector('#chips')?.innerText || '').includes('сюжет')"));
   check('композер на месте', await evaluate("!!document.querySelector('#btnSend') && !!document.querySelector('#btnThink')"));
   check('тема по умолчанию — тёмная', (await evaluate('document.documentElement.dataset.theme')) === 'dark');
-  check('настройки открылись без ключа', await evaluate("document.getElementById('settings').hidden === false"));
+  let settingsOpened = false;
+  for (let i = 0; i < 20; i++) {
+    settingsOpened = await evaluate("document.getElementById('settings').hidden === false");
+    if (settingsOpened) break;
+    await sleep(200);
+  }
+  check('настройки открылись без ключа', settingsOpened);
   check('настройки разбиты на категории', await evaluate("document.querySelectorAll('.set-group').length === 6"));
   check('заголовки категорий как в системных настройках', await evaluate("(document.querySelector('.set-group-title')?.textContent || '').includes('Подключение')"));
   check('чипсов навигации больше нет', await evaluate("!document.querySelector('.set-nav')"));
   check('тумблеры интерфейса чата отдельно от стола', await evaluate("!!document.querySelector('#uiTogglesChat [data-ui]') && !!document.querySelector('#uiToggles [data-ui]')"));
   check('тумблер авто-конспекта на месте', await evaluate("!!document.getElementById('skAutoSummary')"));
+  check('корень настроек — список категорий', await evaluate("document.querySelectorAll('.set-root-row').length === 6 && !document.getElementById('settingsRoot').hidden"));
+  await evaluate("document.querySelector('[data-set-page=\"model\"]').click()");
+  await sleep(300);
+  check('подстраница категории открывается', await evaluate("document.querySelector('[data-set-group=\"model\"]').classList.contains('active') && document.getElementById('settingsTitle').textContent.includes('Модель')"));
+  check('кнопка назад видна на подстранице', await evaluate("document.getElementById('btnSettingsBack').hidden === false"));
+  await evaluate("document.getElementById('btnSettingsBack').click()");
+  await sleep(300);
+  check('назад возвращает к корню', await evaluate("!document.getElementById('settingsRoot').hidden && document.getElementById('settingsTitle').textContent === 'Настройки'"));
+  await evaluate(`(() => {
+    const c = document.getElementById('skMaxCtx');
+    c.value = '1000000';
+    c.dispatchEvent(new Event('input', { bubbles: true }));
+    c.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  })()`);
+  await sleep(250);
+  check('контекст 1 000 000 сохраняется', (await evaluate("JSON.parse(localStorage.getItem('dc.settings.v1')).maxContext")) === 1000000);
+  check('поле контекста показывает сохранённое', (await evaluate("document.getElementById('skMaxCtx').value")) === '1000000');
+  await evaluate("window.__dcSet({ maxContext: 64000 })");
+  await evaluate(`(() => {
+    const b = document.getElementById('skBgAnim');
+    b.checked = false;
+    b.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  })()`);
+  await sleep(250);
+  check('анимация фона выключается', (await evaluate("document.documentElement.dataset.bgAnim")) === 'off');
+  await evaluate(`(() => {
+    const b = document.getElementById('skBgAnim');
+    b.checked = true;
+    b.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  })()`);
+  await sleep(200);
   await evaluate(`(() => {
     const head = document.querySelector('#settings .sheet-head');
     head.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: 195, clientY: 100, isPrimary: true }));
@@ -2000,7 +2040,7 @@ async function main() {
   await evaluate("document.getElementById('btnLoadEarlier').click()");
   await sleep(600);
   const virtCount2 = await evaluate("document.querySelectorAll('.messages .msg').length");
-  check('окно расширилось вверх на пакет', virtCount2 === 140, String(virtCount2));
+  check('окно расширилось вверх на пакет', virtCount2 === 120, String(virtCount2));
   check('первое сообщение окна — из догруженной пачки', await evaluate("document.querySelector('.messages .msg')?.dataset.id") === 'virt61');
   check('ранее видимое сообщение осталось в окне', await evaluate("!!document.querySelector('[data-id=\"virt121\"]')"));
   await evaluate("document.getElementById('btnNav').click()");
@@ -2009,7 +2049,7 @@ async function main() {
   await evaluate("document.querySelector('[data-goto=\"virt5\"]').click()");
   await sleep(800);
   const virtCount3 = await evaluate("document.querySelectorAll('.messages .msg').length");
-  check('переход в начало рендерит ограниченное окно', virtCount3 <= 180 && virtCount3 > 100, String(virtCount3));
+  check('переход в начало рендерит ограниченное окно', virtCount3 <= 125 && virtCount3 > 100, String(virtCount3));
   check('целевое сообщение отрисовано', await evaluate("!!document.querySelector('[data-id=\"virt5\"]')"));
   check('появилась кнопка поздних сообщений', await evaluate("!!document.getElementById('btnLoadLater')"));
   const firstVisNow = `(() => {
@@ -2099,7 +2139,7 @@ async function main() {
 
   await call('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
   await sleep(300);
-  check('нижняя навигация видна на телефоне', (await evaluate("getComputedStyle(document.querySelector('.bottom-nav')).display")) === 'flex');
+  check('нижней навигации больше нет', await evaluate("!document.querySelector('.bottom-nav')"));
   check('стрелки на графе', await evaluate("(() => { const d = window.__dcState().desk; return true; })()"));
 
   console.log('\n== Выход из режима книги ==');

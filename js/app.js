@@ -21,7 +21,7 @@ import {
 } from './ask.js';
 
 /* ------------------------------- helpers ------------------------------- */
-const APP_VERSION = '1.28.6';
+const APP_VERSION = '1.30.1';
 const BOOT_TS = Date.now();
 const dicePlayed = new Map();
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -394,6 +394,7 @@ function applyReading() {
   const exitBook = document.getElementById('btnExitBook');
   if (exitBook) exitBook.hidden = ui.bookMode !== true;
   root.dataset.bgPattern = ui.bgPattern || 'waves';
+  root.dataset.bgAnim = ui.bgAnim === false ? 'off' : 'on';
 }
 
 function applyAccent() {
@@ -601,7 +602,7 @@ function noteDoneMessage(m) {
 const VIRTUAL_MIN = 120;
 const VIRTUAL_WINDOW = 80;
 const VIRTUAL_BATCH = 60;
-const VIEW_MAX = 180; // верхняя граница числа DOM-узлов окна (и вверх, и вниз)
+const VIEW_MAX = 120; // верхняя граница числа DOM-узлов окна (и вверх, и вниз)
 let viewAnchorId = null;      // id первого сообщения в окне (null — нижнее окно)
 let viewAnchorIdx = 0;        // индекс якоря: запасной вариант, если сообщение удалили
 let viewChatId = null;
@@ -772,10 +773,15 @@ function firstVisibleMessageId() {
   const sc = el.scroller;
   if (!sc) return null;
   const top = sc.getBoundingClientRect().top + 4;
-  for (const n of el.messages.querySelectorAll('.msg')) {
-    if (n.getBoundingClientRect().bottom > top) return n.dataset.id || null;
+  const nodes = el.messages.querySelectorAll('.msg');
+  let lo = 0;
+  let hi = nodes.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (nodes[mid].getBoundingClientRect().bottom > top) hi = mid;
+    else lo = mid + 1;
   }
-  return null;
+  return lo < nodes.length ? (nodes[lo].dataset.id || null) : null;
 }
 
 function restoreAnchorScroll(chat) {
@@ -939,6 +945,10 @@ function withStreamCaret(html, m, content) {
   return at > 0 ? html.slice(0, at) + caret + html.slice(at) : html;
 }
 
+/** Кэш готовых тел завершённых сообщений: renderAll перерисовывает ленту
+    целиком, а markdown-парсинг каждого сообщения — самая дорогая часть. */
+const aiHtmlCache = new Map();
+
 function aiBodyHtml(m) {
   if (m.error) {
     return (
@@ -950,6 +960,20 @@ function aiBodyHtml(m) {
   }
   const content = m._display !== undefined ? m._display : (m.content || '');
   const evs = (m.events || []).filter((e) => e && e.visible !== false && Number.isFinite(e.at) && e.at <= content.length);
+  // Не кэшируем сообщения с tool-событиями: их html зависит от времени
+  // (ev-in/anim-dice классы), кэш запекал бы анимации навсегда.
+  // И не кэшируем огромные тела — ключ и значение держат копию текста.
+  const cacheKey = (!m.pending && m._display === undefined && !evs.length && content.length < 20000)
+    ? m.id + '\n' + content
+    : null;
+  if (cacheKey && aiHtmlCache.has(cacheKey)) return aiHtmlCache.get(cacheKey);
+  const done = (html) => {
+    if (cacheKey) {
+      aiHtmlCache.set(cacheKey, html);
+      if (aiHtmlCache.size > 250) aiHtmlCache.delete(aiHtmlCache.keys().next().value);
+    }
+    return html;
+  };
 
   if (evs.length) {
     let out = '';
@@ -965,12 +989,12 @@ function aiBodyHtml(m) {
     if (prev < content.length) out += renderMarkdown(content.slice(prev));
     if (!out) out = renderMarkdown(content);
     if (m.pending && !m.content) out += '<div class="typing"><i></i><i></i><i></i></div>';
-    return withStreamCaret(out, m, content);
+    return done(withStreamCaret(out, m, content));
   }
 
   if (!content && m.pending) return '<div class="typing"><i></i><i></i><i></i></div>';
   if (!content) return '';
-  return withStreamCaret(renderMarkdown(content), m, content);
+  return done(withStreamCaret(renderMarkdown(content), m, content));
 }
 
 const expandedMsgs = new Set();
@@ -1020,6 +1044,7 @@ function messageNode(m, isLast) {
   const body = document.createElement('div');
   body.className = 'ai-body';
   body.innerHTML = aiBodyHtml(m);
+  body._lastHtml = body.innerHTML;
   node.appendChild(body);
   paintAsk(node, m);
 
@@ -1193,11 +1218,13 @@ function updateMessageNode(m) {
       const head = node.querySelector('.ai-head');
       if (head) head.insertAdjacentHTML('afterend', reasoningHtml(m));
       rbox = node.querySelector('.reasoning');
+      const rb0 = rbox?.querySelector('.reasoning-body');
+      if (rb0) rb0._lastHtml = rb0.innerHTML;
     } else {
       const rb = rbox.querySelector('.reasoning-body');
       if (rb) {
         const html = renderMarkdown(m.reasoning).replace(/^<div class="md">|<\/div>$/g, '');
-        if (rb.innerHTML !== html) rb.innerHTML = html;
+        if (rb._lastHtml !== html) { rb.innerHTML = html; rb._lastHtml = html; }
       }
       const rl = rbox.querySelector('.rl');
       if (rl) rl.textContent = m.pending ? 'Размышляет…' : 'Размышления';
@@ -1211,9 +1238,10 @@ function updateMessageNode(m) {
   const body = node.querySelector('.ai-body');
   if (body) {
     const html = aiBodyHtml(m);
-    if (body.innerHTML !== html) {
+    if (body._lastHtml !== html) {
       captureAskState(body.querySelector('.ask-card.live'));
       body.innerHTML = html;
+      body._lastHtml = html;
     }
   }
   paintAsk(node, m);
@@ -1570,7 +1598,7 @@ async function runCompletion(chat, asst) {
   const built = buildPayload(history, {
     systemPrompt,
     maxContext: Number(settings.maxContext) || 64000,
-    reserveOutput: Number(settings.maxTokens) || 4096,
+    reserveOutput: Math.min(Number(settings.maxTokens) || 4096, Math.max(0, (Number(settings.maxContext) || 64000) - 1500)),
     autoTrim: settings.autoTrim !== false,
     // схемы инструментов уходят в тот же запрос — учитываем их в бюджете
     toolsTokens: toolsTokens(tools),
@@ -1597,7 +1625,13 @@ async function runCompletion(chat, asst) {
 
   const revealDone = revealOn ? new Promise((res) => { revealResolve = res; }) : null;
 
-  const paintRevealed = () => {
+  let lastRevealPaint = 0;
+  const paintRevealed = (force = false) => {
+    // полный markdown-рендер растущего текста каждый кадр — главный тормоз
+    // на телефоне; красим не чаще 80 мс (финальный кадр — всегда)
+    const now = performance.now();
+    if (!force && !flushFast && now - lastRevealPaint < 80) return;
+    lastRevealPaint = now;
     asst._display = (asst.content || '').slice(0, Math.floor(shown));
     const cap = captureScrollPos();
     updateMessageNode(asst);
@@ -1611,7 +1645,7 @@ async function runCompletion(chat, asst) {
     const len = (asst.content || '').length;
     if (abort?.signal.aborted && shown < len) {
       shown = len;
-      paintRevealed();
+      paintRevealed(true);
       if (revealResolve) { revealResolve(); revealResolve = null; }
       return;
     }
@@ -4596,7 +4630,7 @@ function snapshotChat(chat, label) {
     label,
     messages: JSON.parse(JSON.stringify(chat.messages)),
   });
-  chat.snapshots = chat.snapshots.slice(0, 15);
+  chat.snapshots = chat.snapshots.slice(0, 6);
 }
 
 
@@ -5144,6 +5178,7 @@ function fillSettingsForm() {
     $('#skBgPattern').value = settings.ui?.bgPattern || 'waves';
     $('#skBookMode').checked = settings.ui?.bookMode === true;
     $('#skMsgAvatars').checked = settings.ui?.msgAvatars !== false;
+    if ($('#skBgAnim')) $('#skBgAnim').checked = settings.ui?.bgAnim !== false;
   }
   const accent = $('#skAccent');
   if (accent) accent.value = /^#[0-9a-f]{6}$/i.test(settings.accent || '') ? settings.accent : '#4d6bfe';
@@ -5230,6 +5265,7 @@ async function refreshBackupNote() {
 function openSettings() {
   fillSettingsForm();
   el.settings.hidden = false;
+  showSettingsPage(settingsPage);
   el.btnModel.classList.add('open');
   $('#testResult').textContent = '';
   $('#testResult').className = 'test-result';
@@ -5861,7 +5897,62 @@ function bindSheetSwipeDown() {
 
 /* -------------------------------- события -------------------------------- */
 
+/* Страницы настроек: корень-список категорий -> подстраница секции.
+   Последняя открытая страница запоминается между открытиями. */
+let settingsPage = null;
+let settingsPagesBound = false;
+
+function showSettingsPage(page) {
+  settingsPage = page;
+  const root = document.getElementById('settingsRoot');
+  const back = document.getElementById('btnSettingsBack');
+  const title = document.getElementById('settingsTitle');
+  $$('.set-group.set-page').forEach((g) => g.classList.toggle('active', g.dataset.setGroup === page));
+  if (root) root.hidden = !!page;
+  if (back) back.hidden = !page;
+  if (title) {
+    const g = page ? $(`.set-group[data-set-group="${page}"]`) : null;
+    title.textContent = page ? (g?.querySelector('.set-group-title')?.textContent || 'Настройки') : 'Настройки';
+  }
+  try { localStorage.setItem('dc.settings.page.v1', page || ''); } catch { /* ignore */ }
+  const body = document.querySelector('#settings .sheet-body');
+  if (body) body.scrollTop = 0;
+  try {
+    const target = page ? back : root?.querySelector('.set-root-row');
+    target?.focus?.({ preventScroll: true });
+  } catch { /* ignore */ }
+}
+
+function bindSettingsPages() {
+  if (settingsPagesBound) return;
+  settingsPagesBound = true;
+  const root = document.getElementById('settingsRoot');
+  if (root && !root.children.length) {
+    $$('.set-group.set-page').forEach((g) => {
+      const name = g.dataset.setGroup;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'set-root-row';
+      btn.dataset.setPage = name;
+      btn.setAttribute('aria-label', g.querySelector('.set-group-title')?.textContent || name);
+      const PAGE_ICONS = { api: '🔑', model: '⚙️', look: '🎨', desk: '🧰', data: '💾', app: '🛠' };
+      btn.innerHTML = '<span class="set-group-ico" aria-hidden="true">' + escapeHtml(g.querySelector('.set-group-ico')?.textContent || PAGE_ICONS[name] || '•') + '</span>'
+        + '<span class="set-root-texts"><span class="set-root-title">' + escapeHtml(g.querySelector('.set-group-title')?.textContent || name) + '</span>'
+        + '<span class="set-root-sub">' + escapeHtml(g.querySelector('.set-group-sub')?.textContent || '') + '</span></span>'
+        + '<span class="set-root-chev" aria-hidden="true">›</span>';
+      btn.addEventListener('click', () => showSettingsPage(name));
+      root.appendChild(btn);
+    });
+  }
+  $('#btnSettingsBack')?.addEventListener('click', () => showSettingsPage(null));
+  try {
+    const saved = localStorage.getItem('dc.settings.page.v1');
+    if (saved && $(`.set-group[data-set-group="${saved}"]`)) settingsPage = saved;
+  } catch { /* ignore */ }
+}
+
 function bindSettings() {
+  bindSettingsPages();
   const save = (patch) => {
     settings = { ...settings, ...patch };
     saveSettings(settings);
@@ -5877,8 +5968,10 @@ function bindSettings() {
     $('#tempVal').textContent = e.target.value;
     save({ temperature: Number(e.target.value) });
   });
-  $('#skMax').addEventListener('input', (e) => save({ maxTokens: clamp(Number(e.target.value) || 4096, 64, 8192) }));
-  $('#skMaxCtx').addEventListener('input', (e) => save({ maxContext: clamp(Number(e.target.value) || 64000, 4000, 131072) }));
+  $('#skMax').addEventListener('input', (e) => save({ maxTokens: clamp(Number(e.target.value) || 4096, 64, 65536) }));
+  $('#skMax').addEventListener('change', (e) => { const v = clamp(Number(e.target.value) || 4096, 64, 65536); e.target.value = String(v); save({ maxTokens: v }); });
+  $('#skMaxCtx').addEventListener('input', (e) => save({ maxContext: clamp(Number(e.target.value) || 64000, 4000, 1000000) }));
+  $('#skMaxCtx').addEventListener('change', (e) => { const v = clamp(Number(e.target.value) || 64000, 4000, 1000000); e.target.value = String(v); save({ maxContext: v }); });
   $('#skAutoTrim').addEventListener('change', (e) => save({ autoTrim: e.target.checked }));
   $('#skAutoSummary')?.addEventListener('change', (e) => save({ autoSummary: e.target.checked }));
   $('#skSmooth').addEventListener('change', (e) => save({ smoothOutput: e.target.checked }));
@@ -6003,6 +6096,9 @@ function bindSettings() {
           clean[k] = val;
         }
       }
+      if (clean.maxContext !== undefined) clean.maxContext = clamp(Number(clean.maxContext) || 64000, 4000, 1000000);
+      if (clean.maxTokens !== undefined) clean.maxTokens = clamp(Number(clean.maxTokens) || 4096, 64, 65536);
+      if (clean.ui && 'bgAnim' in clean.ui) clean.ui.bgAnim = !(clean.ui.bgAnim === false || clean.ui.bgAnim === 'false');
       settings = { ...settings, ...clean, ui: { ...settings.ui, ...(clean.ui || {}) } };
       saveSettings(settings);
       fillSettingsForm();
@@ -6033,6 +6129,7 @@ function bindSettings() {
   $('#skBgPattern')?.addEventListener('change', (e) => saveUi({ bgPattern: e.target.value }));
   $('#skBookMode')?.addEventListener('change', (e) => setBookMode(e.target.checked));
   $('#skMsgAvatars')?.addEventListener('change', (e) => saveUi({ msgAvatars: e.target.checked }));
+  $('#skBgAnim')?.addEventListener('change', (e) => saveUi({ bgAnim: e.target.checked }));
 
   $('#skAccent')?.addEventListener('input', (e) => { settings = { ...settings, accent: e.target.value }; saveSettings(settings); applyAccent(); });
   $('#btnAccentReset')?.addEventListener('click', () => { settings = { ...settings, accent: '' }; saveSettings(settings); applyAccent(); const a = $('#skAccent'); if (a) a.value = '#4d6bfe'; markGenrePresets(); toast('Акцент сброшен'); });
@@ -6107,7 +6204,8 @@ function bindEvents() {
   $$('[data-close-menu]', el.chatMenu).forEach((n) => n.addEventListener('click', closeChatMenu));
 
   el.btnModel.addEventListener('click', openSettings);
-  el.search.addEventListener('input', renderChatList);
+  let chatSearchT = null;
+  el.search.addEventListener('input', () => { clearTimeout(chatSearchT); chatSearchT = setTimeout(renderChatList, 140); });
 
   /* ---- авторский стол ---- */
   $('#btnDesk').addEventListener('click', () => openDesk('grid'));
@@ -6695,7 +6793,7 @@ function bindEvents() {
     if (Math.hypot(e.clientX - minimapDrag.sx, e.clientY - minimapDrag.sy) > 4) minimapDrag.moved = true;
     const w = el.minimap.offsetWidth;
     const h = el.minimap.offsetHeight;
-    const bottomPad = window.matchMedia('(max-width: 600px)').matches ? 70 : 6;
+    const bottomPad = window.matchMedia('(max-width: 600px)').matches ? 12 : 6;
     const x = Math.min(window.innerWidth - w - 6, Math.max(6, e.clientX - minimapDrag.dx));
     const y = Math.min(window.innerHeight - h - bottomPad, Math.max(6, e.clientY - minimapDrag.dy));
     el.minimap.style.left = x + 'px';
@@ -6715,12 +6813,6 @@ function bindEvents() {
   el.minimap.addEventListener('pointerup', endMinimap);
   el.minimap.addEventListener('pointercancel', endMinimap);
 
-  document.querySelectorAll('[data-nav]').forEach((b) => b.addEventListener('click', () => {
-    const v = b.dataset.nav;
-    if (v === 'chats') openDrawer();
-    else if (v === 'desk') openDesk('grid');
-    else openSettings();
-  }));
   $('#btnNav').addEventListener('click', openMessageList);
   $('#btnMode').addEventListener('click', openModeSheet);
   $('#minimap').addEventListener('click', (e) => {
@@ -6868,7 +6960,7 @@ function bindEvents() {
     const distNow = el.scroller.scrollHeight - el.scroller.scrollTop - el.scroller.clientHeight;
     if (distNow < 140) followTail = true;
     else if (distNow > 240) followTail = false;
-    document.documentElement.classList.add('scrolling');
+    if (!document.documentElement.classList.contains('scrolling')) document.documentElement.classList.add('scrolling');
     clearTimeout(scrollIdleTimer);
     scrollIdleTimer = setTimeout(() => document.documentElement.classList.remove('scrolling'), 150);
     clearTimeout(scrollSaveTimer);
@@ -7082,7 +7174,7 @@ function bindEvents() {
     if (e.key !== 'Escape') return;
     if (!$('#deskEditor').hidden) closeEditor();
     else if (!$('#deskMenu').hidden) $('#deskMenu').hidden = true;
-    else if (!el.settings.hidden) closeSettings();
+    else if (!el.settings.hidden) { if (settingsPage) showSettingsPage(null); else closeSettings(); }
     else if (!el.chatMenu.hidden) closeChatMenu();
     else if (!elDesk().hidden) closeDesk();
     else if (!el.drawer.hidden) closeDrawer();
