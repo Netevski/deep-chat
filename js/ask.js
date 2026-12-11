@@ -84,6 +84,7 @@ export function normalizeQuestions(raw) {
   const intro = text(args.intro, 300);
   const list = Array.isArray(args.questions) ? args.questions : [];
   const questions = [];
+  const seenQuestions = new Set();
 
   for (const item of list) {
     if (questions.length >= ASK_LIMITS.questions) break;
@@ -91,6 +92,9 @@ export function normalizeQuestions(raw) {
     if (!source) continue;
     const question = text(source.question ?? source.text ?? source.q, ASK_LIMITS.questionLength);
     if (!question) continue;
+    const qKey = question.toLowerCase();
+    if (seenQuestions.has(qKey)) continue;
+    seenQuestions.add(qKey);
 
     const seen = new Set();
     const options = [];
@@ -108,8 +112,8 @@ export function normalizeQuestions(raw) {
     let maxSelections = null;
     if (multiple) {
       const rawMax = Number(source.maxSelections ?? source.max ?? source.limitSelections);
-      if (Number.isFinite(rawMax) && rawMax >= 2) {
-        maxSelections = Math.min(options.length, Math.floor(rawMax));
+      if (Number.isFinite(rawMax) && rawMax >= 1) {
+        maxSelections = Math.max(2, Math.min(options.length, Math.floor(rawMax)));
       }
     }
 
@@ -132,6 +136,7 @@ export function askSignature(ask, live) {
   if (!ask) return '';
   return JSON.stringify({
     id: ask.id,
+    intro: ask.intro || '',
     live: !!live,
     skipped: !!ask.skipped,
     answers: (ask.answers || []).map((a) => [a.q, a.a, a.picks || a.selected || null]),
@@ -155,6 +160,8 @@ export function askCardHtml(ask, esc, { live = false } = {}) {
   const skipped = ask.skipped === true;
   const open = live && !answered && !skipped;
   const total = ask.questions.length;
+  // id из импорта мог содержать пробелы/кавычки — для DOM-id чистим жёстко
+  const safeAskId = String(ask.id || 'ask').replace(/[^\w-]/g, '-');
 
   const status = open
     ? '<span class="ask-status live"><i class="ask-dot-live" aria-hidden="true"></i>ждёт ответ</span>'
@@ -180,9 +187,10 @@ export function askCardHtml(ask, esc, { live = false } = {}) {
   // виден один вопрос, переключаться можно в любую сторону.
   const steps = open
     ? '<div class="ask-steps" role="tablist" aria-label="Вопросы">'
+      + '<span class="ask-tab-ind" aria-hidden="true"></span>'
       + ask.questions.map((q, qi) => (
         '<button type="button" class="ask-tab' + (qi === 0 ? ' current' : '') + '" data-ask-tab="' + qi + '"'
-        + ' role="tab" aria-selected="' + (qi === 0 ? 'true' : 'false') + '"'
+        + ' role="tab" aria-controls="ask-q-' + safeAskId + '-' + qi + '-panel" aria-selected="' + (qi === 0 ? 'true' : 'false') + '"'
         + ' aria-label="Вопрос ' + (qi + 1) + ': ' + e(q.question) + '">'
         + '<span class="ask-tab-num">' + (qi + 1) + '</span>'
         + '<span class="ask-tab-check" aria-hidden="true">' + CHECK_SVG + '</span>'
@@ -209,8 +217,13 @@ export function askCardHtml(ask, esc, { live = false } = {}) {
             : [],
     );
 
+    // maxSelections из импортированной карточки мог быть строкой — рендерим только целое число
+    const maxSelRaw = Number(q.maxSelections);
+    const maxSel = (q.options || []).length > 1 && Number.isInteger(maxSelRaw) && maxSelRaw >= 2
+      ? Math.min(maxSelRaw, (q.options || []).length)
+      : null;
     const kind = q.multiple
-      ? '<span class="ask-kind multi">можно несколько' + (q.maxSelections ? ' · до ' + q.maxSelections : '') + '</span>'
+      ? '<span class="ask-kind multi">можно несколько' + (maxSel ? ' · до ' + maxSel : '') + '</span>'
       : (q.options || []).length ? '<span class="ask-kind single">один ответ</span>' : '';
 
     const options = (q.options || []).map((opt, oi) => {
@@ -233,7 +246,7 @@ export function askCardHtml(ask, esc, { live = false } = {}) {
 
     const count = q.multiple
       ? '<div class="ask-count" data-ask-count="' + qi + '" aria-live="polite">'
-        + 'Выбрано: ' + picked.size + (q.maxSelections ? ' из ' + q.maxSelections : '') + '</div>'
+        + 'Выбрано: ' + picked.size + (maxSel ? ' из ' + maxSel : '') + '</div>'
       : '';
 
     const answerBlock = answered && answer
@@ -242,12 +255,13 @@ export function askCardHtml(ask, esc, { live = false } = {}) {
         + '<span class="ask-answer-text">' + e(answer) + '</span></span></div>'
       : '';
 
-    const qid = 'ask-q-' + e(ask.id) + '-' + qi;
-    return '<li class="ask-q" style="--qi:' + qi + '"' + (open && qi > 0 ? ' hidden' : '') + '>'
+    const qid = 'ask-q-' + safeAskId + '-' + qi;
+    return '<li class="ask-q" style="--qi:' + qi + '"' + (open && qi > 0 ? ' hidden' : '')
+      + (open ? ' role="tabpanel" id="' + qid + '-panel" aria-labelledby="' + qid + '"' : '') + '>'
       + '<div class="ask-q-head"><span class="ask-num" aria-hidden="true">' + String(qi + 1).padStart(2, '0') + '</span>'
       + '<span class="ask-text" id="' + qid + '">' + e(q.question) + '</span>' + kind + '</div>'
       + (options ? '<div class="ask-opts' + (q.multiple ? ' multi' : '') + '" role="group" aria-labelledby="' + qid + '"'
-        + (q.maxSelections ? ' data-max="' + q.maxSelections + '"' : '') + '>' + options + '</div>' : '')
+        + (maxSel ? ' data-max="' + maxSel + '"' : '') + '>' + options + '</div>' : '')
       + freeInput
       + count
       + answerBlock
@@ -345,9 +359,13 @@ export function collectAnswers(questions, rows) {
   (questions || []).forEach((q, index) => {
     const row = (rows || []).find((r) => r.index === index);
     if (!row) return;
-    const picked = Array.isArray(row.picks) ? row.picks.filter(Boolean) : [];
+    const validPicks = Array.isArray(q.options) && q.options.length ? new Set(q.options) : null;
+    const picked = (Array.isArray(row.picks) ? row.picks.filter(Boolean) : [])
+      .filter((p, i, arr) => arr.indexOf(p) === i)
+      .filter((p) => !validPicks || validPicks.has(p));
     const parts = [...picked];
-    const free = String(row.free || '').trim();
+    const freeRaw = String(row.free || '').trim();
+    const free = freeRaw && !picked.includes(freeRaw) ? freeRaw : '';
     if (free) parts.push(free);
     if (!parts.length) return;
     out.push({

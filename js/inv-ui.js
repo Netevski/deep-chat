@@ -39,7 +39,7 @@ export function invHtml(desk, escapeHtml, tagChips, ui = {}) {
     : scoped;
 
   const totalWeight = items.reduce((a, it) => a + (Number(it.weight) || 0) * (Number(it.qty) || 1), 0);
-  const limit = perChar && active?.weightLimit ? active.weightLimit : inv.weight.limit;
+  const limit = Number(perChar && active?.weightLimit ? active.weightLimit : inv.weight.limit) || 0;
   const money = perChar && active ? (active.money || { name: 'золото', amount: 0 }) : inv.money;
   const weightPct = limit > 0 ? Math.min(100, (totalWeight / limit) * 100) : 0;
 
@@ -86,7 +86,7 @@ export function invHtml(desk, escapeHtml, tagChips, ui = {}) {
         ${tagChips(it, escapeHtml)}
         ${(it.stats || []).length ? `<div class="card-meta">${it.stats.map((s) => escapeHtml(s.k) + ': ' + escapeHtml(s.v)).join(' · ')}</div>` : ''}
         <div class="card-meta">${[
-          inv.weight.enabled && it.weight ? `${it.weight} кг/шт` : '',
+          inv.weight.enabled && it.weight ? `${Number(it.weight) || 0} кг/шт` : '',
           !perChar && chars.length && it.owner ? `владелец: ${escapeHtml(chars.find((c) => c.id === it.owner)?.name || '—')}` : '',
           slotsOn && it.slot ? `слот: ${escapeHtml(slotMap.get(it.slot) || '')}` : '',
         ].filter(Boolean).join(' · ')}</div>
@@ -169,7 +169,7 @@ export function invHtml(desk, escapeHtml, tagChips, ui = {}) {
       <span>Вес: <b>${totalWeight.toFixed(1)}</b> / ${inv.weight.enabled ? limit + ' кг' : '—'}
         ${inv.weight.enabled && totalWeight > limit ? '<span class="badge warn">перегруз</span>' : ''}</span>
       ${inv.weight.enabled && ui?.weightBar !== false ? `<div class="weight-bar${totalWeight > limit ? ' over' : totalWeight > limit * 0.8 ? ' near' : ''}" title="Вес: ${totalWeight.toFixed(1)} из ${limit} кг"><div class="weight-fill" style="width:${weightPct.toFixed(1)}%"></div></div>` : ''}
-      ${inv.money.enabled ? `<span>${escapeHtml(money.name)}: <b>${money.amount}</b></span>` : ''}
+      ${inv.money.enabled ? `<span>${escapeHtml(money.name)}: <b>${Number(money.amount) || 0}</b></span>` : ''}
       <span class="spacer-v"></span>
       <button class="mini-btn" data-a="${perChar ? 'charweight' : 'weightlimit'}">лимит</button>
       <button class="mini-btn" data-a="${perChar ? 'charmoney' : 'moneyedit'}">деньги</button>

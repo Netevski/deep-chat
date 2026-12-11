@@ -229,6 +229,18 @@ async function main() {
   check('чипсов навигации больше нет', await evaluate("!document.querySelector('.set-nav')"));
   check('тумблеры интерфейса чата отдельно от стола', await evaluate("!!document.querySelector('#uiTogglesChat [data-ui]') && !!document.querySelector('#uiToggles [data-ui]')"));
   check('тумблер авто-конспекта на месте', await evaluate("!!document.getElementById('skAutoSummary')"));
+  await evaluate(`(() => {
+    const head = document.querySelector('#settings .sheet-head');
+    head.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: 195, clientY: 100, isPrimary: true }));
+    document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: 195, clientY: 240 }));
+    document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: 195, clientY: 240 }));
+    return true;
+  })()`);
+  await sleep(500);
+  check('шторка настроек закрывается свайпом вниз по шапке', await evaluate("document.getElementById('settings').hidden === true"));
+  await evaluate("document.getElementById('btnSettings').click()");
+  await sleep(300);
+  check('настройки открываются снова', await evaluate("document.getElementById('settings').hidden === false"));
 
   console.log('\n== Стол на пустом профиле (баг с пустыми плитками) ==');
   await evaluate("document.getElementById('settings').hidden = true");
@@ -375,6 +387,24 @@ async function main() {
   await sleep(400);
   check('правка отменена', (await evaluate("document.querySelector('.msg-user .bubble').textContent")).includes('стриминг'));
 
+  await evaluate(`(() => {
+    const c = window.__dcState().chat;
+    const um = c.messages.find((m) => m.role === 'user');
+    window.__userMsgBackup = um?.content;
+    if (um) { um.content = '*действие* и **важно** (тихо) \`код\`'; window.__dcRefresh(); }
+    return true;
+  })()`);
+  await sleep(350);
+  check('звёздочки пользователя — жирные', await evaluate("!!document.querySelector('.msg-user .u-star')"));
+  check('скобки пользователя приглушены', await evaluate("!!document.querySelector('.msg-user .u-paren')"));
+  await evaluate(`(() => {
+    const c = window.__dcState().chat;
+    const um = c.messages.find((m) => m.role === 'user');
+    if (um) { um.content = window.__userMsgBackup; window.__dcRefresh(); }
+    return true;
+  })()`);
+  await sleep(300);
+
   await evaluate("document.querySelector('[data-delmsg]').click()");
   await sleep(300);
   await evaluate("document.querySelector('.ui-dialog-ok')?.click()");
@@ -412,6 +442,12 @@ async function main() {
     return JSON.stringify({ compTop: Math.round(c.top), compBottom: Math.round(c.bottom), compW: Math.round(c.width), topBottom: Math.round(t.bottom), h: window.innerHeight });
   })()`));
   check('композер целиком в экране', box.compBottom <= box.h + 1 && box.compTop > box.topBottom, JSON.stringify(box));
+
+  check('таблица обёрнута карточкой с инструментами', await evaluate("!!document.querySelector('.table-wrap .md-table') && !!document.querySelector('[data-copy-table]') && !!document.querySelector('[data-download-table]')"));
+  await evaluate("document.querySelector('[data-copy-table]')?.click()");
+  await sleep(300);
+  check('копирование таблицы подтверждает действием', (await evaluate("document.querySelector('[data-copy-table]')?.textContent || ''")).includes('Скопировано'));
+  check('кнопка таблицы получает copied-состояние', await evaluate("document.querySelector('[data-copy-table]')?.classList.contains('copied') === true"));
 
   console.log('\n== Скриншоты ==');
   await shot('mobile-chat.png');
@@ -694,7 +730,8 @@ async function main() {
   await evaluate("document.querySelector('[data-a=\"tool\"][data-v=\"dice\"]').click()");
   await sleep(200);
   await evaluate("document.querySelector('[data-a=\"quickdice\"][data-v=\"d20\"]').click()");
-  await sleep(250);
+  check('кубик запускает анимацию броска', await evaluate("document.querySelector('.dice-result')?.classList.contains('rolling') === true"));
+  await sleep(600);
   const roll = Number(await evaluate("document.querySelector('.dice-result').textContent"));
   check('d20 дал 1..20', Number.isFinite(roll) && roll >= 1 && roll <= 20, String(roll));
   check('бросок попал в журнал', (await evaluate("document.querySelectorAll('.log-row').length")) >= 1);
@@ -939,6 +976,7 @@ async function main() {
   await evaluate("document.querySelectorAll('.ask-card .ask-q')[0].querySelector('.ask-opt').click()");
   await sleep(150);
   check('вариант выбран', (await evaluate("document.querySelector('.ask-card .ask-opt[aria-pressed=\"true\"]')?.textContent.trim()")) === 'в лес');
+  check('индикатор вкладок опросника на месте', await evaluate("!!document.querySelector('.ask-card .ask-tab-ind')"));
   check('вкладка первого вопроса отмечена сделанной', await evaluate("document.querySelector('[data-ask-tab=\"0\"]').classList.contains('done')"));
   check('второй вопрос скрыт до перехода', await evaluate("document.querySelectorAll('.ask-card .ask-q')[1].hidden === true"));
   await evaluate("document.querySelector('[data-ask-next]').click()");
@@ -989,8 +1027,9 @@ async function main() {
   check('итог разворачивается в полную карточку', await evaluate("!!document.querySelector('.ask-summary-detail .ask-answer')"));
   check('выбранные варианты подсвечены после разворота', await evaluate("document.querySelectorAll('.ask-summary-detail .ask-opt.picked').length >= 3"));
   check('кнопка итога показывает развёрнутость', await evaluate("document.querySelector('[data-ask-toggle]').getAttribute('aria-expanded') === 'true'"));
+  check('итог разворачивается с анимацией', await evaluate("document.querySelector('.ask-summary')?.classList.contains('expanded') === true"));
   await evaluate("document.querySelector('[data-ask-toggle]').click()");
-  await sleep(200);
+  await sleep(450);
   check('итог сворачивается обратно', await evaluate("document.querySelector('.ask-summary-detail').hidden === true"));
 
   await call('Page.reload');
@@ -1351,7 +1390,7 @@ async function main() {
   const nodeAfterEdit = await evaluate("JSON.stringify((() => { const n = window.__dcState().desk.map.nodes[0]; return n ? { x: n.x, y: n.y } : null; })())");
   check('в правке узел двигается', nodeAfterEdit !== nodeAfterView, nodeAfterView + ' -> ' + nodeAfterEdit);
 
-  check('жесты графа не зумят страницу', await evaluate("getComputedStyle(document.getElementById('mapGraph')).touchAction === 'none'"));
+  check('в правке граф пропускает вертикальный скролл, узел — нет', await evaluate("getComputedStyle(document.getElementById('mapGraph')).touchAction === 'pan-y' && getComputedStyle(document.querySelector('#mapGraph .mg-node')).touchAction === 'none'"));
   await evaluate("document.querySelector('[data-a=\"mapmode\"][data-v=\"view\"]')?.click()");
   await sleep(300);
 

@@ -2,7 +2,7 @@
 <html lang="ru" data-theme="dark">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="color-scheme" content="dark light">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https: wss:; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
 <meta name="theme-color" content="#0f1117">
@@ -15,10 +15,17 @@
 <meta name="apple-mobile-web-app-title" content="Deep Chat">
 <link rel="icon" href="icons/icon-192.png" sizes="192x192">
 <script>
-  // тема применяется до первой отрисовки, чтобы не было вспышки
+  // тема применяется до первой отрисовки, чтобы не было вспышки;
+  // цвета статус-бара повторяем здесь, иначе до загрузки модуля он тёмный всегда
   try {
     var st = JSON.parse(localStorage.getItem('dc.settings.v1') || '{}');
     if (st && st.theme) document.documentElement.dataset.theme = st.theme;
+    var COLORS = { dark: '#0b0d14', oled: '#000000', light: '#f2f5fb', sepia: '#f6ebd4', midnight: '#060a18', forest: '#06120c', crimson: '#15070b' };
+    var th = (st && st.theme) || document.documentElement.dataset.theme || 'dark';
+    var tc = document.querySelector('meta[name="theme-color"]');
+    if (tc && COLORS[th]) tc.setAttribute('content', COLORS[th]);
+    var sb = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
+    if (sb) sb.setAttribute('content', (th === 'light' || th === 'sepia') ? 'default' : 'black-translucent');
   } catch (e) {}
 </script>
 <link rel="stylesheet" href="css/styles.css">
@@ -105,7 +112,7 @@
     <div class="composer" id="composer">
       <textarea id="input" rows="1" placeholder="Спросите что угодно…" enterkeyhint="enter" autocomplete="off"></textarea>
       <div class="composer-bar">
-        <button id="btnThink" class="chip-btn" aria-pressed="false" title="Модель deepseek-reasoner: сначала рассуждает, потом отвечает">
+        <button id="btnThink" class="chip-btn" aria-pressed="false" aria-label="Глубокое размышление" title="Модель deepseek-reasoner: сначала рассуждает, потом отвечает">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a5 5 0 0 0-3 9v2h6v-2a5 5 0 0 0-3-9Z"/><path d="M9.5 18h5M10.5 21h3"/></svg>
           <span>Глубокое размышление</span>
         </button>
@@ -517,7 +524,7 @@
       <p class="hint">Если после обновления что-то не появилось — нажмите кнопку выше: она сбрасывает кэш и перезагружает приложение.</p>
 
       <button id="btnClearAll" class="btn danger block">Удалить все чаты</button>
-      <p class="about">Deep Chat <span id="appVersion">v1.28.0</span> · свой ключ, свои лимиты.<br>С версии 1.26.1 — опросник, надёжные права ИИ на стол и граф связей.</p>
+      <p class="about">Deep Chat <span id="appVersion">v1.28.6</span> · свой ключ, свои лимиты.<br>С версии 1.26.1 — опросник, надёжные права ИИ на стол и граф связей.</p>
         </div>
       </div>
     </div>

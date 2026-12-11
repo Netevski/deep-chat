@@ -1,10 +1,10 @@
 import {
-  loadSettings, saveSettings, saveCurrent, loadCurrent,
+  loadSettings, saveSettings, saveCurrent, loadCurrent, DEFAULT_SETTINGS,
   initChats, saveChats, removeChat, clearChats,
   ensurePersistent, storageInfo, storageMode, formatBytes, getMeta, setMeta, uid, normalize,
 } from './store.js';
 import { streamChat, checkConnection } from './api.js';
-import { renderMarkdown } from './markdown.js';
+import { renderMarkdown, renderUserMarkup } from './markdown.js';
 import { buildPayload, estimateTokens, toolsTokens } from './context.js';
 import { relationsSectionHtml, bindRelationDrag } from './graph-rel.js';
 import { invHtml as invToolHtml } from './inv-ui.js';
@@ -21,7 +21,7 @@ import {
 } from './ask.js';
 
 /* ------------------------------- helpers ------------------------------- */
-const APP_VERSION = '1.28.0';
+const APP_VERSION = '1.28.6';
 const BOOT_TS = Date.now();
 const dicePlayed = new Map();
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -180,6 +180,14 @@ function timeLabel(ts) {
   return d.toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' });
 }
 
+/** Операции над сообщениями/данными во время генерации запрещены:
+    runCompletion пишет в объект чата, и правки под ним теряют ответ. */
+function guardBusy() {
+  if (!busy) return false;
+  toast('Дождитесь окончания ответа');
+  return true;
+}
+
 let toastTimer = null;
 function toast(text, ms = 2400) {
   el.toast.textContent = text;
@@ -228,8 +236,17 @@ function uiDialog({ title = '', message = '', input = false, value = '', okText 
     okBtn.addEventListener('click', () => done(input ? inp.value : true));
     wrap.addEventListener('mousedown', (e) => { if (e.target === wrap) done(cancelVal); });
     wrap.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') { e.preventDefault(); done(cancelVal); }
-      if (e.key === 'Enter' && e.target !== cancelBtn) { e.preventDefault(); done(input ? inp.value : true); }
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done(cancelVal); }
+      if (e.key === 'Enter' && e.target !== cancelBtn) { e.preventDefault(); e.stopPropagation(); done(input ? inp.value : true); }
+      if (e.key === 'Tab') {
+        // ловушка фокуса: Tab не должен уводить на фон под модалкой
+        const focusables = [...wrap.querySelectorAll('button, input')].filter((n) => !n.disabled);
+        if (!focusables.length) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+        else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+      }
     });
     if (inp) { inp.focus(); inp.select(); }
     else if (danger) cancelBtn.focus();
@@ -265,6 +282,27 @@ async function fileToDataUrl(file) {
       r.readAsDataURL(file);
     });
   }
+}
+
+/** Таблица из ответа → markdown-текст для буфера. */
+function tableToMarkdown(tableEl) {
+  const rows = [...tableEl.querySelectorAll('tr')].map((tr) =>
+    [...tr.querySelectorAll('th, td')].map((c) => c.textContent.trim().replace(/\s*\n\s*/g, ' ').replace(/\|/g, '\\|')));
+  if (!rows.length) return '';
+  const sep = rows[0].map(() => '---');
+  return ['| ' + rows[0].join(' | ') + ' |', '| ' + sep.join(' | ') + ' |', ...rows.slice(1).map((r) => '| ' + r.join(' | ') + ' |')].join('\n');
+}
+
+/** Таблица из ответа → CSV. */
+function tableToCsv(tableEl) {
+  const esc = (s) => {
+    const v = String(s ?? '').trim();
+    const safe = /^[=+\-@\t\r]/.test(v) ? "'" + v : v;
+  return /[",\n]/.test(safe) ? '"' + safe.replace(/"/g, '""') + '"' : safe;
+  };
+  return [...tableEl.querySelectorAll('tr')]
+    .map((tr) => [...tr.querySelectorAll('th, td')].map((c) => esc(c.textContent)).join(','))
+    .join('\n');
 }
 
 async function copyText(text) {
@@ -381,6 +419,8 @@ function applyTheme(theme, { save = false } = {}) {
   }
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) meta.setAttribute('content', THEME_COLORS[t]);
+  const sbMeta = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
+  if (sbMeta) sbMeta.setAttribute('content', (t === 'light' || t === 'sepia') ? 'default' : 'black-translucent');
   $$('.theme-opt').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.theme === t)));
   if (save) {
     settings.theme = t;
@@ -438,10 +478,13 @@ function flashSave(kind) {
   const el = document.getElementById('saveState');
   if (!el) return;
   const now = Date.now();
-  if (kind === 'ok' && now - saveFlashAt < 4000) return;
+  if (kind === 'ok' && el._kind === 'ok' && now - saveFlashAt < 4000) return;
   saveFlashAt = now;
+  el._kind = kind;
   el.textContent = kind === 'ok' ? '✓ сохранено' : '! ошибка';
-  el.className = 'save-state show' + (kind === 'err' ? ' err' : '');
+  el.className = 'save-state' + (kind === 'err' ? ' err' : '');
+  void el.offsetWidth;
+  el.classList.add('show');
   clearTimeout(el._t);
   el._t = setTimeout(() => { el.className = 'save-state'; }, kind === 'err' ? 4000 : 1400);
 }
@@ -649,8 +692,10 @@ function ensureMessageRendered(id) {
   if (msgs.length <= VIRTUAL_MIN) return;
   const idx = msgs.findIndex((m) => m.id === id);
   if (idx < 0) return;
-  if (idx < viewStartIndex(msgs)) {
-    viewAnchorIdx = Math.max(0, idx - 40);
+  const startNow = viewStartIndex(msgs);
+  if (idx < startNow || idx >= startNow + VIEW_MAX) {
+    // вне окна в любую сторону: окно вокруг цели (цель — ближе к концу сдвига)
+    viewAnchorIdx = Math.min(Math.max(0, idx - 40), Math.max(0, msgs.length - VIEW_MAX));
     viewAnchorId = msgs[viewAnchorIdx].id;
     viewLastId = msgs[msgs.length - 1]?.id || null;
     renderMessages();
@@ -740,7 +785,7 @@ function restoreAnchorScroll(chat) {
   const sc = el.scroller;
   const adj = () => { sc.scrollTop += node.getBoundingClientRect().top - sc.getBoundingClientRect().top - 8; };
   adj();
-  // content-visibility уточняет высоты пропущенных элементов после кадра
+  // высоты после кадра уточняются (шрифты, картинки) — замеряем ещё раз
   stabilizeScroll(node, chat, 8);
   return true;
 }
@@ -787,7 +832,7 @@ function reasoningHtml(m) {
   const label = m.pending ? 'Размышляет…' : 'Размышления';
   const dur = !m.pending && secs ? ` · ${secs} с` : '';
   return (
-    `<div class="reasoning" data-open="${open}">` +
+    `<div class="reasoning${m.pending ? ' thinking' : ''}" data-open="${open}">` +
     '<button class="reasoning-head" type="button" data-toggle-reasoning>' +
     '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>' +
     `<span class="rl">${label}</span><span class="rd">${dur}</span>` +
@@ -875,10 +920,23 @@ function msgMenuHtml(m, isLast) {
     <span class="mm-count">${cur} / ${total}</span>
     <button class="mm-btn" type="button" data-vnext="${m.id}" title="Следующий ответ" ${total < 2 ? 'disabled' : ''}>›</button>
     <div class="mm-spacer"></div>
+    <button class="mm-btn" type="button" data-editmsg title="Изменить">✎</button>
     <button class="mm-btn" type="button" data-copy-msg title="Копировать">📄</button>
     <button class="mm-btn" type="button" data-delmsg title="Удалить сообщение"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M9 7V5h6v2M7 7l1 13h8l1-13"/></svg></button>
     <button class="mm-btn" type="button" data-regen title="Сгенерировать ещё ответ">🔁</button>
   </div>`;
+}
+
+/** Каретка в конце стримящегося текста: перед замыкающим тегом последнего
+    блочного элемента (абзац/заголовок/пункт списка/код/ячейка) — внутри текста,
+    а не отдельной строкой под ним; на tool-chip не ставится. */
+function withStreamCaret(html, m, content) {
+  if (!m.pending || !content || m.error) return html;
+  const caret = '<span class="stream-caret" aria-hidden="true"></span>';
+  const closers = ['</p>', '</h1>', '</h2>', '</h3>', '</h4>', '</h5>', '</h6>', '</li>', '</code>', '</td>', '</th>'];
+  let at = -1;
+  for (const c of closers) at = Math.max(at, html.lastIndexOf(c));
+  return at > 0 ? html.slice(0, at) + caret + html.slice(at) : html;
 }
 
 function aiBodyHtml(m) {
@@ -907,12 +965,12 @@ function aiBodyHtml(m) {
     if (prev < content.length) out += renderMarkdown(content.slice(prev));
     if (!out) out = renderMarkdown(content);
     if (m.pending && !m.content) out += '<div class="typing"><i></i><i></i><i></i></div>';
-    return out;
+    return withStreamCaret(out, m, content);
   }
 
   if (!content && m.pending) return '<div class="typing"><i></i><i></i><i></i></div>';
   if (!content) return '';
-  return renderMarkdown(content);
+  return withStreamCaret(renderMarkdown(content), m, content);
 }
 
 const expandedMsgs = new Set();
@@ -925,10 +983,14 @@ function messageNode(m, isLast) {
 
   if (m.role === 'user') {
     node.className = 'msg msg-user';
+    if (!seenMessages.has(m.id)) {
+      seenMessages.add(m.id);
+      if ((m.ts || 0) >= BOOT_TS) node.classList.add('user-in');
+    }
     const b = document.createElement('div');
     b.className = 'bubble';
     if (m.color) b.style.color = m.color;
-    b.textContent = m.content;
+    b.innerHTML = renderUserMarkup(m.content);
     if (settings.ui?.msgAvatars !== false) {
       const row = document.createElement('div');
       row.className = 'msg-row';
@@ -984,7 +1046,7 @@ function messageNode(m, isLast) {
 
   if (!m.pending && m.content && !m.error) {
     const wrap = document.createElement('div');
-    wrap.innerHTML = msgMenuHtml({ ...m, last: !!isLast });
+    wrap.innerHTML = msgMenuHtml(m, isLast);
     node.appendChild(wrap.firstElementChild);
   }
 
@@ -1039,6 +1101,7 @@ function renderMessages() {
   const chat = currentChat();
   const msgs = chat ? chat.messages : [];
   el.welcome.hidden = msgs.length > 0;
+  captureAskState(el.messages.querySelector('.ask-card.live'));
   el.messages.innerHTML = '';
   el.messages.classList.toggle('huge', msgs.length > VIRTUAL_MIN);
   loadObs?.disconnect();
@@ -1138,6 +1201,7 @@ function updateMessageNode(m) {
       }
       const rl = rbox.querySelector('.rl');
       if (rl) rl.textContent = m.pending ? 'Размышляет…' : 'Размышления';
+      rbox.classList.toggle('thinking', !!m.pending);
       const rd = rbox.querySelector('.rd');
       if (rd) rd.textContent = !m.pending && m.ms ? `· ${Math.max(1, Math.round(m.ms / 1000))} с` : '';
       if (!m.pending && m.reasoningOpen === undefined) rbox.dataset.open = 'false';
@@ -1147,7 +1211,10 @@ function updateMessageNode(m) {
   const body = node.querySelector('.ai-body');
   if (body) {
     const html = aiBodyHtml(m);
-    if (body.innerHTML !== html) body.innerHTML = html;
+    if (body.innerHTML !== html) {
+      captureAskState(body.querySelector('.ask-card.live'));
+      body.innerHTML = html;
+    }
   }
   paintAsk(node, m);
 
@@ -1188,10 +1255,10 @@ function updateMessageNode(m) {
   let actions = node.querySelector('.msg-menu');
   const wantActions = !m.pending && !!m.content && !m.error;
   if (wantActions) {
-    if (!actions) node.insertAdjacentHTML('beforeend', msgMenuHtml({ ...m, last: !!isLast }));
+    if (!actions) node.insertAdjacentHTML('beforeend', msgMenuHtml(m, isLast));
     else if (actions.dataset.last !== String(!!isLast)) {
       const tmp = document.createElement('div');
-      tmp.innerHTML = msgMenuHtml({ ...m, last: !!isLast });
+      tmp.innerHTML = msgMenuHtml(m, isLast);
       actions.replaceWith(tmp.firstElementChild);
     }
   } else if (actions) {
@@ -1234,7 +1301,9 @@ function renderAll({ keepScroll = true } = {}) {
     const sc = el.scroller;
     sc.scrollTop += node.getBoundingClientRect().top - sc.getBoundingClientRect().top - 8;
     stabilizeScroll(node, chatNow, 8);
-  } else if (chatNow.messages.length <= VIRTUAL_MIN) {
+  } else {
+    // якорь удалён/выпал из окна — пиксельная позиция всё равно ближе к правде,
+    // чем прыжок в начало окна после innerHTML=''
     el.scroller.scrollTop = topBefore;
   }
 }
@@ -1400,7 +1469,7 @@ async function sendAnother() {
     ts: Date.now(), pending: true, startedAt: Date.now(), model: activeModel(),
   };
   chat.desk = chat.desk || defaultDesk();
-  asst.deskBase = cloneDesk(chat.desk);
+  asst.deskBase = cloneDeskLean(chat.desk);
   if (seed) asst.seed = seed;
   chat.messages.push(asst);
   chat.updatedAt = Date.now();
@@ -1440,7 +1509,7 @@ async function sendMessage(rawText) {
     ts: Date.now(), pending: true, startedAt: Date.now(), model: activeModel(),
   };
   chat.desk = chat.desk || defaultDesk();
-  asst.deskBase = cloneDesk(chat.desk);
+  asst.deskBase = cloneDeskLean(chat.desk);
   chat.messages.push(asst);
 
   el.input.value = '';
@@ -1456,6 +1525,14 @@ async function sendMessage(rawText) {
 function cloneDesk(d) {
   if (!d) return d;
   try { return structuredClone(d); } catch { return JSON.parse(JSON.stringify(d)); }
+}
+
+/** Снимок стола для версий/deskBase: без картинки фона карты,
+    иначе фон (до 900 КБ) размножается в каждом сообщении и экспорте. */
+function cloneDeskLean(d) {
+  const c = cloneDesk(d);
+  if (c && c.map) c.map.bgImage = '';
+  return c;
 }
 
 function buildHistory(chat, uptoIndex) {
@@ -1480,7 +1557,7 @@ async function runCompletion(chat, asst) {
     recentText: history.slice(-3).map((m) => m.content).join('\n'),
     enabled: settings.tools,
   });
-  const systemPrompt = [settings.systemPrompt, chat.summary ? `[РАНЕЕ В ИСТОРИИ]\n${chat.summary}` : '', deskCtx.text, buildToolGuide()].filter((x) => x && x.trim()).join('\n\n');
+  const systemPrompt = [settings.systemPrompt, buildToolGuide(), chat.summary ? `[РАНЕЕ В ИСТОРИИ]\n${chat.summary}` : '', deskCtx.text].filter((x) => x && x.trim()).join('\n\n');
 
   const model = activeModel();
   const reasoner = /reasoner/i.test(model);
@@ -1607,7 +1684,14 @@ async function runCompletion(chat, asst) {
           }
           if (d.content) asst.content += d.content;
           asst.pending = true;
+          // в reveal-режимах paint по content-дельтам подавлен — сохраняем
+          // текст периодически, иначе перезагрузка посреди генерации его теряет
+          {
+            const nowSave = Date.now();
+            if (nowSave - lastSave > 2000) { lastSave = nowSave; saveChat(chat); }
+          }
           if (!smoothOn && !pseudoOn) schedulePaint();
+          else if (d.reasoning) schedulePaint(); // размышления показываем живьём и в reveal-режимах
         },
         abort.signal
       );
@@ -1617,6 +1701,9 @@ async function runCompletion(chat, asst) {
       messages.push({ role: 'assistant', content: res.content || '', tool_calls: res.toolCalls });
       asst.events = Array.isArray(asst.events) ? asst.events : [];
       for (const tc of res.toolCalls) {
+        // «Стоп» во время ожидания опросника резолвит его как skipped —
+        // остальные инструменты этого раунда уже не выполняем
+        if (abort?.signal.aborted) throw new DOMException('Aborted', 'AbortError');
         const evName = tc.function?.name || tc.name;
         const evArgs = safeParseArgs(tc.function?.arguments ?? tc.arguments);
         // Опросник останавливает цикл: ждём, пока пользователь ответит
@@ -1664,13 +1751,32 @@ async function runCompletion(chat, asst) {
   } finally {
     streamDone = true;
     if (revealOn) {
-      if (pseudoOn && !smoothOn) {
-        // плавно выводим уже готовый текст; если вывод затянулся — форсим конец
-        const waitMs = Math.min(12000, 1500 + (asst.content || '').length * 6);
-        await Promise.race([revealDone, new Promise((r) => setTimeout(r, waitMs))]);
+      if (document.hidden && shown < (asst.content || '').length) {
+        // RAF в фоновой вкладке мёртв: дорисовываем остаток сразу,
+        // иначе busy висит до таймаутов
+        shown = (asst.content || '').length;
+        paintRevealed();
+        if (revealResolve) { revealResolve(); revealResolve = null; }
+      }
+      if (pseudoOn) {
+        // плавно выводим уже готовый текст; бюджет ожидания — по длине текста,
+        // иначе длинный ответ на середине обрывается скачком в полный.
+        // Вкладку могли скрыть уже во время ожидания (RAF мёртв) — проверяем в цикле.
+        let waited = 0;
+        const waitMs = 1500 + (asst.content || '').length * 6;
+        while (shown < (asst.content || '').length && waited < waitMs) {
+          if (document.hidden) {
+            shown = (asst.content || '').length;
+            paintRevealed();
+            if (revealResolve) { revealResolve(); revealResolve = null; }
+            break;
+          }
+          await Promise.race([revealDone, new Promise((r) => setTimeout(r, 300))]);
+          waited += 300;
+        }
         flushFast = true;
         if (shown < (asst.content || '').length) {
-          await Promise.race([revealDone, new Promise((r) => setTimeout(r, 700))]);
+          await Promise.race([revealDone, new Promise((r) => setTimeout(r, 2500))]);
         }
       } else {
         flushFast = true;
@@ -1685,7 +1791,7 @@ async function runCompletion(chat, asst) {
     asst.pending = false;
     asst.ms = asst.ms || Date.now() - asst.startedAt;
     if (!asst.versions || !asst.versions.length) {
-      asst.versions = [{ content: asst.content, reasoning: asst.reasoning || '', desk: cloneDesk(chat.desk) }];
+      asst.versions = [{ content: asst.content, reasoning: asst.reasoning || '', desk: cloneDeskLean(chat.desk) }];
       asst.vIndex = 0;
     }
     busy = false;
@@ -1698,7 +1804,7 @@ async function runCompletion(chat, asst) {
       chat.usage.in += inTok;
       chat.usage.out += outTok;
     } catch { /* ignore */ }
-    saveChat(chat);
+    if (chats.some((x) => x.id === chat.id)) saveChat(chat);
     {
       const cap = captureScrollPos();
       updateMessageNode(asst);
@@ -1782,7 +1888,9 @@ function applyDeskConfig(d, cfg) {
 
 function restoreDeskForGeneration(chat, snapshot, helperMessages) {
   const cfg = deskConfigOf(chat.desk);
+  const bg = chat.desk?.map?.bgImage || '';
   chat.desk = cloneDesk(snapshot);
+  if (bg && chat.desk?.map) chat.desk.map.bgImage = bg;
   applyDeskConfig(chat.desk, cfg);
   if (helperMessages) chat.desk.assistant.messages = cloneDesk(helperMessages);
   saveChat(chat);
@@ -1824,6 +1932,8 @@ async function regenerate(asstId) {
   msg.reasoning = '';
   msg.pending = true;
   msg.error = null;
+  msg.ask = undefined;
+  msg.stopped = false;
   msg.startedAt = Date.now();
   chat.updatedAt = Date.now();
   renderAll();
@@ -1836,7 +1946,7 @@ async function regenerate(asstId) {
     msg.reasoning = msg.versions[msg.vIndex]?.reasoning || '';
     msg.error = null;
   } else {
-    msg.versions.push({ content: msg.content, reasoning: msg.reasoning || '', desk: cloneDesk(chat.desk) });
+    msg.versions.push({ content: msg.content, reasoning: msg.reasoning || '', desk: cloneDeskLean(chat.desk) });
     msg.vIndex = msg.versions.length - 1;
   }
   msg.pending = false;
@@ -1847,6 +1957,7 @@ async function regenerate(asstId) {
 }
 
 function switchVersion(id, dir) {
+  if (guardBusy()) return;
   const chat = currentChat();
   const msg = chat.messages.find((m) => m.id === id);
   if (!msg || !msg.versions || msg.versions.length < 2) return;
@@ -2332,6 +2443,32 @@ function loreHtml(desk) {
 
 /* --------------------------------- кубики --------------------------------- */
 
+/** Итог броска «докручивается» случайными гранями, затем встаёт финальное число. */
+function animateDiceResult(res) {
+  const el = $('.dice-result');
+  if (!el || !res) return;
+  const final = String(res.total);
+  const reduced = settings.animations === 'none' || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  if (reduced) { el.textContent = final; return; }
+  const parsed = parseDice(res.notation);
+  const sides = parsed?.sides || 20;
+  const t0 = performance.now();
+  const dur = 380;
+  const hasCrit = el.classList.contains('crit-flash') || el.classList.contains('crit-pulse') || el.classList.contains('crit-shake');
+  if (!hasCrit) el.classList.add('rolling');
+  const tick = (t) => {
+    const p = Math.min(1, (t - t0) / dur);
+    if (p < 1) {
+      el.textContent = String(1 + Math.floor(Math.random() * sides));
+      requestAnimationFrame(tick);
+    } else {
+      el.textContent = final;
+      el.classList.remove('rolling');
+    }
+  };
+  requestAnimationFrame(tick);
+}
+
 function maybeCrit(desk, res) {
   if (!res || !res.ok) return;
   const crit = (desk.rng.crit) || { value: 20, sides: 20, style: 'flash' };
@@ -2415,7 +2552,7 @@ function assistantThreadHtml(desk) {
   }
   return `<div class="asst-thread">${as.messages.map((m) => {
     if (m.role === 'user') {
-      return `<div class="asst-msg user">${escapeHtml(m.content)}</div>`;
+      return `<div class="asst-msg user">${renderUserMarkup(m.content)}</div>`;
     }
     const body = m.error
       ? `<div class="err-card"><b>Ошибка</b>${escapeHtml(m.error)}</div>`
@@ -2492,7 +2629,7 @@ function openEditor({ title, fields, onSave }) {
       return `<section class="field"><label>${escapeHtml(f.label)}</label><input type="number" data-k="${f.key}" value="${escapeHtml(String(f.value ?? ''))}" min="${f.min ?? ''}" max="${f.max ?? ''}" step="${f.step ?? ''}"></section>`;
     }
     return `<section class="field"><label>${escapeHtml(f.label)}</label><input type="text" data-k="${f.key}" value="${escapeHtml(f.value ?? '')}" placeholder="${escapeHtml(f.placeholder || '')}"></section>`;
-  }).join('') + '<div class="row-btns"><button class="btn primary" id="editorSave">Сохранить</button></div>';
+  }).join('') + '<div class="row-btns editor-actions"><button class="btn primary" id="editorSave">Сохранить</button></div>';
 
   $('#editorSave').onclick = async () => {
     const values = {};
@@ -2710,6 +2847,34 @@ function execToolCall(tc, chat, desk) {
 
 /** Ответы, которые ждут генерацию: id карточки → { resolve, cleanup }. */
 const askWaiters = new Map();
+/** Состояние живой карточки (выбор, свободный текст, шаг) переживает перерисовки тела. */
+const askDomState = new Map();
+
+function captureAskState(card) {
+  if (!card?.dataset?.ask) return;
+  const rows = [...card.querySelectorAll('.ask-q')].map((li) => ({
+    picks: [...li.querySelectorAll('.ask-opt[aria-pressed="true"]')].map((b) => b.textContent.trim()),
+    free: li.querySelector('.ask-free')?.value || '',
+  }));
+  askDomState.set(card.dataset.ask, { idx: Number(card.dataset.askIdx || 0), rows });
+}
+
+function restoreAskState(card) {
+  const st = card && askDomState.get(card.dataset.ask);
+  if (!st) return;
+  card.dataset.askIdx = st.idx;
+  st.rows.forEach((row, qi) => {
+    const li = card.querySelectorAll('.ask-q')[qi];
+    if (!li) return;
+    row.picks.forEach((label) => {
+      const btn = [...li.querySelectorAll('.ask-opt')].find((b) => b.textContent.trim() === label);
+      if (btn) { btn.setAttribute('aria-pressed', 'true'); btn.classList.add('picked'); }
+    });
+    const inp = li.querySelector('.ask-free');
+    if (inp && row.free) inp.value = row.free;
+  });
+  refreshAskCard(card);
+}
 
 /**
  * Показывает карточку и ждёт ответа пользователя. Промис разрешается
@@ -2821,6 +2986,19 @@ function syncAskSteps(card) {
     tab.classList.toggle('current', cur);
     tab.setAttribute('aria-selected', cur ? 'true' : 'false');
   });
+  const ind = card.querySelector('.ask-tab-ind');
+  const curTab = card.querySelector('.ask-tab.current');
+  if (ind && curTab) {
+    ind.style.left = curTab.offsetLeft + 'px';
+    ind.style.width = curTab.offsetWidth + 'px';
+    const stepsEl = card.querySelector('.ask-steps');
+    if (stepsEl && stepsEl.clientWidth) {
+      const l = curTab.offsetLeft;
+      const r = l + curTab.offsetWidth;
+      if (l < stepsEl.scrollLeft) stepsEl.scrollLeft = Math.max(0, l - 4);
+      else if (r > stepsEl.scrollLeft + stepsEl.clientWidth) stepsEl.scrollLeft = r - stepsEl.clientWidth + 4;
+    }
+  }
   const label = card.querySelector('[data-ask-step-label]');
   if (label) label.textContent = 'Вопрос ' + (idx + 1) + ' из ' + steps.length;
   const back = card.querySelector('[data-ask-back]');
@@ -2833,13 +3011,14 @@ function syncAskSteps(card) {
 
 function askGoTo(card, idx) {
   if (!card) return;
+  const prev = Number(card.dataset.askIdx || 0);
   card.dataset.askIdx = idx;
   syncAskSteps(card);
   const active = card.querySelectorAll('.ask-q')[Number(card.dataset.askIdx || 0)];
   if (active) {
-    active.classList.remove('step-in');
+    active.classList.remove('step-in', 'step-in-next', 'step-in-back');
     void active.offsetWidth;
-    active.classList.add('step-in');
+    active.classList.add(idx < prev ? 'step-in-back' : 'step-in-next');
   }
 }
 
@@ -2905,10 +3084,16 @@ function paintAsk(node, m) {
     if (cardInBody && cardInBody.dataset.sig === sig) { refreshAskCard(cardInBody); return; }
     const html = askCardHtml(m.ask, escapeHtml, { live: true });
     if (!html) { cardInBody?.remove(); return; }
+    captureAskState(cardInBody);
     if (cardInBody) cardInBody.outerHTML = html;
     else body.insertAdjacentHTML('beforeend', html);
     const card = body.querySelector('.ask-card');
-    if (card) { card.dataset.sig = sig; refreshAskCard(card); }
+    if (card) {
+      card.dataset.sig = sig;
+      restoreAskState(card);
+      refreshAskCard(card);
+      requestAnimationFrame(() => { if (card.isConnected) syncAskSteps(card); });
+    }
     return;
   }
 
@@ -2935,12 +3120,18 @@ function toggleAskSummary(summary) {
   const btn = summary.querySelector('[data-ask-toggle]');
   if (!detail || !btn) return;
   const open = summary.classList.toggle('open');
-  detail.hidden = !open;
   btn.setAttribute('aria-expanded', open ? 'true' : 'false');
-  if (open && !detail.firstElementChild) {
-    const id = summary.dataset.askSummary;
-    const msg = currentChat()?.messages.find((x) => x.ask && x.ask.id === id);
-    if (msg) detail.innerHTML = askCardHtml(msg.ask, escapeHtml, { live: false });
+  if (open) {
+    detail.hidden = false;
+    if (!detail.firstElementChild) {
+      const id = summary.dataset.askSummary;
+      const msg = currentChat()?.messages.find((x) => x.ask && x.ask.id === id);
+      if (msg) detail.innerHTML = askCardHtml(msg.ask, escapeHtml, { live: false });
+    }
+    requestAnimationFrame(() => { if (summary.classList.contains('open')) summary.classList.add('expanded'); });
+  } else {
+    summary.classList.remove('expanded');
+    setTimeout(() => { if (!summary.classList.contains('open')) detail.hidden = true; }, 320);
   }
 }
 
@@ -3325,7 +3516,7 @@ function openCharacterEditor(id) {
       },
     ],
     onSave: (v) => {
-      if (!v.name) return;
+      if (!v.name) { toast('Нужно имя персонажа'); return false; }
       if (ch) {
         ch.name = v.name;
         ch.description = v.description || '';
@@ -3368,7 +3559,7 @@ function openAbilityEditor(id) {
       },
     ],
     onSave: (v) => {
-      if (!v.name) return;
+      if (!v.name) { toast('Нужно название способности'); return false; }
       if (ability) {
         ability.name = v.name;
         ability.text = v.text || '';
@@ -3404,7 +3595,8 @@ function mapGraphHtml(desk) {
   const camRaw = m.cam || {};
   const camNum = (v, dflt) => (Number.isFinite(Number(v)) ? Number(v) : dflt);
   const cam = {
-    x: camNum(camRaw.x, 0), y: camNum(camRaw.y, 0),
+    x: Math.max(-100000, Math.min(100000, camNum(camRaw.x, 0))),
+    y: Math.max(-100000, Math.min(100000, camNum(camRaw.y, 0))),
     w: Math.min(20000, Math.max(100, camNum(camRaw.w, 1000))),
     h: Math.min(20000, Math.max(100, camNum(camRaw.h, 640))),
   };
@@ -3415,7 +3607,8 @@ function mapGraphHtml(desk) {
     if (!a || !b) return '';
     const mx = (a.px + b.px) / 2;
     const my = (a.py + b.py) / 2;
-    return `<line x1="${a.px}" y1="${a.py}" x2="${b.px}" y2="${b.py}" data-from="${a.id}" data-to="${b.id}" class="mg-edge" marker-end="url(#mgArrow)"/>`
+    const route = e.from === m.current || e.to === m.current;
+    return `<line x1="${a.px}" y1="${a.py}" x2="${b.px}" y2="${b.py}" data-from="${a.id}" data-to="${b.id}" class="mg-edge${route ? ' route' : ''}" marker-end="url(#${route ? 'mgArrowCur' : 'mgArrow'})"/>`
       + (m.labels !== false && e.label ? `<text x="${mx}" y="${my - 8}" data-lf="${a.id}" data-lt="${b.id}" class="mg-label">${escapeHtml(e.label)}</text>` : '');
   }).join('');
 
@@ -3426,14 +3619,15 @@ function mapGraphHtml(desk) {
     const fill = n.color ? ` style="fill:${safeColor(n.color)}"` : '';
     const hid = conceal && n.hidden;
     return `<g class="mg-node${cur ? ' cur' : ''}${fog ? ' fog' : ''}${hid ? ' hidden-node' : ''}" data-node="${n.id}">
+      ${cur ? `<circle class="mg-cur-pulse" cx="${n.px}" cy="${n.py}" r="30"/>` : ''}
       <circle cx="${n.px}" cy="${n.py}" r="${cur ? 30 : 24}"${fill}/>
       ${n.emoji ? `<text x="${n.px}" y="${n.py + 8}" class="mg-emoji">${escapeHtml(n.emoji)}</text>` : ''}
       <text x="${n.px}" y="${n.py + 44}" class="mg-name">${fog ? '???' : escapeHtml(n.name)}</text>
     </g>`;
   }).join('');
 
-  return `<svg id="mapGraph" viewBox="${cam.x} ${cam.y} ${cam.w} ${cam.h}" preserveAspectRatio="xMidYMid meet" class="mg-svg${cam.w > 1600 ? ' far' : ''}">
-    <defs><marker id="mgArrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--line)"/></marker><pattern id="mgGrid" width="40" height="40" patternUnits="userSpaceOnUse">
+  return `<svg id="mapGraph" viewBox="${cam.x} ${cam.y} ${cam.w} ${cam.h}" preserveAspectRatio="xMidYMid meet" class="mg-svg${cam.w > 1600 ? ' far' : ''}${desk.map.mode === 'edit' ? ' edit' : ''}">
+    <defs><marker id="mgArrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--line)"/></marker><marker id="mgArrowCur" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--accent)"/></marker><pattern id="mgGrid" width="40" height="40" patternUnits="userSpaceOnUse">
       <path d="M 40 0 L 0 0 0 40" fill="none" stroke="var(--line-soft)" stroke-width="1"/>
     </pattern></defs>
     ${m.bgImage ? `<image href="${escapeHtml(m.bgImage)}" x="0" y="0" width="1000" height="640" preserveAspectRatio="xMidYMid slice" opacity="0.55"/>` : ''}
@@ -3562,6 +3756,9 @@ function openTableEditor(id) {
     onSave: async (v) => {
       const rows = parseTableText(v.entries || '');
       if (!String(v.name || '').trim()) { toast('Нужно название таблицы'); return false; }
+      if (!parseDice(String(v.notation || '1d100').trim() || '1d100')) { toast('Не понял формулу броска — примеры: 1d100, 2d6'); return false; }
+      const dupTable = (desk.tables || []).find((t) => t.id !== table?.id && t.name.toLowerCase() === String(v.name).trim().toLowerCase());
+      if (dupTable) { toast('Таблица с таким именем уже есть'); return false; }
       if (!rows.length) { toast('Не нашлось ни одной строки вида «1-20|текст»'); return false; }
       const data = { name: String(v.name).trim().slice(0, 80), notation: String(v.notation || '1d100').trim() || '1d100', rows };
       if (table) Object.assign(table, data);
@@ -3591,7 +3788,7 @@ function openNodeEditor(id) {
       { key: 'color', label: 'Цвет узла (HEX)', type: 'text', value: node?.color || '', placeholder: '#4d6bfe' },
     ],
     onSave: (v) => {
-      if (!v.name) return;
+      if (!v.name) { toast('Нужно название локации'); return false; }
       if (node) {
         node.name = v.name;
         node.text = v.text || '';
@@ -3628,7 +3825,7 @@ function openLinkEditor() {
     ],
     onSave: (v) => {
       const res = runToolCall(desk, 'link_locations', v);
-      if (!res.ok) { toast(res.error || 'Не вышло'); return; }
+      if (!res.ok) { toast(res.error || 'Не вышло'); return false; }
       saveChat(chat);
       renderDesk();
     },
@@ -3955,6 +4152,7 @@ function bindSwipeCards(root) {
 }
 
 let deskAction = async (e) => {
+  if (guardBusy()) return;
   const chat = currentChat();
   const desk = deskOf(chat);
   if (!desk) return;
@@ -4032,7 +4230,7 @@ let deskAction = async (e) => {
       { key: 'text', label: 'Детали', type: 'textarea', rows: 2, value: '' },
       { key: 'priority', label: 'Приоритет', type: 'select', options: ['низкий', 'обычный', 'высокий'], value: 'обычный' },
       { key: 'due', label: 'Срок (дата в мире)', type: 'text', value: '', placeholder: '3 день Пепла' },
-    ], onSave: (v) => { const r = runToolCall(desk, 'quest_add', v); if (!r.ok) { toast(r.error || 'Ошибка'); return; } const q = desk.quests[desk.quests.length - 1]; q.priority = v.priority === 'высокий' ? 'high' : v.priority === 'низкий' ? 'low' : 'normal'; saveChat(chat); renderDesk(); } }); break;
+    ], onSave: (v) => { const r = runToolCall(desk, 'quest_add', v); if (!r.ok) { toast(r.error || 'Ошибка'); return false; } const q = desk.quests[desk.quests.length - 1]; q.priority = v.priority === 'высокий' ? 'high' : v.priority === 'низкий' ? 'low' : 'normal'; saveChat(chat); renderDesk(); } }); break;
     case 'qedit': {
       const q = desk.quests.find((x) => x.id === btn.dataset.id); if (!q) break;
       openEditor({ title: 'Квест', fields: [
@@ -4203,7 +4401,7 @@ let deskAction = async (e) => {
         ],
         onSave: (v) => {
           const res = runToolCall(desk, 'add_slot', v);
-          if (!res.ok) { toast(res.error || 'Не вышло'); return; }
+          if (!res.ok) { toast(res.error || 'Не вышло'); return false; }
           saveChat(chat);
           renderDesk();
         },
@@ -4274,6 +4472,7 @@ let deskAction = async (e) => {
       desk.rng.log = desk.rng.log.slice(0, 50);
       save();
       maybeCrit(desk, res);
+      animateDiceResult(res);
       break;
     }
 
@@ -4329,6 +4528,7 @@ let deskAction = async (e) => {
       desk.rng.log = desk.rng.log.slice(0, 50);
       save();
       maybeCrit(desk, res);
+      animateDiceResult(res);
       break;
     }
 
@@ -4512,6 +4712,7 @@ function updateUndoState() {
 }
 
 function undoChat() {
+  if (guardBusy()) return;
   const chat = currentChat();
   if (!chat?.snapshots?.length) {
     toast('Нечего отменять');
@@ -4526,6 +4727,7 @@ function undoChat() {
 }
 
 async function deleteMessage(id, force = false) {
+  if (guardBusy()) return;
   const chat = currentChat();
   if (!force && !(await uiConfirm('Удалить сообщение? Действие можно отменить кнопкой ↶.'))) return;
   const idx = chat.messages.findIndex((m) => m.id === id);
@@ -4540,6 +4742,7 @@ async function deleteMessage(id, force = false) {
 }
 
 async function rollbackTo(id) {
+  if (guardBusy()) return;
   const chat = currentChat();
   const idx = chat.messages.findIndex((m) => m.id === id);
   if (idx < 0) return;
@@ -4559,6 +4762,7 @@ async function rollbackTo(id) {
 }
 
 function openEditMessage(id) {
+  if (guardBusy()) return;
   const chat = currentChat();
   const msg = chat.messages.find((m) => m.id === id);
   if (!msg) return;
@@ -4610,6 +4814,7 @@ async function copyToClipboard(text) {
 }
 
 function openMessageMenu(id) {
+  if (guardBusy()) return;
   const chat = currentChat();
   const msg = chat?.messages.find((m) => m.id === id);
   if (!msg) return;
@@ -4744,6 +4949,7 @@ function openChatToc() {
 }
 
 function branchChat(id) {
+  if (guardBusy()) return;
   const chat = currentChat();
   const idx = chat.messages.findIndex((m) => m.id === id);
   if (idx < 0) return;
@@ -4799,6 +5005,7 @@ function openTagColor(name) {
 }
 
 function openTextColor(id) {
+  if (guardBusy()) return;
   const chat = currentChat();
   const msg = chat.messages.find((m) => m.id === id);
   if (!msg) return;
@@ -5023,6 +5230,7 @@ async function refreshBackupNote() {
 function openSettings() {
   fillSettingsForm();
   el.settings.hidden = false;
+  el.btnModel.classList.add('open');
   $('#testResult').textContent = '';
   $('#testResult').className = 'test-result';
   ensurePersistent().then(() => refreshStorage());
@@ -5031,6 +5239,7 @@ function openSettings() {
 
 function closeSettings() {
   el.settings.hidden = true;
+  el.btnModel.classList.remove('open');
 }
 
 /* ------------------------------- экспорт/импорт ------------------------------- */
@@ -5149,6 +5358,7 @@ function exportAll() {
 }
 
 async function importAll(file) {
+  if (guardBusy()) return;
   try {
     if (file.size > 64 * 1024 * 1024) throw new Error('Файл слишком большой (лимит 64 МБ)');
     const text = await file.text();
@@ -5202,6 +5412,7 @@ function exportDesk() {
 }
 
 async function importDesk(file) {
+  if (guardBusy()) return;
   const chat = currentChat();
   if (!chat) return;
   try {
@@ -5510,7 +5721,7 @@ function settleDesk(open) {
 }
 
 function bindSwipe() {
-  const blocked = '.code-block, .md table, input, textarea, select, [contenteditable]';
+  const blocked = '.code-block, .md table, input, textarea, select, [contenteditable], .variant-scroll, .ask-steps, .status-chips, .char-tabs, .quick-row, .mg-svg, .minimap';
   let drag = null;
 
   const anySheetOpen = () => !el.settings.hidden || !el.chatMenu.hidden || !$('#deskMenu').hidden || !$('#deskEditor').hidden;
@@ -5522,7 +5733,7 @@ function bindSwipe() {
 
     const target = e.target;
     const t = e.touches[0];
-    const base = { x: t.clientX, y: t.clientY, lastX: t.clientX, lastT: Date.now(), decided: false, active: false, progress: 0 };
+    const base = { x: t.clientX, y: t.clientY, lastX: t.clientX, lastT: Date.now(), vx: 0, decided: false, active: false, progress: 0 };
 
     if (target.closest('.drawer-panel')) {
       drag = { ...base, mode: 'drawer-close' };
@@ -5536,6 +5747,10 @@ function bindSwipe() {
     }
 
     if (target.closest(blocked) || target.closest('.sheet') || !el.drawer.hidden) return;
+    // открывающие свайпы — только от краёв экрана, иначе горизонтальные
+    // скроллеры в середине (вкладки опросника, чипы) уводят в шторки
+    const edgeW = window.innerWidth || 390;
+    if (t.clientX >= 72 && t.clientX <= edgeW - 72) return;
 
     drag = { ...base, mode: 'pick' };
   }, { passive: true });
@@ -5545,8 +5760,11 @@ function bindSwipe() {
     const t = e.touches[0];
     const dx = t.clientX - drag.x;
     const dy = t.clientY - drag.y;
+    const nowMs = Date.now();
+    const dtMs = nowMs - drag.lastT;
+    if (dtMs > 0) drag.vx = drag.vx * 0.7 + ((t.clientX - drag.lastX) / dtMs) * 0.3;
     drag.lastX = t.clientX;
-    drag.lastT = Date.now();
+    drag.lastT = nowMs;
 
     if (!drag.decided) {
       if (Math.abs(dx) < 9) return;
@@ -5579,15 +5797,19 @@ function bindSwipe() {
     drag = null;
     if (!d.active) return;
 
-    // Открытие — только если вытянули на 35% ширины экрана, закрытие — от 30%.
+    // Открытие — если вытянули на 35% ширины экрана (закрытие — от 30%),
+    // либо быстрый флик в нужную сторону даже с меньшего расстояния.
     const OPEN_AT = 0.35;
     const CLOSE_AT = 0.3;
     const dragged = 1 - d.progress;
+    const vx = d.vx || 0;
+    const flickOpen = Math.abs(vx) > 0.45 && ((d.mode === 'drawer-open' && vx > 0) || (d.mode === 'desk-open' && vx < 0));
+    const flickClose = Math.abs(vx) > 0.45 && ((d.mode === 'drawer-close' && vx < 0) || (d.mode === 'desk-close' && vx > 0));
 
-    if (d.mode === 'drawer-open') settleDrag(d.progress >= OPEN_AT);
-    else if (d.mode === 'drawer-close') settleDrag(dragged < CLOSE_AT);
-    else if (d.mode === 'desk-open') settleDesk(d.progress >= OPEN_AT);
-    else if (d.mode === 'desk-close') settleDesk(dragged < CLOSE_AT);
+    if (d.mode === 'drawer-open') settleDrag(d.progress >= OPEN_AT || (flickOpen && d.progress > 0.1));
+    else if (d.mode === 'drawer-close') settleDrag(dragged < CLOSE_AT || (flickClose && dragged < 0.45));
+    else if (d.mode === 'desk-open') settleDesk(d.progress >= OPEN_AT || (flickOpen && d.progress > 0.1));
+    else if (d.mode === 'desk-close') settleDesk(dragged < CLOSE_AT || (flickClose && dragged < 0.45));
   };
 
   document.addEventListener('touchend', finish, { passive: true });
@@ -5598,6 +5820,43 @@ function bindSwipe() {
     }
     drag = null;
   }, { passive: true });
+}
+
+/** Закрытие шторки свайпом вниз по её шапке (как в системных приложениях). */
+function bindSheetSwipeDown() {
+  let drag = null;
+  const closeById = (id) => {
+    if (id === 'settings') closeSettings();
+    else if (id === 'deskEditor') closeEditor();
+    else if (id === 'deskMenu') $('#deskMenu').hidden = true;
+    else if (id === 'chatMenu') closeChatMenu();
+  };
+  document.addEventListener('pointerdown', (e) => {
+    if (!e.isPrimary) return;
+    const head = e.target.closest('.sheet-head');
+    if (!head || e.target.closest('button')) return;
+    const panel = head.closest('.sheet-panel');
+    const sheet = head.closest('.sheet');
+    const body = sheet?.querySelector('.sheet-body');
+    if (!panel || !sheet || (body && body.scrollTop > 2)) return;
+    drag = { panel, sheet, y: e.clientY, dy: 0 };
+    panel.style.transition = 'none';
+  }, { passive: true });
+  document.addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    drag.dy = e.clientY - drag.y;
+    if (drag.dy > 0) drag.panel.style.transform = 'translateY(' + drag.dy + 'px)';
+  }, { passive: true });
+  const end = () => {
+    if (!drag) return;
+    const { panel, sheet, dy } = drag;
+    drag = null;
+    panel.style.transition = '';
+    panel.style.transform = '';
+    if (dy > 90) closeById(sheet.id);
+  };
+  document.addEventListener('pointerup', end, { passive: true });
+  document.addEventListener('pointercancel', end, { passive: true });
 }
 
 /* -------------------------------- события -------------------------------- */
@@ -5733,7 +5992,18 @@ function bindSettings() {
       const data = JSON.parse(await f.text());
       const src = data.settings || data;
       if (!src || typeof src !== 'object') throw new Error('bad file');
-      settings = { ...settings, ...src, ui: { ...settings.ui, ...(src.ui || {}) } };
+      // принимаем только известные поля с совпадающими типами; apiKey из файла не берём
+      const clean = {};
+      for (const [k, def] of Object.entries(DEFAULT_SETTINGS)) {
+        if (k === 'apiKey' || !(k in src)) continue;
+        const val = src[k];
+        if (def && typeof def === 'object' && !Array.isArray(def)) {
+          if (val && typeof val === 'object') clean[k] = { ...def, ...val };
+        } else if (typeof val === typeof def) {
+          clean[k] = val;
+        }
+      }
+      settings = { ...settings, ...clean, ui: { ...settings.ui, ...(clean.ui || {}) } };
       saveSettings(settings);
       fillSettingsForm();
       applyTheme(settings.theme || 'dark');
@@ -5799,6 +6069,7 @@ function bindSettings() {
   });
 
   $('#btnClearAll').addEventListener('click', async () => {
+    if (guardBusy()) return;
     if (!(await uiConfirm('Удалить все чаты? Сначала лучше скачать резервную копию.'))) return;
     chats = [];
     currentId = null;
@@ -5902,9 +6173,7 @@ function bindEvents() {
       const h = Math.max(220, (maxY - minY) + pad * 2);
       cam = { x: minX - pad, y: minY - pad, w, h };
     }
-    if (isRel) desk.relCam = cam; else desk.map.cam = cam;
-    saveChat(chat);
-    renderDesk();
+    animateGraphCam(svg, cam);
     toast('Граф вписан в экран');
   });
 
@@ -5916,6 +6185,46 @@ function bindEvents() {
     if (txt && txt.classList.contains('card-text')) {
       const open = txt.classList.toggle('clamp');
       ex.textContent = open ? 'Показать полностью' : 'Свернуть';
+    }
+  });
+  elDeskBody().addEventListener('click', async (e) => {
+    const ct = e.target.closest('[data-copy-table]');
+    if (ct) {
+      const t = ct.closest('.table-wrap')?.querySelector('.md-table');
+      if (t) {
+        await copyText(tableToMarkdown(t));
+        if (!ct.dataset.prevLabel) ct.dataset.prevLabel = ct.textContent;
+        ct.textContent = 'Скопировано';
+        ct.classList.add('copied');
+        setTimeout(() => { ct.textContent = ct.dataset.prevLabel; delete ct.dataset.prevLabel; ct.classList.remove('copied'); }, 1400);
+        toast('Таблица скопирована');
+      }
+      return;
+    }
+    const dt = e.target.closest('[data-download-table]');
+    if (dt) {
+      const t = dt.closest('.table-wrap')?.querySelector('.md-table');
+      if (t) {
+        const blob = new Blob(['\ufeff' + tableToCsv(t)], { type: 'text/csv;charset=utf-8' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'table.csv';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+      }
+      return;
+    }
+    const cc = e.target.closest('[data-copy]');
+    if (cc) {
+      const code = cc.closest('.code-block')?.querySelector('code');
+      if (code) {
+        await copyText(code.textContent);
+        const prev = cc.textContent;
+        cc.textContent = 'Скопировано';
+        setTimeout(() => { cc.textContent = prev; }, 1400);
+      }
     }
   });
   elDeskBody().addEventListener('click', deskAction);
@@ -5950,7 +6259,11 @@ function bindEvents() {
     panDrag = { svg, sx: e.clientX, sy: e.clientY, vb: { x: vb.x, y: vb.y, w: vb.width, h: vb.height }, moved: false };
   });
   elDeskBody().addEventListener('touchmove', (e) => {
-    if (e.target.closest('.mg-svg')) e.preventDefault();
+    const svg = e.target.closest('.mg-svg');
+    if (!svg) return;
+    // в просмотре графом можно скроллить страницу; блокируем только пинч
+    // и перетаскивание узла в режиме правки
+    if (e.touches.length > 1 || (graphModeOf(svg) === 'edit' && e.target.closest('.mg-node'))) e.preventDefault();
   }, { passive: false });
 
   document.addEventListener('gesturestart', (e) => {
@@ -6067,10 +6380,12 @@ function bindEvents() {
         dist: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)),
         cx: vb.x + vb.width / 2,
         cy: vb.y + vb.height / 2,
+        ar: vb.width ? vb.height / vb.width : 0.64,
         box: { x: vb.x, y: vb.y, w: vb.width, h: vb.height },
         svg,
       };
       graphDrag = null;
+      panDrag = null;
     }
   }, true);
 
@@ -6082,13 +6397,45 @@ function bindEvents() {
     const dist = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y));
     const k = gPinch.dist / dist;
     const w = gPinch.box.w * k;
-    const h = w * 0.64;
+    const h = w * (gPinch.ar || 0.64);
     const x = gPinch.cx - w / 2;
     const y = gPinch.cy - h / 2;
     gPinch.svg.setAttribute('viewBox', `${x.toFixed(1)} ${y.toFixed(1)} ${w.toFixed(1)} ${h.toFixed(1)}`);
     gPinch.svg.classList.toggle('far', w > 1600);
     gPinch.moved = true;
   }, { passive: true });
+
+  /** Плавный перелёт камеры графа к viewBox (dblclick «вписать всё»). */
+  function animateGraphCam(svg, to) {
+    if (!svg) return;
+    const vb = svg.viewBox.baseVal;
+    const from = { x: vb.x, y: vb.y, w: vb.width, h: vb.height };
+    const reduced = settings.animations === 'none' || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    if (reduced) {
+      svg.setAttribute('viewBox', `${to.x} ${to.y} ${to.w} ${to.h}`);
+      persistCam(svg);
+      return;
+    }
+    const id = (svg._camAnim = (svg._camAnim || 0) + 1);
+    const t0 = performance.now();
+    const dur = 300;
+    const tick = (t) => {
+      if (svg._camAnim !== id || !svg.isConnected || panDrag?.svg === svg || gPinch?.svg === svg) return;
+      const p = Math.min(1, (t - t0) / dur);
+      const e = 1 - Math.pow(1 - p, 3);
+      const cur = {
+        x: from.x + (to.x - from.x) * e,
+        y: from.y + (to.y - from.y) * e,
+        w: from.w + (to.w - from.w) * e,
+        h: from.h + (to.h - from.h) * e,
+      };
+      svg.setAttribute('viewBox', `${cur.x} ${cur.y} ${cur.w} ${cur.h}`);
+      svg.classList.toggle('far', cur.w > 1600);
+      if (p < 1) requestAnimationFrame(tick);
+      else persistCam(svg);
+    };
+    requestAnimationFrame(tick);
+  }
 
   const persistCam = (svg) => {
     if (!svg) return;
@@ -6163,40 +6510,27 @@ function bindEvents() {
       applyAnim();
     }
   });
+  // Поиск по столу перерендеривает экран на каждый символ — дебаунсим,
+  // иначе на слабых телефонах клавиатура дёргается на каждой букве.
+  let searchDebounceT = null;
   elDeskBody().addEventListener('input', (e) => {
-    if (e.target.id === 'abSearch') {
-      const chat = currentChat();
-      const desk = deskOf(chat);
-      if (desk) {
-        desk.abQuery = e.target.value;
-        saveChat(chat);
+    const sid = e.target.id;
+    if (sid === 'abSearch' || sid === 'deskSearch' || sid === 'invSearch') {
+      const val = e.target.value;
+      const chatIdAtInput = currentChat()?.id || null;
+      clearTimeout(searchDebounceT);
+      searchDebounceT = setTimeout(() => {
+        if (currentChat()?.id !== chatIdAtInput) return;
+        const chat = currentChat();
+        const desk = deskOf(chat);
+        if (!desk) return;
+        if (sid === 'abSearch') { desk.abQuery = val; saveChat(chat); }
+        else if (sid === 'deskSearch') desk.query = val;
+        else desk.invQuery = val;
         renderDesk();
-        const box = document.getElementById('abSearch');
+        const box = document.getElementById(sid);
         if (box) { box.focus(); try { box.setSelectionRange(box.value.length, box.value.length); } catch { /* ignore */ } }
-      }
-      return;
-    }
-    if (e.target.id === 'deskSearch') {
-      const chat = currentChat();
-      const desk = deskOf(chat);
-      if (desk) {
-        desk.query = e.target.value;
-        renderDesk();
-        const box = document.getElementById('deskSearch');
-        if (box) { box.focus(); try { box.setSelectionRange(box.value.length, box.value.length); } catch { /* ignore */ } }
-      }
-      return;
-    }
-    if (e.target.id === 'invSearch') {
-      const chat = currentChat();
-      const desk = deskOf(chat);
-      if (desk) {
-        desk.invQuery = e.target.value;
-        saveChat(chat);
-        renderDesk();
-        const box = document.getElementById('invSearch');
-        if (box) { box.focus(); try { box.setSelectionRange(box.value.length, box.value.length); } catch { /* ignore */ } }
-      }
+      }, 220);
       return;
     }
     if (e.target.id === 'asstInput') {
@@ -6252,6 +6586,7 @@ function bindEvents() {
   });
   $('#btnDeskJournal').addEventListener('click', () => { $('#deskMenu').hidden = true; openJournal(); });
   $('#btnDeskClear').addEventListener('click', async () => {
+    if (guardBusy()) return;
     const chat = currentChat();
     if (!chat || !(await uiConfirm('Очистить стол? Блокнот, записки, лорбук и инвентарь будут удалены.'))) return;
     chat.desk = defaultDesk();
@@ -6348,6 +6683,7 @@ function bindEvents() {
   $('#btnUndo').addEventListener('click', undoChat);
   // мини-карта: перетаскивание и сохранение позиции
   let minimapDrag = null;
+  let minimapTapAt = 0;
   el.minimap.addEventListener('pointerdown', (e) => {
     const r = el.minimap.getBoundingClientRect();
     minimapDrag = { dx: e.clientX - r.left, dy: e.clientY - r.top, moved: false, sx: e.clientX, sy: e.clientY };
@@ -6359,8 +6695,9 @@ function bindEvents() {
     if (Math.hypot(e.clientX - minimapDrag.sx, e.clientY - minimapDrag.sy) > 4) minimapDrag.moved = true;
     const w = el.minimap.offsetWidth;
     const h = el.minimap.offsetHeight;
+    const bottomPad = window.matchMedia('(max-width: 600px)').matches ? 70 : 6;
     const x = Math.min(window.innerWidth - w - 6, Math.max(6, e.clientX - minimapDrag.dx));
-    const y = Math.min(window.innerHeight - h - 6, Math.max(6, e.clientY - minimapDrag.dy));
+    const y = Math.min(window.innerHeight - h - bottomPad, Math.max(6, e.clientY - minimapDrag.dy));
     el.minimap.style.left = x + 'px';
     el.minimap.style.top = y + 'px';
     el.minimap.style.bottom = 'auto';
@@ -6369,7 +6706,8 @@ function bindEvents() {
     if (!minimapDrag) return;
     const moved = minimapDrag.moved;
     minimapDrag = null;
-    if (!moved) { openDesk('map'); return; }
+    if (!moved) { minimapTapAt = Date.now(); openDesk('map'); return; }
+    minimapTapAt = Date.now();
     const r = el.minimap.getBoundingClientRect();
     settings = { ...settings, minimapPos: { x: Math.round(r.left), y: Math.round(r.top) } };
     saveSettings(settings);
@@ -6386,6 +6724,8 @@ function bindEvents() {
   $('#btnNav').addEventListener('click', openMessageList);
   $('#btnMode').addEventListener('click', openModeSheet);
   $('#minimap').addEventListener('click', (e) => {
+    // тап уже открыл стол в pointerup — клик следом не должен двигать камеру
+    if (Date.now() - minimapTapAt < 600) return;
     const chat = currentChat();
     const desk = deskOf(chat);
     if (!desk || !desk.map.nodes.length) { openDesk('map'); return; }
@@ -6471,6 +6811,7 @@ function bindEvents() {
     }
   }, { passive: true });
   document.addEventListener('pointerup', () => { clearTimeout(lpTimer); lpTimer = null; }, { passive: true });
+  document.addEventListener('pointercancel', () => { clearTimeout(lpTimer); lpTimer = null; }, { passive: true });
   document.addEventListener('contextmenu', (e) => {
     const node = e.target.closest('.msg');
     if (!node) return;
@@ -6493,6 +6834,33 @@ function bindEvents() {
         restoreAnchorScroll(c);
       }
     }, 180);
+  });
+
+  // Клавиатура: --kb поднимает composer/шторки/диалоги над ней
+  // (на iOS layout viewport от клавиатуры не меняется).
+  const vv = window.visualViewport;
+  let kbRaf = false;
+  const applyKb = () => {
+    if (!vv || kbRaf) return;
+    kbRaf = true;
+    requestAnimationFrame(() => {
+      kbRaf = false;
+      // пинч-зум страницы тоже уменьшает visualViewport — без фокуса в поле
+      // это не клавиатура, высоту не трогаем
+      const ae = document.activeElement;
+      const editing = !!ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT' || ae.isContentEditable);
+      const kb = editing ? Math.max(0, window.innerHeight - vv.height - vv.offsetTop) : 0;
+      document.documentElement.style.setProperty('--kb', kb > 80 ? Math.round(kb) + 'px' : '0px');
+      if (kb > 80 && followTail) scrollToBottom(false);
+    });
+  };
+  vv?.addEventListener('resize', applyKb);
+  vv?.addEventListener('scroll', applyKb);
+  document.addEventListener('focusin', (e) => {
+    const t = e.target;
+    if (!t?.matches?.('input, textarea, select')) return;
+    if (!t.closest('.sheet-panel, .ui-dialog')) return;
+    setTimeout(() => { try { t.scrollIntoView({ block: 'center' }); } catch { /* ignore */ } }, 380);
   });
 
   el.scroller.addEventListener('scroll', () => {
@@ -6614,6 +6982,35 @@ function bindEvents() {
     if (dm) { deleteMessage(dm.closest('.msg')?.dataset.id); return; }
 
 
+    const copyTableBtn = e.target.closest('[data-copy-table]');
+    if (copyTableBtn) {
+      const t = copyTableBtn.closest('.table-wrap')?.querySelector('.md-table');
+      if (t) {
+        await copyText(tableToMarkdown(t));
+        if (!copyTableBtn.dataset.prevLabel) copyTableBtn.dataset.prevLabel = copyTableBtn.textContent;
+        copyTableBtn.textContent = 'Скопировано';
+        copyTableBtn.classList.add('copied');
+        setTimeout(() => { copyTableBtn.textContent = copyTableBtn.dataset.prevLabel; delete copyTableBtn.dataset.prevLabel; copyTableBtn.classList.remove('copied'); }, 1400);
+        toast('Таблица скопирована');
+      }
+      return;
+    }
+    const dlTableBtn = e.target.closest('[data-download-table]');
+    if (dlTableBtn) {
+      const t = dlTableBtn.closest('.table-wrap')?.querySelector('.md-table');
+      if (t) {
+        const blob = new Blob(['\ufeff' + tableToCsv(t)], { type: 'text/csv;charset=utf-8' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'table.csv';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+      }
+      return;
+    }
+
     const copyCode = e.target.closest('[data-copy]');
     if (copyCode) {
       const code = copyCode.closest('.code-block')?.querySelector('code');
@@ -6698,6 +7095,7 @@ function bindEvents() {
   window.addEventListener('beforeunload', () => persist());
 
   bindSwipe();
+  bindSheetSwipeDown();
 }
 
 /* --------------------------------- PWA --------------------------------- */

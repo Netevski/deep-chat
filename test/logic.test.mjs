@@ -2,7 +2,7 @@
  * Тесты чистой логики: Markdown-рендер, подсветка кода, разбор SSE, окно контекста.
  * Запуск:  node test/logic.test.mjs
  */
-import { renderMarkdown, highlight, escapeHtml } from '../js/markdown.js';
+import { renderMarkdown, renderUserMarkup, highlight, escapeHtml } from '../js/markdown.js';
 import { buildEndpoint, streamChat, ApiError } from '../js/api.js';
 import { estimateTokens, buildPayload, toolsTokens } from '../js/context.js';
 import {
@@ -15,6 +15,7 @@ import {
 import {
   ASK_TOOL_NAME, askToolSchema, normalizeQuestions, askCardHtml, askSummaryHtml, askToolResult, collectAnswers,
 } from '../js/ask.js';
+import { normalize as normalizeChat } from '../js/store.js';
 
 let pass = 0;
 let fail = 0;
@@ -68,9 +69,15 @@ console.log('\n== Markdown ==');
 }
 {
   const h = renderMarkdown('| a | b |\n|---|---|\n| 1 | 2 |');
-  has(h, '<table>', 'таблица');
+  has(h, '<table class="md-table">', 'таблица');
   has(h, '<th>a</th>', 'заголовок таблицы');
   has(h, '<td>1</td>', 'ячейка');
+  has(h, 'class="table-wrap"', 'обёртка таблицы');
+  has(h, 'data-copy-table', 'кнопка копирования таблицы');
+  has(h, 'data-download-table', 'кнопка CSV');
+  const aligned = renderMarkdown('| a | b | c |\n|:-:|-:|---|\n| 1 | 2 | 3 |');
+  has(aligned, 'text-align:center', 'выравнивание колонок');
+  has(aligned, 'text-align:right', 'правое выравнивание колонок');
 }
 {
   const h = renderMarkdown('> цитата\n> вторая строка');
@@ -843,6 +850,14 @@ console.log('\n== Опросник ==');
   const staleSummary = askSummaryHtml({ id: 'as3', questions: [{ question: '<b>Почему?</b>' }] }, escapeHtml);
   ok('итог без ответа экранирован', staleSummary.includes('&lt;b&gt;') && !staleSummary.includes('<b>Почему'));
   ok('пустой опросник итога не даёт', askSummaryHtml({ id: 'as4', questions: [] }, escapeHtml) === '');
+  const evilMax = askCardHtml({
+    id: 'ax1',
+    questions: [{ question: 'Q?', options: ['a', 'b', 'c'], multiple: true, maxSelections: '2"><svg onload=alert(1)>', free: true }],
+  }, escapeHtml, { live: true });
+  ok('битый maxSelections из импорта не ломает разметку', !evilMax.includes('<svg onload') && !evilMax.includes('data-max="2"'));
+  ok('дубли вопросов убираются', normalizeQuestions({ questions: [{ question: 'Одинаковый?' }, { question: 'одинаковый?' }] }).questions.length === 1);
+  const validated = collectAnswers([{ question: 'Q', options: ['a', 'b'] }], [{ index: 0, picks: ['a', 'чужой', 'a', 'b'], free: '' }]);
+  ok('выбор валидируется по вариантам и дедупится', validated[0]?.a === 'a, b', JSON.stringify(validated));
 }
 
 console.log('\n== Таблицы случайных событий и фон карты ==');
@@ -863,7 +878,7 @@ console.log('\n== Таблицы случайных событий и фон к�
   ok('таблица в контексте', buildDeskContext(d).text.includes('ТАБЛИЦЫ СЛУЧАЙНЫХ СОБЫТИЙ') && buildDeskContext(d).text.includes('Штиль'));
 
   d.tables = [{ id: 't2', name: 'Далёкая', notation: '1d1', rows: [{ from: 5, to: 10, text: 'Ветер' }] }];
-  ok('бросок мимо диапазонов — ошибка с итогом', rollTable(d, { name: 'Далёкая' }).ok === false);
+  ok('бросок мимо диапазонов — честный ноль, не ошибка', (() => { const r = rollTable(d, { name: 'Далёкая' }); return r.ok === true && r.data.result === null; })());
 
   const normTables = normalizeDesk({ tables: [{ id: 'x" bad', name: '  Погода ', notation: '1d100', rows: [{ from: '1', to: '20', text: 'Ясно' }, { from: 'x', to: 5, text: 'битая' }] }] });
   ok('таблицы санитизируются', normTables.tables.length === 1 && normTables.tables[0].name === 'Погода' && normTables.tables[0].rows.length === 1 && /^[A-Za-z0-9_-]+$/.test(normTables.tables[0].id), JSON.stringify(normTables.tables));
@@ -874,6 +889,55 @@ console.log('\n== Таблицы случайных событий и фон к�
   ok('опасный фон карты отбрасывается', bgBad.map.bgImage === '');
   const bgHuge = normalizeDesk({ map: { nodes: [], bgImage: 'data:image/png;base64,' + 'A'.repeat(900001) } });
   ok('огромный фон карты отбрасывается', bgHuge.map.bgImage === '');
+}
+
+console.log('\n== Оформление сообщений пользователя ==');
+{
+  const u = (s) => renderUserMarkup(s);
+  ok('звёздочки — жирным', u('*действие*').includes('<strong class="u-star">действие</strong>'), u('*действие*'));
+  ok('двойные звёздочки — сильный акцент', u('**важно**').includes('<strong>важно</strong>'));
+  ok('скобки приглушены', u('(тихо)').includes('<span class="u-paren">(тихо)</span>'), u('(тихо)'));
+  ok('подчёркивания внутри слов не курсив', !u('snake_case_word').includes('<em>'));
+  ok('html в тексте пользователя экранирован', !u('<script>alert(1)</script>').includes('<script>') && u('<b>x</b>').includes('&lt;b&gt;'));
+  ok('код не оформляется скобками', u('`f(x)`').includes('<code class="u-code">f(x)</code>') && !u('`f(x)`').includes('u-paren'), u('`f(x)`'));
+  ok('переносы строк — br', u('строка 1\nстрока 2').includes('<br>'));
+  ok('незакрытая звёздочка остаётся текстом', u('*текст').includes('*текст'));
+  ok('зачёркнуто', u('~~мимо~~').includes('<del>мимо</del>'));
+  ok('курсив по подчёркиваниям', u('_тихо_').includes('<em>тихо</em>'));
+}
+
+console.log('\n== Сохранность данных: повторный аудит ==');
+{
+  const norm = normalizeChat({
+    id: 'c1', title: 'Чат',
+    scrollAnchorId: 'missing1',
+    messages: [
+      { id: 'm1', role: 'user', content: 'привет', _display: 'обрывок', _smooth: true, pending: true },
+      { id: 'm1', role: 'assistant', content: 'ответ' },
+      { id: 'bad " id', role: 'assistant', content: 'ещё' },
+    ],
+  });
+  ok('служебные поля стриминга не переживают загрузку', norm.messages.every((m) => m._display === undefined && m._smooth === undefined && m.pending === false));
+  ok('дубли id сообщений перегенерированы', new Set(norm.messages.map((m) => m.id)).size === 3);
+  ok('якорь на несуществующее сообщение сброшен', norm.scrollAnchorId === undefined);
+
+  const sys = buildPayload([{ role: 'user', content: 'привет' }], { systemPrompt: 'С'.repeat(60000), maxContext: 8000, reserveOutput: 2000, autoTrim: true });
+  ok('раздутый system режется по бюджету', sys.messages[0].content.length < 60000 && sys.estimated <= sys.budget + 50, `${sys.messages[0].content.length}/${sys.budget}`);
+
+  const hugeRows = Array.from({ length: 100 }, (_, i) => ({ from: i + 1, to: i + 1, text: 'я'.repeat(290) }));
+  const dBig = defaultDesk();
+  dBig.tables = [
+    { id: 'b1', name: 'Огромная1', notation: '1d100', rows: hugeRows },
+    { id: 'b2', name: 'Огромная2', notation: '1d100', rows: hugeRows },
+  ];
+  const ctxBig = buildDeskContext(dBig).text;
+  ok('таблицы в контексте ограничены бюджетом', ctxBig.length < 30000 && ctxBig.includes('не поместилось в контекст'), String(ctxBig.length));
+
+  const neg = parseTableText('5|\n1.5|текст\n-5--1|Минус');
+  ok('мусорные строки таблицы отсекаются, отрицательные работают', neg.length === 1 && neg[0].from === -5 && neg[0].to === -1, JSON.stringify(neg));
+
+  ok('подделка плейсхолдера кода не даёт undefined', !renderUserMarkup('\u00009\u0000').includes('undefined'));
+  ok('математика 2*3*4 не жирнится', !renderUserMarkup('2 * 3 * 4').includes('u-star'));
 }
 
 console.log(`\n──────────────────────────────\n  PASS: ${pass}   FAIL: ${fail}\n`);

@@ -266,30 +266,48 @@ export function normalizeDesk(raw) {
     d.inventory.slots = JSON.parse(JSON.stringify(BASE_SLOTS));
   }
   d.inventory.tagColors = (d.inventory.tagColors && typeof d.inventory.tagColors === 'object') ? d.inventory.tagColors : {};
+  // Деньги/вес/количество из импорта могли быть строками — в UI они
+  // подставляются в разметку, поэтому приводим к числам при нормализации
+  d.inventory.money.amount = Number.isFinite(Number(d.inventory.money.amount)) ? Number(d.inventory.money.amount) : 0;
+  d.inventory.weight.limit = Number.isFinite(Number(d.inventory.weight.limit)) ? Math.max(0, Number(d.inventory.weight.limit)) : 20;
   d.inventory.items.forEach((it) => {
     keepId(it);
     if (!Array.isArray(it.tags)) it.tags = [];
     if (typeof it.owner !== 'string') it.owner = '';
     if (!Array.isArray(it.stats)) it.stats = [];
     if (typeof it.slot !== 'string') it.slot = '';
+    it.weight = Number.isFinite(Number(it.weight)) ? Number(it.weight) : 0;
+    it.qty = Number.isFinite(Number(it.qty)) ? Number(it.qty) : 1;
   });
 
   d.synergy = { ...base.synergy, ...(d.synergy || {}) };
   d.quests = Array.isArray(d.quests) ? d.quests.filter((q) => q && typeof q === 'object').map(keepId) : [];
-  d.tables = Array.isArray(d.tables)
-    ? d.tables
-      .filter((t) => t && typeof t === 'object' && typeof t.name === 'string' && t.name.trim())
-      .map((t) => keepId({
-        ...t,
-        name: t.name.trim().slice(0, 80),
-        notation: typeof t.notation === 'string' && t.notation.trim() ? t.notation.trim() : '1d100',
-        rows: (Array.isArray(t.rows) ? t.rows : [])
-          .filter((r) => r && Number.isFinite(Number(r.from)) && Number.isFinite(Number(r.to)))
-          .map((r) => ({ from: Number(r.from), to: Number(r.to), text: String(r.text || '').slice(0, 300) }))
-          .slice(0, 100),
-      }))
-      .slice(0, 50)
-    : [];
+  {
+    const seenTableNames = new Set();
+    d.tables = Array.isArray(d.tables)
+      ? d.tables
+        .filter((t) => t && typeof t === 'object' && typeof t.name === 'string' && t.name.trim())
+        .map((t) => keepId({
+          ...t,
+          name: t.name.trim().slice(0, 80),
+          notation: typeof t.notation === 'string' && t.notation.trim() ? t.notation.trim().slice(0, 20) : '1d100',
+          rows: (Array.isArray(t.rows) ? t.rows : [])
+            .map((r) => ({ from: Math.round(Number(r?.from)), to: Math.round(Number(r?.to)), text: String(r?.text || '').trim().slice(0, 300) }))
+            .filter((r) => Number.isSafeInteger(r.from) && Number.isSafeInteger(r.to) && r.to >= r.from && r.text)
+            .slice(0, 100),
+        }))
+        .filter((t) => {
+          // битая формула или пустая таблица не должна попадать ни в
+          // контекст, ни в инструменты модели; дубли имён недостижимы
+          if (!parseDice(t.notation) || !t.rows.length) return false;
+          const key = t.name.toLowerCase();
+          if (seenTableNames.has(key)) return false;
+          seenTableNames.add(key);
+          return true;
+        })
+        .slice(0, 50)
+      : [];
+  }
   d.world = { ...base.world, ...(d.world || {}) };
   d.relations = Array.isArray(d.relations)
     ? d.relations.filter((r) => r && safeId(r.from) && safeId(r.to)).map((r) => keepId({ ...r, hidden: !!r.hidden }))
@@ -301,7 +319,7 @@ export function normalizeDesk(raw) {
   });
   // фон карты — dataURL картинки; ограничиваем размер, чтобы импорт
   // не раздувал копию стола на мегабайты
-  d.map.bgImage = (typeof d.map.bgImage === 'string' && d.map.bgImage.startsWith('data:image/') && d.map.bgImage.length <= 900000)
+  d.map.bgImage = (typeof d.map.bgImage === 'string' && /^data:image\/(png|jpe?g|gif|webp);base64,/i.test(d.map.bgImage) && d.map.bgImage.length <= 900000)
     ? d.map.bgImage
     : '';
 
@@ -457,7 +475,7 @@ function inventoryBlocked(d) {
   return !!(active && active.invEnabled === false);
 }
 
-export function buildDeskContext(desk, { loreBudget = 6000, notesBudget, recentText = '', enabled = {} } = {}) {
+export function buildDeskContext(desk, { loreBudget = 6000, notesBudget, tablesBudget = 1500, recentText = '', enabled = {} } = {}) {
   const parts = [];
   const d = normalizeDesk(desk);
 
@@ -527,10 +545,31 @@ export function buildDeskContext(desk, { loreBudget = 6000, notesBudget, recentT
     parts.push(`[КВЕСТЫ]\n${list.join('\n')}`);
   }
 
-  // Таблицы случайных событий
+  // Таблицы случайных событий (с бюджетом: таблицы не должны вытеснять
+  // историю из окна целиком, как это было с лорбуком до бюджетов)
   if (enabled.tables !== false && (d.tables || []).length) {
-    const lines = d.tables.map((t) => `- ${t.name} (${t.notation}): ${(t.rows || []).map((r) => `${r.from}–${r.to} ${r.text}`).join('; ')}`);
-    parts.push(`[ТАБЛИЦЫ СЛУЧАЙНЫХ СОБЫТИЙ — бросай roll_table по имени таблицы, результат — канон]\n${lines.join('\n')}`);
+    const lines = [];
+    let usedT = 0;
+    let skippedT = 0;
+    for (const t of d.tables) {
+      const raw = `- ${t.name} (${t.notation}): ${(t.rows || []).map((r) => `${r.from}–${r.to} ${r.text}`).join('; ')}`;
+      let line = raw;
+      if (raw.length > 2400) {
+        const cutAt = raw.lastIndexOf('; ', 2400);
+        line = (cutAt > 100 ? raw.slice(0, cutAt) : raw.slice(0, 2400)) + '…';
+      }
+      const cost = estimateTokens(line);
+      if (lines.length && usedT + cost > tablesBudget) {
+        skippedT = d.tables.length - lines.length;
+        break;
+      }
+      lines.push(line);
+      usedT += cost;
+    }
+    if (lines.length) {
+      parts.push(`[ТАБЛИЦЫ СЛУЧАЙНЫХ СОБЫТИЙ — бросай roll_table по имени таблицы, результат — канон]\n${lines.join('\n')}`
+        + (skippedT ? `\n\n(ещё ${skippedT} таблиц не поместилось в контекст)` : ''));
+    }
   }
 
   // Мир: время и погода
@@ -1537,12 +1576,16 @@ export function describeOp(op) {
 export function parseTableText(text) {
   const rows = [];
   for (const line of String(text || '').split('\n')) {
-    const m = line.match(/^\s*(\d+)\s*(?:[-\u2013\u2014]\s*(\d+))?\s*(?:\||:|\u2014|-)?\s*(.+?)\s*$/);
+    // число (можно отрицательное), необязательный диапазон, разделитель, текст.
+    // (?![\d.]) после чисел отсекает дроби («1.5|текст» — не диапазон).
+    const m = line.match(/^\s*(-?\d+)(?![\d.])\s*(?:[-\u2013\u2014]\s*(-?\d+)(?![\d.]))?\s*(?:\||:|\u2014|-)?\s*([^\s|:][^\n]*?)\s*$/);
     if (!m) continue;
     const from = Number(m[1]);
     const to = m[2] ? Number(m[2]) : from;
-    if (!Number.isFinite(from) || !Number.isFinite(to) || to < from) continue;
-    rows.push({ from, to, text: m[3].slice(0, 300) });
+    if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || to < from) continue;
+    const txt = m[3].trim();
+    if (!txt) continue;
+    rows.push({ from, to, text: txt.slice(0, 300) });
     if (rows.length >= 100) break;
   }
   return rows.sort((a, b) => a.from - b.from);
@@ -1562,8 +1605,16 @@ export function rollTable(desk, args = {}) {
   const detail = `${table.name}: ${roll.detail}` + (row ? ` → ${row.text}` : '');
   d.rng.log.unshift({ id: uid(), ts: Date.now(), notation: roll.notation, detail, by: 'ИИ' });
   d.rng.log = d.rng.log.slice(0, 50);
+  d.rng.last = { notation: roll.notation, detail, total: roll.total };
   if (!row) {
-    return { ok: false, error: `Бросок ${roll.total} не попал ни в один диапазон таблицы «${table.name}».`, data: { total: roll.total } };
+    // промах мимо диапазонов — не ошибка инструмента: модель не должна
+    // перебрасывать «невыгодный» результат, это тоже исход броска
+    return {
+      ok: true,
+      summary: `Таблица «${table.name}»: выпало ${roll.total} — вне всех диапазонов`,
+      detail,
+      data: { table: table.name, total: roll.total, notation: roll.notation, result: null },
+    };
   }
   return {
     ok: true,
@@ -1580,6 +1631,8 @@ export function runToolCall(desk, name, args) {
   // Битая JSON-строка больше не превращается в «инструмент без аргументов»:
   // иначе inv_change без параметров создавал предмет с именем «undefined».
   if (args === null) return { ok: false, error: 'Не удалось разобрать аргументы вызова (невалидный JSON).' };
+  if (!d.rng || typeof d.rng !== 'object') d.rng = { log: [], last: null };
+  if (!Array.isArray(d.rng.log)) d.rng.log = [];
 
   if (name === 'roll_dice') {
     const res = rollDice(args?.notation);

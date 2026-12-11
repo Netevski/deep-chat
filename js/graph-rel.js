@@ -61,7 +61,8 @@ export function graphHtml(desk, escapeHtml, relations = null) {
   const rawCam = desk.relCam || {};
   const camNum = (v, dflt) => (Number.isFinite(Number(v)) ? Number(v) : dflt);
   const cam = {
-    x: camNum(rawCam.x, 0), y: camNum(rawCam.y, 0),
+    x: Math.max(-100000, Math.min(100000, camNum(rawCam.x, 0))),
+    y: Math.max(-100000, Math.min(100000, camNum(rawCam.y, 0))),
     w: Math.min(20000, Math.max(100, camNum(rawCam.w, 1000))),
     h: Math.min(20000, Math.max(100, camNum(rawCam.h, 640))),
   };
@@ -85,11 +86,11 @@ export function graphHtml(desk, escapeHtml, relations = null) {
     </g>`;
   }).join('');
 
-  return `<svg id="relGraph" viewBox="${cam.x} ${cam.y} ${cam.w} ${cam.h}" preserveAspectRatio="xMidYMid meet" class="mg-svg${cam.w > 1600 ? ' far' : ''}">
+  return `<svg id="relGraph" viewBox="${cam.x} ${cam.y} ${cam.w} ${cam.h}" preserveAspectRatio="xMidYMid meet" class="mg-svg${cam.w > 1600 ? ' far' : ''}${desk.relMode === 'edit' ? ' edit' : ''}">
     <defs><marker id="rgArrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="var(--line)"/></marker><pattern id="rgGrid" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M 40 0 L 0 0 0 40" fill="none" stroke="var(--line-soft)" stroke-width="1"/></pattern></defs>
     <rect x="-50000" y="-50000" width="100000" height="100000" fill="url(#rgGrid)"/>
     <g class="mg-edges">${edges}</g><g class="mg-nodes">${glyphs}</g></svg>
-    <p class="tool-hint">Тяните узлы пальцем, два пальца — масштаб. Двойной тап — вписать всё.</p>
+    <p class="tool-hint">Один палец — панорама, два — масштаб, двойной тап — вписать всё. Узлы тянутся в режиме «Правка».</p>
     <div class="graph-legend">
       <span><i class="lg lg-cur"></i>активный</span>
       <span><i class="lg lg-hidden"></i>скрытая связь</span>

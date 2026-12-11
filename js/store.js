@@ -158,15 +158,28 @@ const safeId = (v) => (typeof v === 'string' && ID_RE.test(v) ? v : '');
 export function normalize(chat) {
   const c = { ...chat };
   c.id = safeId(c.id) || uid();
+  const seenMsgIds = new Set();
   c.messages = Array.isArray(c.messages)
     ? c.messages
       .filter((m) => m && typeof m.role === 'string' && typeof m.content === 'string')
-      .map((m) => (safeId(m.id) ? m : { ...m, id: uid() }))
+      .map((m) => {
+        // служебные поля стриминга не должны переживать сохранение:
+        // _display может содержать обрезанный/пустой текст и калечить
+        // сообщение после перезагрузки; дубли id — перегенерируем
+        const mm = { ...m };
+        delete mm._display;
+        delete mm._smooth;
+        mm.pending = false;
+        const id = safeId(mm.id);
+        mm.id = id && !seenMsgIds.has(id) ? id : uid();
+        seenMsgIds.add(mm.id);
+        return mm;
+      })
     : [];
   c.title = typeof c.title === 'string' && c.title.trim() ? c.title : 'Без названия';
   // якорь скролла подставляется в селекторы при восстановлении позиции —
   // битое значение из импорта не должно ронять открытие чата
-  c.scrollAnchorId = safeId(c.scrollAnchorId) || undefined;
+  c.scrollAnchorId = (safeId(c.scrollAnchorId) && seenMsgIds.has(c.scrollAnchorId)) ? c.scrollAnchorId : undefined;
   c.createdAt = Number(c.createdAt) || Date.now();
   c.updatedAt = Number(c.updatedAt) || c.createdAt;
   return c;

@@ -11,6 +11,7 @@
  *   1. package.json          "version"
  *   2. js/app.js             const APP_VERSION = '…'
  *   3. sw.js                 кэш deepchat-vNN (номер +1 при любом бампе)
+ *   4. index.html            fallback-версия #appVersion в подвале настроек
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -43,6 +44,21 @@ if (bump === 'major') { parts[0]++; parts[1] = 0; parts[2] = 0; }
 else if (bump === 'minor') { parts[1]++; parts[2] = 0; }
 else { parts[2]++; }
 const newVersion = parts.join('.');
+
+/* Предварительная проверка всех паттернов ДО первой записи:
+   иначе провал на шаге 3 оставит рассинхрон между файлами */
+const preChecks = [
+  ['js/app.js', /const APP_VERSION = '[^']+';/],
+  ['sw.js', /deepchat-v(\d+)/],
+  ['index.html', /id="appVersion">v[^<]+</],
+];
+for (const [rel2, re2] of preChecks) {
+  if (!re2.test(read(rel2))) {
+    console.error(`Не найден паттерн версии в ${rel2} — бамп отменён, файлы не тронуты.`);
+    process.exit(1);
+  }
+}
+
 pkg.version = newVersion;
 write(pkgRel, JSON.stringify(pkg, null, 2) + '\n');
 
@@ -61,6 +77,13 @@ const m = swText.match(swRe);
 if (!m) { console.error(`Имя кэша deepchat-vNN не найдено в ${swRel}`); process.exit(1); }
 const newCache = `deepchat-v${Number(m[1]) + 1}`;
 write(swRel, swText.replace(swRe, newCache));
+
+/* 4. Fallback-версия в index.html (видна до загрузки модуля) */
+const htmlRel = 'index.html';
+const htmlText = read(htmlRel);
+const htmlRe = /id="appVersion">v[^<]+</;
+if (!htmlRe.test(htmlText)) { console.error(`#appVersion не найден в ${htmlRel}`); process.exit(1); }
+write(htmlRel, htmlText.replace(htmlRe, `id="appVersion">v${newVersion}<`));
 
 console.log(`Версия: ${newVersion} (${bump}), кэш SW: ${newCache}`);
 console.log('Не забудьте: git commit + описать изменения в README/коммите.');

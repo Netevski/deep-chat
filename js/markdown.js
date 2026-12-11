@@ -133,8 +133,40 @@ function inline(text) {
   s = s.replace(/(^|[^\w_])_([^_\n]+)_/g, '$1<em>$2</em>');
   s = s.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
 
-  s = s.replace(/\u0000(\d+)\u0000/g, (_, n) => `<code>${codes[Number(n)]}</code>`);
+  s = s.replace(/\u0000(\d+)\u0000/g, (_, n) => `<code>${codes[Number(n)] ?? ''}</code>`);
   return s;
+}
+
+/**
+ * Инлайн-оформление сообщений ПОЛЬЗОВАТЕЛЯ (без блочной разметки):
+ * *действие* — жирным, (в скобках) — приглушённым курсивом;
+ * **, __, ~~ и `код` работают как у модели. Только текст, заголовки и
+ * списки из пользовательских сообщений не строятся.
+ */
+export function renderUserMarkup(src) {
+  if (!src) return '';
+  // NUL из ввода убираем до извлечения код-спанов: иначе подделка плейсхолдера
+  // подставит чужой код или «undefined» при восстановлении
+  let s = escapeHtml(String(src).replace(/\r\n?/g, '\n')).replace(/\u0000/g, '');
+  const codes = [];
+  s = s.replace(/`([^`\n]+)`/g, (_, c) => {
+    codes.push(c);
+    return `\u0000${codes.length - 1}\u0000`;
+  });
+  s = s.replace(/\*\*\*([^*]+)\*\*\*/g, '<strong><em>$1</em></strong>');
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/(^|[^\w_])__([^_\n]+)__(?![\w_])/g, '$1<strong>$2</strong>');
+  // одиночные звёздочки у пользователя — жирным (действие от первого лица);
+  // края содержимого не должны быть пробелами — иначе «2 * 3 * 4» станет жирным
+  s = s.replace(/(^|[^\w*])\*([^\s*\n](?:[^*\n]*[^\s*\n])?)\*(?![\w*])/g, '$1<strong class="u-star">$2</strong>');
+  s = s.replace(/(^|[^\w_])_([^_\n]+)_(?![\w_])/g, '$1<em>$2</em>');
+  s = s.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+  // скобки — приглушённо: ремарки, шёпот, оффтоп.
+  // '<' исключён из содержимого: скобки поверх уже расставленных тегов
+  // ломали бы вложенность — в пересекающихся случаях просто не оформится.
+  s = s.replace(/\(([^()<>\n]+)\)/g, '<span class="u-paren">($1)</span>');
+  s = s.replace(/\u0000(\d+)\u0000/g, (_, n) => `<code class="u-code">${codes[Number(n)] ?? ''}</code>`);
+  return s.replace(/\n/g, '<br>');
 }
 
 /* ------------------------------ блоки ------------------------------ */
@@ -275,7 +307,13 @@ function renderBlocks(lines) {
       const tb = rows
         .map((r) => `<tr>${header.map((_, idx) => `<td${align(idx)}>${inline(r[idx] || '')}</td>`).join('')}</tr>`)
         .join('');
-      out.push(`<table><thead><tr>${th}</tr></thead><tbody>${tb}</tbody></table>`);
+      out.push('<div class="table-wrap">'
+        + '<div class="table-tools">'
+        + '<button type="button" data-copy-table>Копировать</button>'
+        + '<button type="button" data-download-table>CSV</button>'
+        + '</div>'
+        + '<div class="table-scroll"><table class="md-table"><thead><tr>' + th + '</tr></thead><tbody>' + tb + '</tbody></table></div>'
+        + '</div>');
       continue;
     }
 
@@ -301,7 +339,7 @@ function renderBlocks(lines) {
 
 export function renderMarkdown(src) {
   if (!src) return '';
-  const text = String(src).replace(/\r\n?/g, '\n');
+  const text = String(src).replace(/\r\n?/g, '\n').replace(/\u0000/g, '');
   return `<div class="md">${renderBlocks(text.split('\n'))}</div>`;
 }
 

@@ -52,7 +52,7 @@ export function buildPayload(messages, opts = {}) {
     autoTrim = true, toolsTokens: toolsBudget = 0,
   } = opts;
 
-  const sys = systemPrompt.trim() ? [{ role: 'system', content: systemPrompt.trim() }] : [];
+  let sys = systemPrompt.trim() ? [{ role: 'system', content: systemPrompt.trim() }] : [];
   const reserve = Math.max(0, Number(toolsBudget) || 0);
   // Схемы инструментов уходят в тот же запрос, что и история, — раньше они
   // не вычитались из бюджета, и при большом наборе инструментов запрос
@@ -65,6 +65,22 @@ export function buildPayload(messages, opts = {}) {
 
   if (!autoTrim) {
     return { messages: [...sys, ...all], dropped: 0, estimated: totalAll, budget, note: '' };
+  }
+
+  // Системный промпт раньше не резался никогда: раздутый контекст стола
+  // в system гарантированно ловил 400 у провайдера. Режем его до бюджета,
+  // оставляя место хотя бы последнему сообщению.
+  let truncatedSys = false;
+  if (sys.length && used > budget) {
+    const lastMsg = all[all.length - 1];
+    const lastTokens = lastMsg ? estimateTokens(lastMsg.content) + MSG_OVERHEAD : 0;
+    const room = Math.max(300, budget - lastTokens - 16);
+    const cut = truncateToTokens(sys[0].content, room);
+    if (cut.length < sys[0].content.length) {
+      sys = [{ role: 'system', content: cut + '\n\n[…системный контекст обрезан по лимиту]' }];
+      used = sys.reduce((a, m) => a + estimateTokens(m.content) + MSG_OVERHEAD, 0);
+      truncatedSys = true;
+    }
   }
 
   const kept = [];
@@ -97,8 +113,9 @@ export function buildPayload(messages, opts = {}) {
 
   // Граница обрезки не должна начинать запрос с ответа ассистента:
   // такие запросы модели часто отклоняют или трактуют неверно.
+  // Но последнее сохранённое сообщение не сдвигаем: пустой запрос хуже.
   if (dropped > 0) {
-    while (kept.length && kept[0].role === 'assistant') {
+    while (kept.length > 1 && kept[0].role === 'assistant') {
       kept.shift();
       dropped++;
     }
@@ -113,9 +130,11 @@ export function buildPayload(messages, opts = {}) {
   }
   out.push(...kept);
 
-  const note = dropped
-    ? `опущено сообщений: ${dropped}`
-    : (truncated ? 'сообщение обрезано по лимиту контекста' : '');
+  const noteParts = [];
+  if (dropped) noteParts.push(`опущено сообщений: ${dropped}`);
+  if (truncatedSys) noteParts.push('системный контекст обрезан по лимиту');
+  if (truncated) noteParts.push('сообщение обрезано по лимиту контекста');
+  const note = noteParts.join('; ');
 
   return { messages: out, dropped, estimated: used, budget, note, truncated };
 }
