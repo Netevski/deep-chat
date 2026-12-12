@@ -5,7 +5,7 @@ import {
 } from './store.js';
 import { streamChat, checkConnection } from './api.js';
 import { renderMarkdown, renderUserMarkup } from './markdown.js';
-import { buildPayload, estimateTokens, toolsTokens } from './context.js';
+import { buildPayload, estimateTokens, toolsTokens, MSG_OVERHEAD } from './context.js';
 import { relationsSectionHtml, bindRelationDrag } from './graph-rel.js';
 import { invHtml as invToolHtml } from './inv-ui.js';
 import {
@@ -21,7 +21,7 @@ import {
 } from './ask.js';
 
 /* ------------------------------- helpers ------------------------------- */
-const APP_VERSION = '1.30.1';
+const APP_VERSION = '1.31.1';
 const BOOT_TS = Date.now();
 const dicePlayed = new Map();
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -530,16 +530,18 @@ function saveDraftSoon() {
 /* ------------------------------- рендеринг ------------------------------- */
 
 function scrollToBottom(smooth = false) {
-  followTail = true;
   el.scroller.scrollTo({ top: el.scroller.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
 }
 
-/** Снимок позиции чтения перед перерисовкой контента. */
+/**
+ * Снимок позиции чтения перед перерисовкой контента.
+ * Стриминг НЕ следует за хвостом: где читал, там и остаёмся —
+ * новый текст растёт ниже, кнопка «вниз» покажет, что есть что-то новое.
+ */
 function captureScrollPos() {
-  if (followTail) return { following: true };
+  if (stickBottom) return { stick: true };
   const chat = currentChat();
   return {
-    following: false,
     top: el.scroller.scrollTop,
     anchorId: chat && chat.messages.length > VIRTUAL_MIN ? firstVisibleMessageId() : null,
   };
@@ -548,7 +550,7 @@ function captureScrollPos() {
 /** Восстановление позиции после перерисовки (стриминг не должен дёргать чтение). */
 function restoreScrollPos(cap) {
   if (!cap) return;
-  if (cap.following) { scrollToBottom(false); return; }
+  if (cap.stick) { scrollToBottom(false); return; }
   const node = cap.anchorId && byDataId(el.messages, cap.anchorId);
   if (node) {
     const sc = el.scroller;
@@ -568,10 +570,8 @@ function nearBottom() {
 const downDoneIds = new Set();
 let downUnread = 0;
 let downChatId = null;
-/** Следование за хвостом: только пока пользователь у самого низа.
-    Ушёл читать вверх — перерисовки стриминга позицию не трогают. */
-let followTail = true;
-
+/** Намерение «держи внизу» — ставится только кнопкой «вниз», сбрасывается ручным скроллом. */
+let stickBottom = false;
 function syncDownBtn() {
   const b = document.getElementById('btnDown');
   if (!b) return;
@@ -1563,29 +1563,48 @@ function cloneDeskLean(d) {
   return c;
 }
 
-function buildHistory(chat, uptoIndex) {
+function buildHistory(chat, uptoIndex, fromIndex = 0) {
   return chat.messages
-    .slice(0, uptoIndex)
+    .slice(fromIndex, uptoIndex)
     .filter((m) => !m.error && (m.content || '').trim())
     .map((m) => ({ role: m.role === 'user' ? 'user' : 'assistant', content: m.content }));
 }
 
-async function runCompletion(chat, asst) {
-  busy = true;
-  updateSendState();
-  abort = new AbortController();
-
+/**
+ * Сборка запроса к модели — единственная точка для стриминга и для
+ * экрана «Что видит модель». История, уже покрытая авто-конспектом
+ * (summaryAt), в запрос не идёт: раньше она дублировалась вместе
+ * с самим конспектом в системном промпте.
+ */
+function prepareRequest(chat, asst) {
   const desk = deskOf(chat);
-  const idx = chat.messages.indexOf(asst);
-  const history = buildHistory(chat, idx < 0 ? chat.messages.length : idx);
-  if (asst.seed && !history.length) history.push({ role: 'user', content: asst.seed });
+  const idx = asst ? chat.messages.indexOf(asst) : chat.messages.length;
+  const upto = idx < 0 ? chat.messages.length : idx;
+  // Конспект применяем, только если он покрывает начало именно этой истории:
+  // при регенерации/откате до границы summaryAt в промпт не кладём —
+  // иначе модель видит события удалённой ветки (утечка будущего в прошлое).
+  const covered = !!(chat.summary && chat.summaryAt && upto > chat.summaryAt);
+  let from = covered ? chat.summaryAt : 0;
+  if (covered) {
+    // запрос не должен начинаться с ответа без вопроса
+    let aligned = from;
+    while (aligned < upto && chat.messages[aligned]?.role !== 'user') aligned++;
+    if (aligned < upto) from = aligned;
+  }
+  const history = buildHistory(chat, upto, from);
+  if (asst?.seed && !history.length) history.push({ role: 'user', content: asst.seed });
+  const recentText = chat.messages
+    .slice(Math.max(0, upto - 3), upto)
+    .filter((m) => m.content && !m.error)
+    .map((m) => m.content)
+    .join('\n');
   const deskCtx = buildDeskContext(desk, {
     loreBudget: 6000,
     notesBudget: 3000,
-    recentText: history.slice(-3).map((m) => m.content).join('\n'),
+    recentText,
     enabled: settings.tools,
   });
-  const systemPrompt = [settings.systemPrompt, buildToolGuide(), chat.summary ? `[РАНЕЕ В ИСТОРИИ]\n${chat.summary}` : '', deskCtx.text].filter((x) => x && x.trim()).join('\n\n');
+  const systemPrompt = [settings.systemPrompt, buildToolGuide(), covered ? `[РАНЕЕ В ИСТОРИИ]\n${chat.summary}` : '', deskCtx.text].filter((x) => x && x.trim()).join('\n\n');
 
   const model = activeModel();
   const reasoner = /reasoner/i.test(model);
@@ -1595,14 +1614,24 @@ async function runCompletion(chat, asst) {
   const tools = reasoner ? [] : toolDefinitions(desk, { enabled: settings.tools });
   if (askOn) tools.push(askToolSchema());
 
+  const maxContext = Number(settings.maxContext) || 64000;
   const built = buildPayload(history, {
     systemPrompt,
-    maxContext: Number(settings.maxContext) || 64000,
-    reserveOutput: Math.min(Number(settings.maxTokens) || 4096, Math.max(0, (Number(settings.maxContext) || 64000) - 1500)),
+    maxContext,
+    reserveOutput: Math.min(Number(settings.maxTokens) || 4096, Math.max(0, maxContext - 1500)),
     autoTrim: settings.autoTrim !== false,
     // схемы инструментов уходят в тот же запрос — учитываем их в бюджете
     toolsTokens: toolsTokens(tools),
   });
+  return { desk, built, tools, model, reasoner, maxContext, deskTokens: deskCtx.tokens };
+}
+
+async function runCompletion(chat, asst) {
+  busy = true;
+  updateSendState();
+  abort = new AbortController();
+
+  const { desk, built, tools, model, reasoner } = prepareRequest(chat, asst);
 
   if (built.dropped > 0 && !trimWarned.has(chat.id)) {
     trimWarned.add(chat.id);
@@ -1636,6 +1665,7 @@ async function runCompletion(chat, asst) {
     const cap = captureScrollPos();
     updateMessageNode(asst);
     restoreScrollPos(cap);
+    syncDownBtn();
   };
 
   const revealTick = () => {
@@ -1689,6 +1719,7 @@ async function runCompletion(chat, asst) {
     const cap = captureScrollPos();
     updateMessageNode(asst);
     restoreScrollPos(cap);
+    syncDownBtn();
   };
   const schedulePaint = () => {
     if (!raf) raf = requestAnimationFrame(paint);
@@ -1941,6 +1972,7 @@ async function regenerate(asstId) {
 
   snapshotChat(chat, 'регенерация');
   if (idx < chat.messages.length - 1) chat.messages = chat.messages.slice(0, idx + 1);
+  if (chat.summaryAt && idx + 1 < chat.summaryAt) { chat.summary = undefined; chat.summaryAt = undefined; }
 
   if (!Array.isArray(msg.versions) || !msg.versions.length) {
     msg.versions = [{ content: msg.content || '', reasoning: msg.reasoning || '' }];
@@ -2826,6 +2858,84 @@ function openJournal() {
     : '<div class="empty">Пока никаких правок. Здесь появятся изменения лорбука и инвентаря — каждое можно отменить.</div>';
 
   openSheetHtml('Журнал правок', rows);
+}
+
+/**
+ * «Что видит модель»: точный запрос ближайшей генерации — системный
+ * промпт с материалами стола, обрезанная история, схемы инструментов,
+ * токены по каждому сообщению и полный JSON payload.
+ */
+function openRawPayload() {
+  const chat = currentChat();
+  if (!chat) { toast('Нет активного чата'); return; }
+  const pendingAsst = [...chat.messages].reverse().find((m) => m.role === 'assistant' && m.pending) || null;
+  const prep = prepareRequest(chat, pendingAsst);
+  const msgs = prep.built.messages;
+  const tokOf = (content) => estimateTokens(content) + MSG_OVERHEAD;
+  const sysTok = msgs.filter((m) => m.role === 'system').reduce((a, m) => a + tokOf(m.content), 0);
+  const histMsgs = msgs.filter((m) => m.role !== 'system');
+  const histTok = histMsgs.reduce((a, m) => a + tokOf(m.content), 0);
+  const toolsTok = toolsTokens(prep.tools);
+  const total = sysTok + histTok + toolsTok;
+  const reserve = Math.min(Number(settings.maxTokens) || 4096, Math.max(0, prep.maxContext - 1500));
+  const pct = prep.maxContext ? Math.min(100, Math.round((total / prep.maxContext) * 100)) : 0;
+  const fmt = (n) => '~' + Math.round(n).toLocaleString('ru-RU');
+  const row = (k, v) => '<div class="raw-row"><span>' + escapeHtml(k) + '</span><b>' + v + '</b></div>';
+  const roleName = { system: 'система', user: 'вы', assistant: 'модель', tool: 'инструмент' };
+
+  const rows = msgs.map((m, i) => {
+    const preview = String(m.content || '').replace(/\s+/g, ' ').trim().slice(0, 90);
+    return '<details class="raw-msg" data-raw-idx="' + i + '"' + (i === 0 ? ' open' : '') + '><summary>'
+      + '<span class="raw-role r-' + escapeHtml(m.role) + '">' + escapeHtml(roleName[m.role] || m.role) + '</span>'
+      + '<span class="raw-tok">' + fmt(tokOf(m.content)) + ' ток.</span>'
+      + '<span class="raw-preview">' + escapeHtml(preview || '…') + '</span>'
+      + '</summary><pre class="raw-pre" hidden></pre></details>';
+  }).join('');
+
+  // temperature зеркалит api.js: там всегда число (для reasoner подставляется 0.7)
+  const buildJson = () => {
+    const jsonObj = {
+      model: prep.model,
+      messages: msgs,
+      stream: true,
+      temperature: typeof settings.temperature === 'number' ? settings.temperature : 0.7,
+      max_tokens: Number(settings.maxTokens) || 4096,
+    };
+    if (prep.tools.length) { jsonObj.tools = prep.tools; jsonObj.tool_choice = 'auto'; }
+    return JSON.stringify(jsonObj, null, 2);
+  };
+
+  const html = '<div class="detail raw-view">'
+    + '<div class="raw-summary">'
+    + row('Модель', escapeHtml(prep.model) + (prep.reasoner ? ' (reasoner: без инструментов)' : ''))
+    + row('Системный промпт', fmt(sysTok) + ' ток.')
+    + row('Материалы стола в нём', fmt(prep.deskTokens) + ' ток.')
+    + row('История в запросе', histMsgs.length + ' сообщ. · ' + fmt(histTok) + (prep.built.dropped ? ' · отброшено ранних: ' + prep.built.dropped : ''))
+    + row('Инструменты', prep.tools.length + ' схем · ' + fmt(toolsTok) + ' ток.')
+    + row('Итого', fmt(total) + ' ток. из окна ' + prep.maxContext.toLocaleString('ru-RU'))
+    + '</div>'
+    + '<div class="raw-bar" aria-hidden="true"><i style="width:' + pct + '%"></i></div>'
+    + '<p class="tool-hint">Оценки приблизительные (наш эстиматор ±15%): реальный токенизатор провайдера считает иначе. Каждый tool-раунд отправляет запрос заново. Резерв на ответ сейчас: ~' + reserve.toLocaleString('ru-RU') + ' ток.</p>'
+    + rows
+    + '<details class="raw-msg" data-raw-json="1"><summary><span class="raw-role r-system">JSON</span><span class="raw-tok">' + fmt(total) + ' ток.</span><span class="raw-preview">полный запрос как есть</span></summary>'
+    + '<pre class="raw-pre" hidden></pre></details>'
+    + '</div>';
+  openSheetHtml('Что видит модель', html);
+  // тела сообщений и JSON собираем лениво при первом раскрытии:
+  // на длинных чатах полный innerHTML ломал бы вкладку
+  const fillRaw = (det) => {
+    const pre = det.querySelector('pre.raw-pre');
+    if (!pre || pre.dataset.filled) return;
+    pre.dataset.filled = '1';
+    pre.hidden = false;
+    pre.textContent = det.dataset.rawJson ? buildJson() : (msgs[Number(det.dataset.rawIdx)]?.content || '');
+  };
+  const editorBody = document.getElementById('editorBody');
+  const firstDet = editorBody.querySelector('details.raw-msg');
+  editorBody.querySelectorAll('details.raw-msg').forEach((det) => {
+    det.addEventListener('toggle', () => { if (det.open) fillRaw(det); });
+  });
+  if (firstDet) fillRaw(firstDet);
 }
 
 function openSheetHtml(title, html) {
@@ -4629,6 +4739,8 @@ function snapshotChat(chat, label) {
     ts: Date.now(),
     label,
     messages: JSON.parse(JSON.stringify(chat.messages)),
+    summary: chat.summary,
+    summaryAt: chat.summaryAt,
   });
   chat.snapshots = chat.snapshots.slice(0, 6);
 }
@@ -4754,6 +4866,8 @@ function undoChat() {
   }
   const last = chat.snapshots.shift();
   chat.messages = last.messages;
+  if ('summary' in last) { if (last.summary === undefined) delete chat.summary; else chat.summary = last.summary; }
+  if ('summaryAt' in last) { if (last.summaryAt === undefined) delete chat.summaryAt; else chat.summaryAt = last.summaryAt; }
   chat.updatedAt = Date.now();
   saveChat(chat);
   renderAll();
@@ -4769,6 +4883,8 @@ async function deleteMessage(id, force = false) {
   snapshotChat(chat, 'удаление сообщения');
   chat.messages.splice(idx, 1);
   scrubAnchors(chat);
+  if (chat.summaryAt && idx < chat.summaryAt) chat.summaryAt--;
+  if (chat.summaryAt !== undefined && chat.summaryAt <= 0) { chat.summaryAt = undefined; chat.summary = undefined; }
   chat.updatedAt = Date.now();
   saveChat(chat);
   renderAll();
@@ -4788,6 +4904,7 @@ async function rollbackTo(id) {
   if (!(await uiConfirm(`Удалить ${tail} сообщений после этого?`))) return;
   snapshotChat(chat, `откат (−${tail})`);
   chat.messages = chat.messages.slice(0, idx + 1);
+  if (chat.summaryAt && idx + 1 < chat.summaryAt) { chat.summary = undefined; chat.summaryAt = undefined; }
   scrubAnchors(chat);
   chat.updatedAt = Date.now();
   saveChat(chat);
@@ -4808,6 +4925,9 @@ function openEditMessage(id) {
     onSave: (v) => {
       snapshotChat(chat, 'правка сообщения');
       msg.content = v.content || '';
+      // правка покрытого конспектом сообщения делает конспект устаревшим
+      const eIdx = chat.messages.indexOf(msg);
+      if (chat.summaryAt && eIdx >= 0 && eIdx < chat.summaryAt) { chat.summary = undefined; chat.summaryAt = undefined; }
       msg.updatedAt = Date.now();
       chat.updatedAt = Date.now();
       saveChat(chat);
@@ -4875,10 +4995,21 @@ async function maybeSummarize(chat) {
   if (summarizingChats.has(chat.id)) return;
   summarizingChats.add(chat.id);
   const upto = total - 8;
-  const chunk = chat.messages.slice(covered, upto).filter((m) => m.content);
+  // Берём непокрытое с начала диапазона, по целым сообщениям до ~12000 знаков:
+  // summaryAt двигается ровно за взятыми — дыр между конспектом и историей нет.
+  const chunk = [];
+  let accLen = 0;
+  for (let i = covered; i < upto; i++) {
+    const m = chat.messages[i];
+    if (!m?.content) continue;
+    const line = `${m.role === 'user' ? 'Автор' : 'Модель'}: ${m.content}`;
+    if (chunk.length && accLen + line.length > 12000) break;
+    chunk.push({ idx: i, line });
+    accLen += line.length + 2;
+  }
   if (!chunk.length) { summarizingChats.delete(chat.id); return; }
 
-  const text = chunk.map((m) => `${m.role === 'user' ? 'Автор' : 'Модель'}: ${m.content}`).join('\n\n').slice(-12000);
+  const text = chunk.map((c) => c.line).join('\n\n');
   try {
     let out = '';
     await streamChat(
@@ -4897,8 +5028,13 @@ async function maybeSummarize(chat) {
       new AbortController().signal
     );
     if (out.trim()) {
-      chat.summary = [chat.summary, out.trim()].filter(Boolean).join('\n').slice(-4000);
-      chat.summaryAt = upto;
+      let merged = [chat.summary, out.trim()].filter(Boolean).join('\n');
+      if (merged.length > 8000) {
+        const cut = merged.indexOf('. ', merged.length - 8000);
+        merged = cut > 0 ? merged.slice(cut + 2) : merged.slice(-8000);
+      }
+      chat.summary = merged;
+      chat.summaryAt = chunk[chunk.length - 1].idx + 1;
       saveChat(chat);
     }
   } catch { /* тихо */ } finally {
@@ -5005,6 +5141,7 @@ function branchChat(id) {
     messages: JSON.parse(JSON.stringify(keep)),
     draft,
     desk: chat.desk ? JSON.parse(JSON.stringify(chat.desk)) : undefined,
+    ...(chat.summary && chat.summaryAt && keep.length > chat.summaryAt ? { summary: chat.summary, summaryAt: chat.summaryAt } : {}),
     snapshots: [],
     parentId: chat.id,
     folderId,
@@ -6721,6 +6858,7 @@ function bindEvents() {
   });
 
   $('#btnChatSearch').addEventListener('click', () => { closeChatMenu(); openMessageSearch(); });
+  $('#btnRawPayload').addEventListener('click', () => { closeChatMenu(); openRawPayload(); });
   $('#btnChatGlobalSearch').addEventListener('click', () => { closeChatMenu(); openMessageSearch(true); });
   $('#btnChatToc').addEventListener('click', () => { closeChatMenu(); openChatToc(); });
   $('#btnChatPins').addEventListener('click', () => { closeChatMenu(); openPinnedList(); });
@@ -6932,6 +7070,7 @@ function bindEvents() {
   // (на iOS layout viewport от клавиатуры не меняется).
   const vv = window.visualViewport;
   let kbRaf = false;
+  let kbWasBottom = false;
   const applyKb = () => {
     if (!vv || kbRaf) return;
     kbRaf = true;
@@ -6943,12 +7082,15 @@ function bindEvents() {
       const editing = !!ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT' || ae.isContentEditable);
       const kb = editing ? Math.max(0, window.innerHeight - vv.height - vv.offsetTop) : 0;
       document.documentElement.style.setProperty('--kb', kb > 80 ? Math.round(kb) + 'px' : '0px');
-      if (kb > 80 && followTail) scrollToBottom(false);
+      if (kb > 80 && (kbWasBottom || nearBottom())) scrollToBottom(false);
+      if (kb <= 80) kbWasBottom = false;
     });
   };
   vv?.addEventListener('resize', applyKb);
   vv?.addEventListener('scroll', applyKb);
   document.addEventListener('focusin', (e) => {
+    const t0 = e.target;
+    if (t0?.matches?.('input, textarea, select') || t0?.isContentEditable) kbWasBottom = nearBottom();
     const t = e.target;
     if (!t?.matches?.('input, textarea, select')) return;
     if (!t.closest('.sheet-panel, .ui-dialog')) return;
@@ -6957,9 +7099,6 @@ function bindEvents() {
 
   el.scroller.addEventListener('scroll', () => {
     const chatIdAtScroll = currentChat()?.id || null;
-    const distNow = el.scroller.scrollHeight - el.scroller.scrollTop - el.scroller.clientHeight;
-    if (distNow < 140) followTail = true;
-    else if (distNow > 240) followTail = false;
     if (!document.documentElement.classList.contains('scrolling')) document.documentElement.classList.add('scrolling');
     clearTimeout(scrollIdleTimer);
     scrollIdleTimer = setTimeout(() => document.documentElement.classList.remove('scrolling'), 150);
@@ -6979,7 +7118,9 @@ function bindEvents() {
     }, 250);
     syncDownBtn();
   }, { passive: true });
-  $('#btnDown').addEventListener('click', () => scrollToBottom(true));
+  $('#btnDown').addEventListener('click', () => { stickBottom = true; scrollToBottom(true); });
+  el.scroller.addEventListener('wheel', () => { stickBottom = false; }, { passive: true });
+  el.scroller.addEventListener('touchstart', () => { stickBottom = false; }, { passive: true });
 
   el.messages.addEventListener('click', async (e) => {
     // --- опросник ---

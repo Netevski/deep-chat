@@ -770,7 +770,13 @@ async function main() {
   await evaluate("document.querySelector('[data-a=\"tool\"][data-v=\"dice\"]').click()");
   await sleep(200);
   await evaluate("document.querySelector('[data-a=\"quickdice\"][data-v=\"d20\"]').click()");
-  check('кубик запускает анимацию броска', await evaluate("document.querySelector('.dice-result')?.classList.contains('rolling') === true"));
+  let diceRollingSeen = false;
+  for (let i = 0; i < 12; i++) {
+    diceRollingSeen = await evaluate("document.querySelector('.dice-result')?.classList.contains('rolling') === true");
+    if (diceRollingSeen) break;
+    await sleep(80);
+  }
+  check('кубик запускает анимацию броска', diceRollingSeen);
   await sleep(600);
   const roll = Number(await evaluate("document.querySelector('.dice-result').textContent"));
   check('d20 дал 1..20', Number.isFinite(roll) && roll >= 1 && roll <= 20, String(roll));
@@ -1145,6 +1151,29 @@ async function main() {
   check('позиция чтения не прыгнула при окончании генерации', visDuring === visScrollAfter, visDuring + ' -> ' + visScrollAfter);
   check('кнопка вниз показывает непрочитанное', await evaluate("document.getElementById('btnDown').hidden === false"));
 
+  // даже от самого низа стрим не должен уводить вид за растущим текстом:
+  // база меряется ПОСЛЕ отправки (сама отправка штатно скроллит к новой паре)
+  await evaluate("document.getElementById('scroller').scrollTop = document.getElementById('scroller').scrollHeight");
+  await sleep(200);
+  await evaluate(`(() => {
+    const i = document.getElementById('input');
+    i.value = 'ещё сцена';
+    i.dispatchEvent(new Event('input', { bubbles: true }));
+    document.getElementById('btnSend').click();
+    return true;
+  })()`);
+  await sleep(350);
+  const topAfterSend = await evaluate("document.getElementById('scroller').scrollTop");
+  await sleep(900);
+  const topMid = await evaluate("document.getElementById('scroller').scrollTop");
+  const distMid = await evaluate("(() => { const s = document.getElementById('scroller'); return s.scrollHeight - s.scrollTop - s.clientHeight; })()");
+  check('стриминг не следует за хвостом даже от низа', Math.abs(topMid - topAfterSend) < 60 && distMid > 40, `top ${topAfterSend}->${topMid}, dist=${distMid}`);
+  for (let i = 0; i < 30; i++) {
+    if (await evaluate("document.getElementById('btnStop').hidden === true")) break;
+    await sleep(300);
+  }
+  await sleep(300);
+
   // псевдо-стриминг: ответ приходит целиком в фоне, затем выводится плавно
   await evaluate("window.__dcSet({ pseudoStream: true })");
   await evaluate(sseScript('Псевдо ответ приходит целиком и печатается плавно, без рывков сети. '.repeat(14) + 'ФИНАЛЬНЫЙМАРКЕР', ''));
@@ -1174,6 +1203,59 @@ async function main() {
   await evaluate(`(() => {
     const c = window.__dcState().chat;
     c.messages = window.__scrollBackup || [];
+    window.__dcRefresh();
+    return true;
+  })()`);
+  await sleep(400);
+
+  console.log('\n== Что видит модель (сырой запрос) ==');
+  await evaluate(`(() => {
+    const c = window.__dcState().chat;
+    window.__rawBackup = { messages: c.messages, summary: c.summary, summaryAt: c.summaryAt };
+    c.messages = [
+      { id: 'raw1', role: 'user', content: 'ПОКРЫТОЕ-1 раннее сообщение про море', ts: Date.now() },
+      { id: 'raw2', role: 'assistant', content: 'ПОКРЫТОЕ-2 ответ про ветер', ts: Date.now() },
+      { id: 'raw3', role: 'user', content: 'ПОКРЫТОЕ-3 вопрос про берег', ts: Date.now() },
+      { id: 'raw4', role: 'assistant', content: 'СВЕЖЕЕ-4 свежий ответ сцены', ts: Date.now() },
+      { id: 'raw5', role: 'user', content: 'СВЕЖЕЕ-5 свежий вопрос', ts: Date.now() },
+    ];
+    c.summary = 'КОНСПЕКТРАНЕЕ: герои у моря';
+    c.summaryAt = 3;
+    window.__dcRefresh();
+    return true;
+  })()`);
+  await sleep(400);
+  await evaluate("document.getElementById('btnRawPayload')?.click()");
+  await sleep(500);
+  check('экран сырого запроса открылся', await evaluate("!document.getElementById('deskEditor').hidden && document.getElementById('editorTitle').textContent.includes('Что видит модель')"));
+  const rawText = await evaluate("document.getElementById('editorBody').textContent || ''");
+  check('конспект включён в системный промпт', rawText.includes('КОНСПЕКТРАНЕЕ'));
+  check('покрытые сообщения в запрос не уходят', !rawText.includes('ПОКРЫТОЕ'));
+  check('свежие сообщения в запросе есть', rawText.includes('СВЕЖЕЕ-5'));
+  check('ответ без вопроса на границе срезан', !rawText.includes('СВЕЖЕЕ-4'));
+  check('токены по сообщениям посчитаны', await evaluate("document.querySelectorAll('.raw-msg .raw-tok').length >= 3"));
+  check('итоговая сводка токенов есть', rawText.includes('Итого') && rawText.includes('ток.'));
+  check('полный JSON payload доступен', await evaluate("!!document.querySelector('[data-raw-json]')"));
+  await evaluate("document.querySelector('[data-raw-json] summary')?.click()");
+  await sleep(350);
+  check('JSON парсится и начинается с system', await evaluate(`(() => {
+    const pres = document.querySelectorAll('.raw-pre');
+    const last = pres[pres.length - 1];
+    if (!last?.textContent) return false;
+    try {
+      const j = JSON.parse(last.textContent);
+      const first = j.messages.find((m) => m.role !== 'system');
+      return j.messages[0].role === 'system' && first && first.role === 'user' && typeof j.temperature === 'number';
+    } catch { return false; }
+  })()`));
+  await evaluate("document.querySelector('[data-close-editor]')?.click()");
+  await sleep(300);
+  await evaluate(`(() => {
+    const c = window.__dcState().chat;
+    const b = window.__rawBackup || {};
+    c.messages = b.messages || [];
+    if (b.summary === undefined) delete c.summary; else c.summary = b.summary;
+    if (b.summaryAt === undefined) delete c.summaryAt; else c.summaryAt = b.summaryAt;
     window.__dcRefresh();
     return true;
   })()`);

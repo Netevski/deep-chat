@@ -251,6 +251,9 @@ code, pre, kbd { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Co
   flex: 1 1 auto;
   overflow-y: auto;
   overflow-x: hidden;
+  /* браузерный scroll anchoring сам тянул вид вниз за растущим стримом —
+     у нас своя якорная логика (capture/restore), дубль не нужен */
+  overflow-anchor: none;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior: contain;
   scrollbar-width: thin;
@@ -2589,3 +2592,48 @@ html[data-bg-pattern="particles"] .bg-fx {
 .set-root-title { font-size: 15px; font-weight: 600; color: var(--text-strong); }
 .set-root-sub { font-size: 12px; color: var(--muted); margin-top: 1px; }
 .set-root-chev { margin-left: auto; color: var(--faint); font-size: 20px; line-height: 1; flex: 0 0 auto; }
+
+/* «Что видит модель»: сырой запрос */
+.raw-summary { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; }
+.raw-row { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; color: var(--text-dim); }
+.raw-row b { color: var(--text-strong); font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; }
+.raw-bar {
+  height: 6px; border-radius: 999px; overflow: hidden;
+  background: var(--inset); border: 1px solid var(--line-soft);
+  margin: 8px 0 4px;
+}
+.raw-bar i {
+  display: block; height: 100%; border-radius: inherit;
+  background: linear-gradient(90deg, var(--accent), color-mix(in srgb, var(--accent) 45%, var(--ok)));
+}
+.raw-msg {
+  border: 1px solid var(--line-soft); border-radius: 12px;
+  margin-top: 8px; background: var(--elev); overflow: hidden;
+}
+.raw-msg summary {
+  display: flex; align-items: center; gap: 8px;
+  padding: 9px 11px; cursor: pointer; list-style: none;
+}
+.raw-msg summary::-webkit-details-marker { display: none; }
+.raw-role {
+  flex: 0 0 auto; font-size: 11px; font-weight: 700;
+  padding: 2px 8px; border-radius: 999px;
+  background: var(--inset); border: 1px solid var(--line); color: var(--muted);
+}
+.raw-role.r-user { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
+.raw-role.r-assistant { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 40%, var(--line)); }
+.raw-tok { flex: 0 0 auto; font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.raw-preview {
+  flex: 1; min-width: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  font-size: 12.5px; color: var(--text-dim);
+}
+.raw-pre {
+  margin: 0; padding: 10px 12px;
+  border-top: 1px solid var(--line-soft);
+  background: var(--inset);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px; line-height: 1.5;
+  white-space: pre-wrap; word-break: break-word;
+  max-height: 240px; overflow: auto;
+}

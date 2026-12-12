@@ -14,7 +14,7 @@ export function estimateTokens(text) {
 }
 
 /** Служебные токены на каждое сообщение (role, разделители, имя). */
-const MSG_OVERHEAD = 4;
+export const MSG_OVERHEAD = 4;
 
 /** Сколько токенов занимает JSON-схема инструментов, которые уйдут в запрос. */
 export function toolsTokens(tools) {

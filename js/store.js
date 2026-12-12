@@ -178,6 +178,11 @@ export function normalize(chat) {
       })
     : [];
   c.title = typeof c.title === 'string' && c.title.trim() ? c.title : 'Без названия';
+  // конспект и его граница из импорта могут быть любого вида — приводим к инварианту
+  c.summary = typeof c.summary === 'string' && c.summary.trim() ? c.summary.slice(0, 8000) : undefined;
+  const saNum = Math.floor(Number(c.summaryAt));
+  c.summaryAt = (c.summary && Number.isFinite(saNum) && saNum > 0) ? Math.min(saNum, c.messages.length) : undefined;
+  if (!c.summary) c.summaryAt = undefined;
   // якорь скролла подставляется в селекторы при восстановлении позиции —
   // битое значение из импорта не должно ронять открытие чата
   c.scrollAnchorId = (safeId(c.scrollAnchorId) && seenMsgIds.has(c.scrollAnchorId)) ? c.scrollAnchorId : undefined;
