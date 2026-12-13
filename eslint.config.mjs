@@ -7,7 +7,7 @@
 const browserGlobals = {
   window: 'readonly', document: 'readonly', navigator: 'readonly',
   location: 'readonly', history: 'readonly', caches: 'readonly',
-  localStorage: 'readonly', sessionStorage: 'readonly', indexedDB: 'readonly',
+  localStorage: 'readonly', sessionStorage: 'readonly', indexedDB: 'readonly', IDBKeyRange: 'readonly',
   matchMedia: 'readonly', createImageBitmap: 'readonly',
   fetch: 'readonly', console: 'readonly',
   setTimeout: 'readonly', clearTimeout: 'readonly', setInterval: 'readonly', clearInterval: 'readonly',
