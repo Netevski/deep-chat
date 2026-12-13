@@ -1229,6 +1229,7 @@ console.log('\n== CSP и разметка ==');
   ok('SW: код и навигация ревалидируются (no-cache), прекэш без cache.add', swText.includes("cache: 'no-cache'") && !swText.includes('cache.add('));
   const appText = fs.readFileSync(new URL('../js/app.js', import.meta.url), 'utf8');
   ok('пресеты, палитра и wide-layout на месте', html.includes('data-preset-ui="minimal"') && html.includes('id="btnPalette"') && html.includes('id="tocScrubber"') && appText.includes('UI_PRESETS') && appText.includes('wide-desktop') && appText.includes('openPalette'));
+  ok('отдельный блок экспериментов в настройках', html.includes('id="expToggles"') && appText.includes('commandPalette') && appText.includes('desktopLayout') && appText.includes('wideLayoutOn'));
 }
 
 console.log(`\n──────────────────────────────\n  PASS: ${pass}   FAIL: ${fail}\n`);

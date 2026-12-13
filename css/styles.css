@@ -2751,6 +2751,7 @@ html[data-bg-pattern="particles"] .bg-fx {
   opacity: .16;
 }
 .palette-btn { display: none; }
+.palette-btn[hidden] { display: none !important; }
 .pal-input { width: 100%; box-sizing: border-box; margin-bottom: 10px; }
 .pal-item { width: 100%; text-align: left; }
 

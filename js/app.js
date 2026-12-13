@@ -26,7 +26,7 @@ import {
 } from './ask.js';
 
 /* ------------------------------- helpers ------------------------------- */
-const APP_VERSION = '1.33.1';
+const APP_VERSION = '1.33.2';
 const BOOT_TS = Date.now();
 const dicePlayed = new Map();
 /** Экранирование для подстановки id в селекторы: битый id не должен ронять querySelector */
@@ -2125,7 +2125,7 @@ function renderDesk() {
   }
   // Эксперименты/десктоп: быстрые вкладки (мобильный) или рельса инструментов (широкий экран)
   if (deskView !== 'grid') {
-    if (document.body.classList.contains('wide-desktop')) {
+    if (document.body.classList.contains('wide-desktop') && settings.ui?.deskRail !== false) {
       body.innerHTML = '<div class="desk-split"><div class="desk-rail">' + deskToolsRailHtml() + '</div><div class="desk-pane">' + body.innerHTML + '</div></div>';
     } else if (settings.ui?.deskTabs === true) {
       body.innerHTML = deskQuickTabsHtml() + body.innerHTML;
@@ -2602,6 +2602,12 @@ function openSheetHtml(title, html) {
 /** Краткая история версий для кнопки «Что нового» в настройках. Новые записи — сверху. */
 const CHANGELOG = [
   {
+    v: '1.33.2', date: '2026-12-13',
+    items: [
+      'Эксперименты вынесены в отдельный блок настроек: палитра Ctrl+K, десктопная раскладка и рельса стола теперь включаются и выключаются по отдельности.',
+    ],
+  },
+  {
     v: '1.33.1', date: '2026-12-13',
     items: [
       'Фикс ресайза: при возврате окна с широкого экрана на узкий панель чатов больше не остаётся невидимым слоем поверх приложения.',
@@ -2986,7 +2992,7 @@ function persistLayoutVars() {
   try { localStorage.setItem('dc.layout.v1', JSON.stringify(v)); } catch { /* ignore */ }
 }
 function syncDesktopLayout() {
-  const wide = mqWide.matches;
+  const wide = wideLayoutOn();
   document.body.classList.toggle('wide-desktop', wide);
   document.body.classList.toggle('wide-side', wide && !el.drawer.hidden);
   document.body.classList.toggle('wide-desk', wide && !elDesk().hidden);
@@ -3064,6 +3070,7 @@ function bindNewUiWidgets() {
   document.addEventListener('keydown', (e) => {
     const mod = e.ctrlKey || e.metaKey;
     if (mod && e.key.toLowerCase() === 'k') {
+      if (settings.ui?.commandPalette !== true) return;
       e.preventDefault();
       openPalette();
       return;
@@ -3076,7 +3083,7 @@ function bindNewUiWidgets() {
   initTocScrubber();
   bindLayoutResizers();
   mqWide.addEventListener?.('change', () => {
-    if (mqWide.matches) {
+    if (wideLayoutOn()) {
       if (el.drawer.hidden) el.drawer.hidden = false;
     } else {
       // обратно на узкий экран: drawer снова оверлей — прячем, иначе пустой
@@ -5230,7 +5237,7 @@ let drawerHideTimer = null;
 let drawerSettleTimer = null;
 
 function openDrawer() {
-  if (mqWide.matches && !el.drawer.hidden) { closeDrawer(); return; }
+  if (wideLayoutOn() && !el.drawer.hidden) { closeDrawer(); return; }
   clearTimeout(drawerHideTimer);
   el.drawer.hidden = false;
   renderChatList();
@@ -5311,11 +5318,15 @@ const UI_LABELS = {
   locAccent: 'Акцент следует за локацией',
   diceTray: 'Лоток кубиков',
   versionDiff: 'Сравнение версий (diff)',
+  commandPalette: 'Командная палитра (Ctrl+K)',
+  desktopLayout: 'Десктопная раскладка (широкий экран)',
+  deskRail: 'Рельса инструментов стола на десктопе',
 };
 
-const UI_CHAT_KEYS = ['minimap', 'statusChips', 'journal', 'movingGrid', 'viewTransitions', 'swipeActions', 'chatStats', 'compact', 'sound', 'autoTitle', 'zenWriter', 'hudStrip', 'entityLinks', 'coachMarks', 'tocScrubber', 'locAccent', 'versionDiff'];
-const UI_DESK_KEYS = ['deskSections', 'previews', 'badges', 'graphHighlight', 'weightBar', 'avatars', 'detailSheet', 'kanban', 'timeline', 'fog', 'dossier', 'continuity', 'deskTabs', 'mapBackdrop', 'diceTray'];
-const EXP_UI_KEYS = ['zenWriter', 'hudStrip', 'entityLinks', 'coachMarks', 'tocScrubber', 'deskTabs', 'mapBackdrop', 'locAccent', 'diceTray', 'versionDiff'];
+const UI_CHAT_KEYS = ['minimap', 'statusChips', 'journal', 'movingGrid', 'viewTransitions', 'swipeActions', 'chatStats', 'compact', 'sound', 'autoTitle'];
+const UI_DESK_KEYS = ['deskSections', 'previews', 'badges', 'graphHighlight', 'weightBar', 'avatars', 'detailSheet', 'kanban', 'timeline', 'fog', 'dossier', 'continuity'];
+// Эксперименты живут отдельным блоком в настройках, а не в общих списках интерфейса
+const EXP_UI_KEYS = ['zenWriter', 'hudStrip', 'entityLinks', 'coachMarks', 'tocScrubber', 'deskTabs', 'mapBackdrop', 'locAccent', 'diceTray', 'versionDiff', 'commandPalette', 'desktopLayout', 'deskRail'];
 
 /** Пресеты интерфейса: меняют только оформление/поведение, не ключ/модель/промпт/стол. */
 const UI_PRESETS = {
@@ -5324,7 +5335,7 @@ const UI_PRESETS = {
     desc: 'Ничего лишнего: только чат.',
     animations: 'none', smoothOutput: false, pseudoStream: false, askTool: false, autoSummary: false,
     ui: {
-      ...Object.fromEntries([...UI_CHAT_KEYS, ...UI_DESK_KEYS].map((k) => [k, false])),
+      ...Object.fromEntries([...UI_CHAT_KEYS, ...UI_DESK_KEYS, ...EXP_UI_KEYS].map((k) => [k, false])),
       bgAnim: false, bookMode: false, msgAvatars: false, density: 'normal', bubbleStyle: 'bubbles',
     },
   },
@@ -5346,6 +5357,7 @@ const UI_PRESETS = {
       dossier: true, continuity: true, bgAnim: true, bookMode: false, msgAvatars: true,
       zenWriter: true, hudStrip: true, entityLinks: true, coachMarks: true, tocScrubber: true,
       deskTabs: true, mapBackdrop: true, locAccent: true, diceTray: true, versionDiff: true,
+      commandPalette: true, desktopLayout: true, deskRail: true,
     },
   },
 };
@@ -5395,11 +5407,18 @@ function syncExperimental() {
   const show = (id, on) => { const elx = document.getElementById(id); if (elx) elx.hidden = !on; };
   show('btnWriter', ui.zenWriter === true);
   show('tocScrubber', ui.tocScrubber === true);
+  show('btnPalette', ui.commandPalette === true);
   if (ui.hudStrip !== true) show('hudStrip', false);
   else renderHudStrip();
   if (ui.diceTray !== true) show('diceTray', false);
   else renderDiceTray();
   applyLocationTint();
+  syncDesktopLayout();
+}
+
+/** Десктопная раскладка включена тумблером и экран широкий. */
+function wideLayoutOn() {
+  return mqWide.matches && settings.ui?.desktopLayout !== false;
 }
 
 function fillSettingsForm() {
@@ -5472,6 +5491,7 @@ function fillSettingsForm() {
   };
   fillUiBox($('#uiToggles'), UI_DESK_KEYS);
   fillUiBox($('#uiTogglesChat'), UI_CHAT_KEYS);
+  fillUiBox($('#expToggles'), EXP_UI_KEYS);
   $('#skMaxCtx').value = String(settings.maxContext ?? 64000);
   applyTheme(settings.theme || 'dark');
   syncExperimental();
@@ -6037,7 +6057,7 @@ function bindSwipe() {
 
   document.addEventListener('touchstart', (e) => {
     drag = null;
-    if (mqWide.matches) return; // на широких экранах панели не свайпаются, а докнуты
+    if (wideLayoutOn()) return; // на широких экранах панели не свайпаются, а докнуты
     if (e.touches.length !== 1) return;
     if (anySheetOpen()) return;
 
@@ -6506,7 +6526,7 @@ function bindEvents() {
 
   /* ---- авторский стол ---- */
   $('#btnDesk').addEventListener('click', () => {
-    if (mqWide.matches && !elDesk().hidden) closeDesk();
+    if (wideLayoutOn() && !elDesk().hidden) closeDesk();
     else openDesk('grid');
   });
   $('#deskBack').addEventListener('click', deskBack);
@@ -7621,7 +7641,7 @@ async function boot() {
     history.replaceState(null, '', location.pathname);
   }
 
-  if (mqWide.matches) el.drawer.hidden = false;
+  if (wideLayoutOn()) el.drawer.hidden = false;
   fillSettingsForm();
   applyTheme(settings.theme || 'dark');
   applyAnim();

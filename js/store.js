@@ -95,6 +95,9 @@ export const DEFAULT_SETTINGS = {
     locAccent: false,
     diceTray: false,
     versionDiff: false,
+    commandPalette: false,
+    desktopLayout: true,
+    deskRail: true,
   },
 };
 

@@ -2307,6 +2307,15 @@ async function main() {
   await sleep(600);
   check('пресет Минимальный применён', await evaluate("(() => { const s = JSON.parse(localStorage.getItem('dc.settings.v1') || '{}'); return s.animations === 'none' && s.ui?.zenWriter === false && s.ui?.mapBackdrop === false; })()"));
   check('кнопка пресета активна после применения', await evaluate("document.querySelector('[data-preset-ui=\"minimal\"]').classList.contains('active')"));
+  check('блок экспериментов: отдельные тумблеры на месте', (await evaluate("document.querySelectorAll('#expToggles [data-ui]').length")) >= 13);
+  await evaluate("document.querySelector('[data-preset-ui=\"default\"]').click()");
+  await sleep(500);
+  await evaluate("document.querySelector('.ui-dialog-ok')?.click()");
+  await sleep(600);
+  check('пресет Обычный: десктопная раскладка снова включена', await evaluate("JSON.parse(localStorage.getItem('dc.settings.v1') || '{}').ui?.desktopLayout === true"));
+  await evaluate("document.querySelector('#expToggles [data-ui=\"commandPalette\"]').click()");
+  await sleep(300);
+  check('тумблер палитры сохраняется отдельно', await evaluate("JSON.parse(localStorage.getItem('dc.settings.v1') || '{}').ui?.commandPalette === true"));
   await evaluate("document.getElementById('settings').hidden = true");
 
   await call('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
