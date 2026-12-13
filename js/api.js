@@ -173,18 +173,27 @@ export async function streamChat(opts, onDelta, signal) {
   for (let attempt = 0; ; attempt++) {
     if (includeUsage) body.stream_options = { include_usage: true };
     else delete body.stream_options;
+    // таймаут только на установку соединения/первый байт: долгий стрим не режем,
+    // но зависший fetch без таймаута висел бы до ручного стопа
+    const attemptCtl = new AbortController();
+    const onUserAbort = () => attemptCtl.abort();
+    signal?.addEventListener?.('abort', onUserAbort, { once: true });
+    const connTimer = setTimeout(() => attemptCtl.abort(), 60000);
     try {
       res = await fetch(endpoint, {
         method: 'POST',
         headers: authHeaders(apiKey),
         body: JSON.stringify(body),
-        signal,
+        signal: attemptCtl.signal,
       });
     } catch (e) {
-      if (e.name === 'AbortError') throw e;
+      if (e.name === 'AbortError' && signal?.aborted) throw e;
       if (attempt >= 2) throw corsError();
       await wait(600 * (attempt + 1));
       continue;
+    } finally {
+      clearTimeout(connTimer);
+      signal?.removeEventListener?.('abort', onUserAbort);
     }
     if (!res.ok && includeUsage && res.status === 400) {
       const errText = await res.text().catch(() => '');
@@ -292,12 +301,14 @@ export async function streamChat(opts, onDelta, signal) {
     return false;
   };
 
+  let streamError = null;
   while (true) {
     let chunk;
     try {
       chunk = await reader.read();
     } catch (e) {
       if (e.name === 'AbortError') throw e;
+      streamError = e;
       break;
     }
     if (chunk.done) break;
@@ -327,6 +338,12 @@ export async function streamChat(opts, onDelta, signal) {
     processPayload(p);
   }
 
+  // Обрыв чтения ≠ корректное завершение: частичный ответ помечаем ошибкой,
+  // а не выдаём за готовый (иначе обрезанный текст молча сохранялся как финал).
+  if (streamError) {
+    throw new ApiError('Соединение с API оборвалось: ' + (streamError.message || 'ошибка чтения потока'), { raw: '' });
+  }
+
   return { content, reasoning, finish, toolCalls: toolAcc.filter(Boolean), usage };
 }
 
@@ -334,12 +351,17 @@ export async function streamChat(opts, onDelta, signal) {
 export async function checkConnection({ baseUrl, apiKey }) {
   const root = buildRoot(baseUrl);
   let res;
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 15000);
   try {
     res = await fetch(`${root}/models`, {
       headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
+      signal: ctl.signal,
     });
   } catch {
     return { ok: false, message: 'Нет связи с API. Проверьте интернет или CORS (см. README → прокси).' };
+  } finally {
+    clearTimeout(timer);
   }
 
   if (res.status === 401) return { ok: false, message: 'Ключ не принят (401). Скопируйте его заново из platform.deepseek.com.' };

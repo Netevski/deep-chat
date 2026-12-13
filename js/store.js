@@ -180,6 +180,7 @@ export function normalize(chat) {
         delete mm._display;
         delete mm._smooth;
         mm.pending = false;
+        if (mm.ask !== undefined && (!mm.ask || typeof mm.ask !== 'object' || Array.isArray(mm.ask))) delete mm.ask;
         const id = safeId(mm.id);
         mm.id = id && !seenMsgIds.has(id) ? id : uid();
         seenMsgIds.add(mm.id);
@@ -195,6 +196,40 @@ export function normalize(chat) {
   // якорь скролла подставляется в селекторы при восстановлении позиции —
   // битое значение из импорта не должно ронять открытие чата
   c.scrollAnchorId = (safeId(c.scrollAnchorId) && seenMsgIds.has(c.scrollAnchorId)) ? c.scrollAnchorId : undefined;
+  // Теги чата нужны UI списку чатов как массив строк: число из импорта роняло renderChatList
+  c.tags = Array.isArray(c.tags)
+    ? [...new Set(c.tags.filter((t) => typeof t === 'string' && t.trim()).map((t) => t.trim().slice(0, 40)))].slice(0, 20)
+    : [];
+  // История правок сообщений (undo): только массив снимков с массивом сообщений
+  if (Array.isArray(c.snapshots)) {
+    c.snapshots = c.snapshots
+      .filter((s) => s && typeof s === 'object')
+      .slice(0, 6)
+      .map((s) => ({
+        ...s,
+        ts: Number(s.ts) || Date.now(),
+        label: String(s.label ?? ''),
+        messages: Array.isArray(s.messages)
+          ? s.messages.filter((m) => m && typeof m === 'object' && typeof m.role === 'string' && typeof m.content === 'string')
+          : [],
+      }));
+  } else {
+    delete c.snapshots;
+  }
+  // Версии ответов: только объекты со строковыми полями; desk внутри нормализуется при восстановлении
+  if (Array.isArray(c.versions)) {
+    c.versions = c.versions
+      .filter((v) => v && typeof v === 'object')
+      .slice(0, 20)
+      .map((v) => ({
+        ...v,
+        content: typeof v.content === 'string' ? v.content : '',
+        reasoning: typeof v.reasoning === 'string' ? v.reasoning : '',
+        desk: (v.desk && typeof v.desk === 'object' && !Array.isArray(v.desk)) ? v.desk : undefined,
+      }));
+  } else {
+    delete c.versions;
+  }
   // usage из импорта мог быть мусором («x», Infinity) — суммы в UI
   // превращались в строки/NaN; приводим к конечным неотрицательным числам с капом
   if (c.usage && typeof c.usage === 'object') {
@@ -267,7 +302,35 @@ export async function initChats() {
  * Сохраняет чаты. Если передан `changed` — пишет только его (быстро),
  * иначе перезаписывает всё (удаление, импорт, очистка).
  */
+let lastIdbProbe = 0;
+
+/**
+ * После фолбэка в localStorage режим не залипает навсегда: не чаще раза в 30с
+ * пробуем IDB снова, и при успехе выливаем текущее состояние туда целиком
+ * (полная замена набора), чтобы правки фолбэк-периода не потерялись.
+ */
+async function tryRecoverIdb(fullList) {
+  if (mode !== 'local') return;
+  const now = Date.now();
+  if (now - lastIdbProbe < 30000) return;
+  lastIdbProbe = now;
+  try {
+    if (!await db.available()) return;
+    await db.putChats(fullList);
+    mode = 'idb';
+    try { localStorage.removeItem(K_CHATS_LEGACY); } catch { /* ignore */ }
+  } catch {
+    /* остаёмся в local */
+  }
+}
+
 export async function saveChats(chats, changed = null) {
+  // Изменённый чат, которого нет в списке (уже удалён), обратно не пишем
+  if (changed && Array.isArray(chats) && !chats.some((c) => c.id === changed.id)) return true;
+  if (mode === 'local') {
+    await tryRecoverIdb(chats);
+    if (mode === 'idb') return true;
+  }
   if (mode === 'idb') {
     try {
       if (changed) await db.putChat(changed);
@@ -282,6 +345,10 @@ export async function saveChats(chats, changed = null) {
 }
 
 export async function removeChat(chat, remain) {
+  if (mode === 'local') {
+    await tryRecoverIdb(remain);
+    if (mode === 'idb') return true;
+  }
   if (mode === 'idb') {
     try {
       await db.removeChat(chat.id);

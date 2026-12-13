@@ -103,8 +103,8 @@ export function diceHtml(desk) {
     <div class="dice-result">${last ? escapeHtml(String(last.total)) : '—'}</div>
     <div class="dice-detail">${last ? escapeHtml(last.detail) : 'нажмите «Бросить»'}</div>
     ${(() => { const c = r.crit || { value: 20, sides: 20, style: 'flash' }; return `<div class="dice-row" style="align-items:flex-end">
-      <label>Эффект на<input id="critValue" type="number" value="${c.value}"></label>
-      <label>из d<input id="critSides" type="number" value="${c.sides}"></label>
+      <label>Эффект на<input id="critValue" type="number" value="${escapeHtml(c.value)}"></label>
+      <label>из d<input id="critSides" type="number" value="${escapeHtml(c.sides)}"></label>
       <label>Стиль
         <select id="critStyle">
           <option value="flash"${c.style === 'flash' ? ' selected' : ''}>вспышка</option>
@@ -238,7 +238,7 @@ export function tablesHtml(desk) {
 
 
 function questCard(q) {
-  return `<div class="q-card prio-${q.priority || 'normal'}${q.done ? ' done' : ''} swipe-card" data-swipe="quest:${escapeHtml(q.id)}" data-swipe-left="del" data-swipe-right="toggle">
+  return `<div class="q-card prio-${escapeHtml(q.priority || 'normal')}${q.done ? ' done' : ''} swipe-card" data-swipe="quest:${escapeHtml(q.id)}" data-swipe-left="del" data-swipe-right="toggle">
     <button class="q-check" data-a="qtoggle" data-id="${escapeHtml(q.id)}" aria-label="Переключить">${q.done ? '✓' : ''}</button>
     <div class="q-body">
       <div class="q-title">${escapeHtml(q.title)}</div>
@@ -326,7 +326,7 @@ export function combatHtml(desk) {
       return '<div class="card combat-row' + (cur ? ' current' : '') + '">'
         + '<div class="card-main"><div class="card-title">' + (cur ? '▶ ' : '') + escapeHtml(p.name) + '</div>'
         + '<div class="hp-bar"><i style="width:' + pct + '%"></i></div>'
-        + '<div class="card-meta">HP ' + p.hp + '/' + p.maxHp + ' · инициатива ' + p.init + (p.status ? ' · ' + escapeHtml(p.status) : '') + '</div></div>'
+        + '<div class="card-meta">HP ' + escapeHtml(p.hp) + '/' + escapeHtml(p.maxHp) + ' · инициатива ' + escapeHtml(p.init) + (p.status ? ' · ' + escapeHtml(p.status) : '') + '</div></div>'
         + '<div class="card-actions">'
         + '<button class="mini-btn" data-a="combatdamage" data-id="' + escapeHtml(p.id) + '">HP</button>'
         + '<button class="icon-btn small" data-a="combatdel" data-id="' + escapeHtml(p.id) + '">🗑</button>'
@@ -341,7 +341,7 @@ export function combatHtml(desk) {
     + '<button class="mini-btn" data-a="combatnext">Следующий ход</button>'
     + '<button class="mini-btn" data-a="combatend">' + (c.active ? 'Завершить' : 'Начать бой') + '</button>'
     + '</div>'
-    + '<p class="tool-hint">' + (c.active ? 'Раунд ' + c.round + ' · ход: ' + escapeHtml((c.list[c.turn] || {}).name || '—') : 'Бой не начат') + '</p>'
+    + '<p class="tool-hint">' + (c.active ? 'Раунд ' + escapeHtml(c.round) + ' · ход: ' + escapeHtml((c.list[c.turn] || {}).name || '—') : 'Бой не начат') + '</p>'
     + rows + '</div>';
 }
 

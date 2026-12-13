@@ -6,7 +6,7 @@ import {
 import { streamChat, checkConnection, calcCost, formatCost } from './api.js';
 import { parseShareParams } from './share.js';
 import { renderMarkdown, renderUserMarkup } from './markdown.js';
-import { $, $$, byDataId, clamp, escapeHtml, timeLabel, fileToDataUrl, tableToMarkdown, tableToCsv, copyText, download, safeName, dateStamp, hexToRgba } from './util.js';
+import { $, $$, cssEsc, byDataId, clamp, escapeHtml, timeLabel, fileToDataUrl, tableToMarkdown, tableToCsv, copyText, download, safeName, dateStamp, hexToRgba } from './util.js';
 import { ico, emptyArt } from './icons.js';
 import { toast, uiConfirm, uiPrompt } from './dialog.js';
 import { clampCardText, cardsToolHtml, loreHtml, diceHtml, assistantHtml, tablesHtml, questsHtml, worldHtml, combatHtml } from './desk-ui.js';
@@ -26,7 +26,7 @@ import {
 } from './ask.js';
 
 /* ------------------------------- helpers ------------------------------- */
-const APP_VERSION = '1.32.0';
+const APP_VERSION = '1.32.1';
 const BOOT_TS = Date.now();
 const dicePlayed = new Map();
 /** Экранирование для подстановки id в селекторы: битый id не должен ронять querySelector */
@@ -281,8 +281,16 @@ function flashSave(kind) {
 let storageWarned = false;
 function saveChat(chat) {
   if (!chat) return;
+  // Фоновые пути (конспект, досье, помощник) могли завершиться после удаления
+  // чата: запись вернула бы его в IndexedDB и он «воскрес» при следующем запуске.
+  if (!chats.some((x) => x.id === chat.id)) return;
   saveChats(chats, chat)
-    .then(() => {
+    .then((ok) => {
+      if (ok === false) {
+        flashSave('err');
+        toast('Не удалось сохранить: хранилище переполнено. Скачайте резервную копию!', 6000);
+        return;
+      }
       flashSave('ok');
       // Тихая деградация в store.js (IDB -> localStorage) должна быть видна:
       // у localStorage лимит ~5 МБ, длинные истории начнут теряться молча.
@@ -861,12 +869,12 @@ function pendingCardsHtml(desk) {
   if (!desk?.pending?.length) return '';
   return desk.pending
     .map((p) => (
-      `<div class="pending-card" data-pid="${p.id}">` +
+      `<div class="pending-card" data-pid="${escapeHtml(p.id)}">` +
       '<div class="pc-title">ИИ просит разрешение</div>' +
       `<div class="pc-body">${escapeHtml(p.summary || describeOp(p))}</div>` +
       '<div class="pending-actions">' +
-      `<button type="button" class="ok" data-paccept="${p.id}">Принять</button>` +
-      `<button type="button" data-preject="${p.id}">Отклонить</button>` +
+      `<button type="button" class="ok" data-paccept="${escapeHtml(p.id)}">Принять</button>` +
+      `<button type="button" data-preject="${escapeHtml(p.id)}">Отклонить</button>` +
       '</div></div>'
     ))
     .join('');
@@ -1525,7 +1533,9 @@ async function runCompletion(chat, asst) {
           messages,
           temperature: reasoner ? undefined : settings.temperature,
           maxTokens: Number(settings.maxTokens) || 4096,
-          tools,
+          // последний раунд — без инструментов: модель обязана дать текст,
+          // а не оставлять цепочку оборванной после выполненных вызовов
+          tools: round === 3 ? [] : tools,
         },
         (d) => {
           if (d.reasoning) {
@@ -1776,7 +1786,7 @@ function applyDeskConfig(d, cfg) {
 function restoreDeskForGeneration(chat, snapshot, helperMessages) {
   const cfg = deskConfigOf(chat.desk);
   const bg = chat.desk?.map?.bgImage || '';
-  chat.desk = cloneDesk(snapshot);
+  chat.desk = normalizeDesk(cloneDesk(snapshot));
   if (bg && chat.desk?.map) chat.desk.map.bgImage = bg;
   applyDeskConfig(chat.desk, cfg);
   if (helperMessages) chat.desk.assistant.messages = cloneDesk(helperMessages);
@@ -2283,7 +2293,7 @@ function maybeCrit(desk, res) {
   if (el) {
     el.classList.remove('crit-flash', 'crit-pulse', 'crit-shake');
     void el.offsetWidth;
-    el.classList.add('crit-' + (crit.style || 'flash'));
+    el.classList.add('crit-' + (['flash', 'pulse', 'shake'].includes(crit.style) ? crit.style : 'flash'));
   }
   if (navigator.vibrate && navigator.userActivation?.isActive) navigator.vibrate([20, 30, 20]);
 }
@@ -2475,7 +2485,7 @@ function openJournal() {
           <div class="card-title">${escapeHtml(j.summary)}</div>
           <div class="card-meta">${new Date(j.ts).toLocaleString('ru-RU')} · ${escapeHtml(j.area)}${j.undone ? ' · отменено' : ''}</div>
         </div>
-        ${j.undone ? '' : `<button class="mini-btn" data-undo="${j.id}">Отменить</button>`}
+        ${j.undone ? '' : `<button class="mini-btn" data-undo="${escapeHtml(j.id)}">Отменить</button>`}
       </div>`).join('')}</div>`
     : '<div class="empty">Пока никаких правок. Здесь появятся изменения лорбука и инвентаря — каждое можно отменить.</div>';
 
@@ -2593,7 +2603,8 @@ function execToolCall(tc, chat, desk) {
     return { status: 'pending_confirmation', id: p.id, message: 'Перемещение ждёт подтверждения пользователя.' };
   }
 
-  const mode = desk.perms[area] || 'ask';
+  const permRaw = desk.perms?.[area];
+  const mode = ['manual', 'ask', 'auto'].includes(permRaw) ? permRaw : 'ask';
   if (mode === 'manual') return { ok: false, error: 'Пользователь запретил правки стола.' };
 
   if (mode === 'ask') {
@@ -2932,7 +2943,10 @@ function undoJournalEntry(id) {
   const desk = deskOf(chat);
   const j = desk.journal.find((x) => x.id === id);
   if (!j || j.undone) return;
-  restoreArea(desk, j.area, j.snapshot);
+  if (!restoreArea(desk, j.area, j.snapshot)) {
+    toast('Не удалось отменить: неизвестная область правок');
+    return;
+  }
   j.undone = true;
   saveChat(chat);
   renderDesk();
@@ -2949,7 +2963,7 @@ function scheduleDeskPaint() {
     const as = deskOf()?.assistant;
     const msg = as?.messages[as.messages.length - 1];
     if (!msg) return;
-    const node = elDeskBody().querySelector(`[data-mid="${msg.id}"]`);
+    const node = elDeskBody().querySelector(`[data-mid="${cssEsc(msg.id)}"]`);
     if (!node) return;
     const md = node.querySelector('.md');
     if (md) md.outerHTML = renderMarkdown(msg.content);
@@ -2996,7 +3010,7 @@ async function assistantSend(text) {
     const msgs = built.messages.slice();
     for (let round = 0; round < 3; round++) {
       const res = await streamChat(
-        { baseUrl, apiKey, model, messages: msgs, temperature: 0.8, maxTokens: 2000, tools: asTools },
+        { baseUrl, apiKey, model, messages: msgs, temperature: 0.8, maxTokens: 2000, tools: round === 2 ? [] : asTools },
         (d) => { if (d.content) { msg.content += d.content; scheduleDeskPaint(); } },
         asstAbort.signal
       );
@@ -3008,7 +3022,8 @@ async function assistantSend(text) {
         // Та же карта областей, что и в основном чате: помощник больше
         // не относит квесты/мир/скрытие к праву «карта» и не обходит журнал.
         const area = opArea(nm, ar);
-        const mode = area ? (as.perms?.[area] || 'manual') : '';
+        const permRawAs = as.perms?.[area];
+        const mode = area ? (['manual', 'ask', 'auto'].includes(permRawAs) ? permRawAs : 'manual') : '';
         let out;
         if (ar === null) out = { ok: false, error: 'Не удалось разобрать аргументы вызова (невалидный JSON).' };
         else if (!area) out = runToolCall(desk, nm, ar);
@@ -3153,8 +3168,8 @@ function characterHtml(desk) {
           ${meta ? `<div class="card-meta">${meta}</div>` : ''}
         </div>
         <div class="card-actions">
-          <button class="icon-btn small" data-a="abedit" data-id="${a.id}" aria-label="Изменить">${ico('edit')}</button>
-          <button class="icon-btn small" data-a="abdel" data-id="${a.id}" aria-label="Удалить">${ico('trash')}</button>
+          <button class="icon-btn small" data-a="abedit" data-id="${escapeHtml(a.id)}" aria-label="Изменить">${ico('edit')}</button>
+          <button class="icon-btn small" data-a="abdel" data-id="${escapeHtml(a.id)}" aria-label="Удалить">${ico('trash')}</button>
         </div>
       </div>`;
     }).join('')}</div>`
@@ -4211,7 +4226,12 @@ function snapshotChat(chat, label) {
   chat.snapshots.unshift({
     ts: Date.now(),
     label,
-    messages: JSON.parse(JSON.stringify(chat.messages)),
+    // снимки стола внутри версий не тащим в undo-копию: они раздували хранилище
+    // кратно (каждый откат дублировал все desk-снимки всех сообщений)
+    messages: JSON.parse(JSON.stringify(chat.messages.map((m) => {
+      if (!Array.isArray(m.versions)) return m;
+      return { ...m, versions: m.versions.map((v) => ({ ...v, desk: undefined })) };
+    }))),
     summary: chat.summary,
     summaryAt: chat.summaryAt,
   });
@@ -4890,6 +4910,13 @@ function closeSettings() {
 
 /* ------------------------------- экспорт/импорт ------------------------------- */
 
+/** Копия для экспорта без API-ключа помощника: файл бэкапа не должен уносить секреты. */
+function scrubbedForExport(chat) {
+  const copy = JSON.parse(JSON.stringify(chat));
+  if (copy?.desk?.assistant) copy.desk.assistant.apiKey = '';
+  return copy;
+}
+
 function exportChat(kind) {
   const chat = currentChat();
   if (!chat || !chat.messages.length) {
@@ -4898,7 +4925,7 @@ function exportChat(kind) {
   }
 
   if (kind === 'json') {
-    download(`${safeName(chat.title)}.json`, JSON.stringify(chat, null, 2), 'application/json');
+    download(`${safeName(chat.title)}.json`, JSON.stringify(scrubbedForExport(chat), null, 2), 'application/json');
     toast('JSON сохранён');
     return;
   }
@@ -4994,7 +5021,7 @@ function exportAll() {
     app: 'deep-chat',
     version: 2,
     exportedAt: new Date().toISOString(),
-    chats,
+    chats: chats.map(scrubbedForExport),
   };
   download(`deep-chat-копия-${dateStamp()}.json`, JSON.stringify(payload, null, 2), 'application/json');
   setMeta({ lastBackupAt: Date.now() });
@@ -5032,7 +5059,8 @@ async function importAll(file) {
       }
     }
 
-    await saveChats(chats);
+    const savedOk = await saveChats(chats);
+    if (savedOk === false) throw new Error('Импорт выполнен, но сохранить не удалось: хранилище переполнено');
     renderAll();
     toast(`Импорт: добавлено ${added}, обновлено ${updated}`, 4200);
   } catch (e) {
@@ -5051,7 +5079,7 @@ function exportDesk() {
     version: 1,
     exportedAt: new Date().toISOString(),
     chat: { id: chat.id, title: chat.title },
-    desk,
+    desk: scrubbedForExport(chat).desk,
   };
   download(`стол-${safeName(chat.title)}-${dateStamp()}.json`, JSON.stringify(payload, null, 2), 'application/json');
   toast('Стол сохранён в файл');
@@ -5062,8 +5090,15 @@ async function importDesk(file) {
   const chat = currentChat();
   if (!chat) return;
   try {
+    if (file.size > 32 * 1024 * 1024) throw new Error('Файл слишком большой (лимит 32 МБ)');
     const data = JSON.parse(await file.text());
-    chat.desk = normalizeDesk(data.desk || data);
+    const deskSrc = (data && typeof data === 'object') ? (data.desk || data) : null;
+    const DESK_KEYS = ['notebook', 'notes', 'lore', 'inventory', 'characters', 'map', 'quests', 'assistant', 'journal', 'rng', 'tables', 'world'];
+    if (!deskSrc || typeof deskSrc !== 'object' || !DESK_KEYS.some((k) => k in deskSrc)) {
+      throw new Error('В файле нет данных стола');
+    }
+    if (!(await uiConfirm(`Заменить текущий стол чата «${chat.title || 'Без названия'}» импортированным? Текущий стол и журнал правок будут заменены.`, { okText: 'Заменить', danger: true }))) return;
+    chat.desk = normalizeDesk(deskSrc);
     saveChat(chat);
     $('#deskMenu').hidden = true;
     renderDesk();
@@ -5701,6 +5736,7 @@ function bindSettings() {
     const f = e.target.files?.[0];
     if (!f) return;
     try {
+      if (f.size > 1024 * 1024) throw new Error('Файл слишком большой (лимит 1 МБ)');
       const data = JSON.parse(await f.text());
       const src = data.settings || data;
       if (!src || typeof src !== 'object') throw new Error('bad file');
@@ -5721,6 +5757,13 @@ function bindSettings() {
         if (clean[pk] !== undefined) clean[pk] = Number.isFinite(Number(clean[pk])) && Number(clean[pk]) > 0 ? Math.min(Number(clean[pk]), 1e7) : 0;
       }
       if (clean.costCurrency !== undefined) clean.costCurrency = String(clean.costCurrency).trim().slice(0, 5) || '$';
+      // Смена адреса API из файла — точка увода ключа: подтверждаем явно, адрес показываем
+      if (clean.baseUrl && clean.baseUrl !== settings.baseUrl) {
+        if (!(await uiConfirm(`Файл настроек меняет адрес API:\n${settings.baseUrl}\n→\n${clean.baseUrl}\n\nВаш API-ключ будет отправляться на новый адрес. Продолжить?`, { okText: 'Сменить адрес', danger: true }))) {
+          e.target.value = '';
+          return;
+        }
+      }
       if (clean.ui && 'bgAnim' in clean.ui) clean.ui.bgAnim = !(clean.ui.bgAnim === false || clean.ui.bgAnim === 'false');
       settings = { ...settings, ...clean, ui: { ...settings.ui, ...(clean.ui || {}) } };
       saveSettings(settings);
@@ -6895,7 +6938,11 @@ async function boot() {
   showSkeletonIfSlow();
   const loaded = await initChats();
   chats = loaded.chats;
-  chats.forEach((c) => { c.desk = c.desk ? normalizeDesk(c.desk) : defaultDesk(); });
+  chats.forEach((c) => {
+    // битый стол одного чата не должен кирпичить загрузку всего приложения
+    try { c.desk = c.desk ? normalizeDesk(c.desk) : defaultDesk(); }
+    catch (e) { console.warn('desk normalize failed for chat', c.id, e); c.desk = defaultDesk(); }
+  });
 
   if (!chats.some((c) => c.id === currentId)) currentId = chats[0]?.id || null;
   if (currentId) saveCurrent(currentId);

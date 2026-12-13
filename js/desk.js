@@ -193,7 +193,7 @@ export function normalizeDesk(raw) {
       weight: { ...base.inventory.weight, ...((raw.inventory || {}).weight || {}) },
     },
     rng: { ...base.rng, ...(raw.rng || {}) },
-    characters: Array.isArray(raw.characters) ? raw.characters : [],
+    characters: Array.isArray(raw.characters) ? raw.characters.filter((c) => c && typeof c === 'object') : [],
     activeCharacter: raw.activeCharacter || null,
     // Флаг появился позже: если в сохранённом столе есть персонажи, а флага
     // нет — система была включена, и выключать её молча нельзя.
@@ -220,10 +220,36 @@ export function normalizeDesk(raw) {
     }))
     : [];
   d.inventory.items = Array.isArray(d.inventory.items) ? d.inventory.items.filter((x) => x && typeof x === 'object') : [];
-  d.assistant.messages = Array.isArray(d.assistant.messages) ? d.assistant.messages.filter((m) => m && m.role && typeof m.content === 'string').map(keepId) : [];
-  d.assistant.customActions = Array.isArray(d.assistant.customActions) ? d.assistant.customActions : [];
-  d.journal = Array.isArray(d.journal) ? d.journal : [];
-  d.pending = Array.isArray(d.pending) ? d.pending : [];
+  {
+    // сообщения помощника: id дубли в импорте приводили к краске не в тот узел
+    const seenMsgIds = new Set();
+    d.assistant.messages = Array.isArray(d.assistant.messages)
+      ? d.assistant.messages.filter((m) => m && typeof m === 'object' && m.role && typeof m.content === 'string')
+        .map((m) => {
+          const mm = keepId({ ...m });
+          if (seenMsgIds.has(mm.id)) mm.id = uid();
+          seenMsgIds.add(mm.id);
+          return mm;
+        })
+      : [];
+  }
+  d.assistant.customActions = Array.isArray(d.assistant.customActions)
+    ? d.assistant.customActions.filter((a) => a && typeof a === 'object')
+      .map((a) => ({ ...a, label: String(a.label ?? ''), prompt: String(a.prompt ?? '') }))
+      .filter((a) => a.label.trim() || a.prompt.trim())
+      .slice(0, 30)
+    : [];
+  // журнал и отложенные правки тоже приходят из импорта: их id уходят в data-* атрибуты
+  d.journal = Array.isArray(d.journal)
+    ? d.journal.filter((j) => j && typeof j === 'object')
+      .map((j) => keepId({ ...j, area: typeof j.area === 'string' ? j.area : '', summary: String(j.summary ?? ''), undone: !!j.undone }))
+      .slice(0, 100)
+    : [];
+  d.pending = Array.isArray(d.pending)
+    ? d.pending.filter((p) => p && typeof p === 'object')
+      .map((p) => keepId({ ...p, area: typeof p.area === 'string' ? p.area : '' }))
+      .slice(0, 50)
+    : [];
   d.rng.log = Array.isArray(d.rng.log) ? d.rng.log.slice(0, 50) : [];
 
   // миграция старого одиночного персонажа
@@ -248,12 +274,13 @@ export function normalizeDesk(raw) {
       voice: typeof c.voice === 'string' ? c.voice : '',
       emoji: typeof c.emoji === 'string' ? c.emoji.slice(0, 12) : '',
       color: safeColor(c.color),
-      money: { name: String(c.money?.name || 'золото'), amount: Number(c.money?.amount) || 0 },
+      money: { name: String(c.money?.name || 'золото'), amount: Number.isFinite(Number(c.money?.amount)) ? Math.max(0, Number(c.money.amount)) : 0 },
       weightLimit: Number.isFinite(Number(c.weightLimit)) && Number(c.weightLimit) > 0 ? Number(c.weightLimit) : 0,
       stats: statsArray(c.stats),
       abilities: Array.isArray(c.abilities)
-        ? c.abilities.filter((x) => x && x.id).map((a) => ({
+        ? c.abilities.filter((x) => x && typeof x === 'object').map((a) => ({
           ...a,
+          id: safeId(a.id) || uid(),
           name: String(a.name ?? ''), text: String(a.text ?? ''),
           stats: statsArray(a.stats),
           tags: (Array.isArray(a.tags) ? a.tags : [])
@@ -306,7 +333,7 @@ export function normalizeDesk(raw) {
   d.inventory.tagColors = (d.inventory.tagColors && typeof d.inventory.tagColors === 'object') ? d.inventory.tagColors : {};
   // Деньги/вес/количество из импорта могли быть строками — в UI они
   // подставляются в разметку, поэтому приводим к числам при нормализации
-  d.inventory.money.amount = Number.isFinite(Number(d.inventory.money.amount)) ? Number(d.inventory.money.amount) : 0;
+  d.inventory.money.amount = Number.isFinite(Number(d.inventory.money.amount)) ? Math.max(0, Number(d.inventory.money.amount)) : 0;
   d.inventory.weight.limit = Number.isFinite(Number(d.inventory.weight.limit)) ? Math.max(0, Number(d.inventory.weight.limit)) : 20;
   d.inventory.items.forEach((it) => {
     keepId(it);
@@ -318,8 +345,8 @@ export function normalizeDesk(raw) {
     it.stats = statsArray(it.stats);
     it.owner = typeof it.owner === 'string' ? it.owner : '';
     it.slot = typeof it.slot === 'string' ? it.slot : '';
-    it.weight = Number.isFinite(Number(it.weight)) ? Number(it.weight) : 0;
-    it.qty = Number.isFinite(Number(it.qty)) ? Number(it.qty) : 1;
+    it.weight = Number.isFinite(Number(it.weight)) && Number(it.weight) > 0 ? Math.min(Number(it.weight), 1e6) : 0;
+    it.qty = Number.isFinite(Number(it.qty)) && Number(it.qty) > 0 ? Math.min(Number(it.qty), 1e6) : 1;
   });
 
   d.synergy = { ...base.synergy, ...(d.synergy || {}) };
@@ -328,6 +355,8 @@ export function normalizeDesk(raw) {
       ...q,
       title: String(q.title ?? ''), text: String(q.text ?? ''),
       due: typeof q.due === 'string' ? q.due : '',
+      done: !!q.done,
+      priority: ['low', 'normal', 'high'].includes(q.priority) ? q.priority : 'normal',
     }))
     : [];
   {
@@ -356,11 +385,41 @@ export function normalizeDesk(raw) {
         .slice(0, 50)
       : [];
   }
-  d.world = { ...base.world, ...(d.world || {}) };
+  // мир: поля подставляются в value-атрибуты и контекст — только строки/булевы
+  {
+    const wIn = (d.world && typeof d.world === 'object' && !Array.isArray(d.world)) ? d.world : {};
+    const ws = (v) => (typeof v === 'string' ? v : (Number.isFinite(Number(v)) && v !== null && typeof v !== 'object' ? String(v) : ''));
+    d.world = {
+      enabled: !!wIn.enabled,
+      date: ws(wIn.date), time: ws(wIn.time), weather: ws(wIn.weather),
+    };
+  }
   d.relations = Array.isArray(d.relations)
     ? d.relations.filter((r) => r && safeId(r.from) && safeId(r.to)).map((r) => keepId({ ...r, hidden: !!r.hidden }))
     : [];
   d.assistant.perms = { ...base.assistant.perms, ...((d.assistant || {}).perms || {}) };
+  // Права только из вайтлиста, иначе мусор из импорта уезжал fail-open в автоисполнение:
+  // неизвестное значение → ask у основного стола, manual у помощника.
+  {
+    const PERM_OK = ['manual', 'ask', 'auto'];
+    for (const k of Object.keys(d.perms || {})) {
+      if (!PERM_OK.includes(d.perms[k])) d.perms[k] = 'ask';
+    }
+    for (const k of Object.keys(d.assistant.perms || {})) {
+      if (!PERM_OK.includes(d.assistant.perms[k])) d.assistant.perms[k] = 'manual';
+    }
+    // строковые поля помощника: prompt вызывал .trim() в сборке payload
+    const asIs = (d.assistant && typeof d.assistant === 'object') ? d.assistant : {};
+    d.assistant.prompt = typeof asIs.prompt === 'string' ? asIs.prompt : String(asIs.prompt ?? '');
+    d.assistant.baseUrl = String(asIs.baseUrl ?? '');
+    d.assistant.model = String(asIs.model ?? '');
+    d.assistant.apiKey = String(asIs.apiKey ?? '');
+    d.assistant.useMainKey = !!asIs.useMainKey;
+    d.assistant.seeHistory = !!asIs.seeHistory;
+    d.assistant.configured = !!asIs.configured;
+    const hl = Number(asIs.historyLimit);
+    d.assistant.historyLimit = Number.isFinite(hl) ? Math.min(200, Math.max(0, hl)) : 20;
+  }
   d.map.nodes.forEach((n) => {
     n.color = safeColor(n.color);
     if (typeof n.emoji !== 'string') n.emoji = '';
@@ -383,9 +442,19 @@ export function normalizeDesk(raw) {
   d.rng.step = num(d.rng.step, 1, 1, 1000000);
   d.rng.count = num(d.rng.count, 1, 1, 20);
   d.rng.modifier = num(d.rng.modifier, 0, -10000, 10000);
-  d.rng.advantage = ['none', 'adv', 'dis'].includes(d.rng.advantage) ? d.rng.advantage : 'none';
+  // единый словарь с UI и rollInt (none/high/low); старые adv/dis мигрируем
+  d.rng.advantage = { none: 'none', high: 'high', low: 'low', adv: 'high', dis: 'low' }[d.rng.advantage] || 'none';
+  // crit уходит в value-атрибуты формы и в class крита — только числа и вайтлист стиля
+  {
+    const critRaw = (d.rng.crit && typeof d.rng.crit === 'object') ? d.rng.crit : {};
+    d.rng.crit = {
+      value: num(critRaw.value, 20, 0, 1000000),
+      sides: num(critRaw.sides, 20, 1, 1000),
+      style: ['flash', 'pulse', 'shake'].includes(critRaw.style) ? critRaw.style : 'flash',
+    };
+  }
   if (d.rng.last && typeof d.rng.last === 'object') {
-    d.rng.last = { notation: String(d.rng.last.notation || ''), detail: String(d.rng.last.detail || ''), total: d.rng.last.total };
+    d.rng.last = { notation: String(d.rng.last.notation || ''), detail: String(d.rng.last.detail || ''), total: Number.isFinite(Number(d.rng.last.total)) ? Number(d.rng.last.total) : 0 };
   } else {
     d.rng.last = null;
   }
@@ -400,8 +469,28 @@ export function normalizeDesk(raw) {
   if (!d.lore.mode) d.lore.mode = 'simple';
     d.mode = d.mode === 'immersion' ? 'immersion' : 'edit';
   d.map.mode = d.map.mode === 'edit' ? 'edit' : 'view';
-  d.combat = { enabled: false, active: false, round: 1, turn: 0, list: [], ...(d.combat || {}) };
-  d.combat.list = Array.isArray(d.combat.list) ? d.combat.list.filter((p) => p && p.id) : [];
+  {
+    const cIn = (d.combat && typeof d.combat === 'object' && !Array.isArray(d.combat)) ? d.combat : {};
+    const cNum = (v, dflt, min = 0) => (Number.isFinite(Number(v)) ? Math.max(min, Number(v)) : dflt);
+    d.combat = {
+      enabled: !!cIn.enabled, active: !!cIn.active,
+      round: Math.max(1, Math.round(cNum(cIn.round, 1))),
+      turn: Math.max(0, Math.round(cNum(cIn.turn, 0))),
+      list: [],
+    };
+    if (Array.isArray(cIn.list)) {
+      d.combat.list = cIn.list
+        .filter((p) => p && typeof p === 'object')
+        .map((p) => keepId({
+          ...p,
+          name: String(p.name ?? ''),
+          hp: cNum(p.hp, 0), maxHp: cNum(p.maxHp, 0), init: cNum(p.init, 0),
+          status: String(p.status ?? ''),
+        }));
+    }
+    if (d.combat.list.length) d.combat.turn = Math.min(d.combat.turn, d.combat.list.length - 1);
+    else d.combat.turn = 0;
+  }
   d.relMode = d.relMode === 'edit' ? 'edit' : 'view';
   d.concealEnabled = !!d.concealEnabled;
 return d;
@@ -748,8 +837,9 @@ export function snapshotArea(desk, area) {
   return null;
 }
 
+/** @returns {boolean} true, если область известная и откат применён */
 export function restoreArea(desk, area, snapshot) {
-  if (!desk || !snapshot || typeof snapshot !== 'object') return;
+  if (!desk || !snapshot || typeof snapshot !== 'object') return false;
   const clone = (v) => JSON.parse(JSON.stringify(v));
   // Снапшот мог прийти из импортированного журнала: id/имена/цвета в нём не
   // санитизированы, а дальше попадают в innerHTML. Поэтому восстановленную
@@ -782,7 +872,7 @@ export function restoreArea(desk, area, snapshot) {
       edges: Array.isArray(snapshot.edges) ? clone(snapshot.edges) : [],
       current: snapshot.current || null,
     };
-  } else return;
+  } else return false;
 
   const nd = normalizeDesk(cand);
   const put = (v) => clone(v);
@@ -804,6 +894,7 @@ export function restoreArea(desk, area, snapshot) {
     desk.map.edges = put(nd.map.edges);
     desk.map.current = nd.map.current && nd.map.nodes.some((n) => n.id === nd.map.current) ? nd.map.current : null;
   }
+  return true;
 }
 
 export function pushJournal(desk, { area, summary, snapshot }) {
@@ -1084,9 +1175,8 @@ const SCHEMAS = {
       description: 'Добавить квест или цель в журнал заданий.',
       parameters: {
         type: 'object',
-        properties: { title: { type: 'string' }, text: { type: 'string' } },
+        properties: { title: { type: 'string' }, text: { type: 'string' }, due: { type: 'string', description: 'Срок в свободной форме, если задан (дату сверяет синергия «Квесты со сроком»)' } },
         required: ['title'],
-        properties2: undefined,
       },
     },
   },
@@ -1364,7 +1454,7 @@ export function applyOp(desk, op) {
     const inv = d.inventory;
     if (!inv.money.enabled) return { ok: false, error: 'Система денег выключена.' };
     const delta = Number(op.args.delta);
-    if (!Number.isFinite(delta) || delta === 0) return { ok: false, error: 'Нужна ненулевая сумма delta.' };
+    if (!Number.isFinite(delta) || delta === 0 || Math.abs(delta) > 1e12) return { ok: false, error: 'Нужна ненулевая сумма delta.' };
     const active = d.synergy.charInventory ? d.characters.find((c) => c.id === d.activeCharacter) : null;
     const holder = active ? (active.money = active.money || { name: 'золото', amount: 0 }) : inv.money;
     const cur = Number(holder.amount) || 0;
@@ -1587,9 +1677,9 @@ export function applyOp(desk, op) {
     if (action === 'update') {
       const item = findItem(d, name);
       if (!item) return { ok: false, error: `Предмет «${name}» не найден.` };
-      if (op.args.qty !== undefined) item.qty = Number(op.args.qty) || 0;
+      if (op.args.qty !== undefined) { const qn = Number(op.args.qty); item.qty = Number.isFinite(qn) && qn > 0 ? Math.min(qn, 1e6) : 0; }
       if (op.args.text !== undefined) item.text = String(op.args.text);
-      if (op.args.weight !== undefined) item.weight = Number(op.args.weight) || 0;
+      if (op.args.weight !== undefined) { const wn = Number(op.args.weight); item.weight = Number.isFinite(wn) && wn > 0 ? Math.min(wn, 1e6) : 0; }
       if (op.args.stats !== undefined) item.stats = statsArray(op.args.stats);
       if (op.args.tags !== undefined) item.tags = tagsArray(op.args.tags);
       if (op.args.slot !== undefined) item.slot = slotIdByName(d, op.args.slot);
@@ -1599,14 +1689,20 @@ export function applyOp(desk, op) {
     // add
     const existing = findItem(d, name);
     if (existing) {
-      existing.qty = (Number(existing.qty) || 1) + (Number(op.args.qty) || 1);
+      {
+        const addN = Number(op.args.qty);
+        const addQty = Number.isFinite(addN) ? addN : 1;
+        existing.qty = Math.max(0, Math.min(1e6, (Number(existing.qty) || 1) + addQty));
+      }
       if (op.args.tags !== undefined) existing.tags = tagsArray(op.args.tags);
       existing.updatedAt = Date.now();
       return { ok: true, area: 'inv', summary: `Инвентарь: «${name}» ×${existing.qty}`, data: existing };
     }
     const item = {
-      id: uid(), name, qty: Number(op.args.qty) || 1,
-      text: String(op.args.text || ''), weight: Number(op.args.weight) || 0,
+      id: uid(), name,
+      qty: (Number.isFinite(Number(op.args.qty)) && Number(op.args.qty) > 0) ? Math.min(Number(op.args.qty), 1e6) : 1,
+      text: String(op.args.text || ''),
+      weight: (Number.isFinite(Number(op.args.weight)) && Number(op.args.weight) > 0) ? Math.min(Number(op.args.weight), 1e6) : 0,
       stats: statsArray(op.args.stats), tags: tagsArray(op.args.tags),
       // владелец — активный персонаж: без него предмет выпадает из
       // персонального инвентаря и не виден ни в контексте, ни в UI

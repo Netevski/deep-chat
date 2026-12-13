@@ -1122,6 +1122,94 @@ console.log('\n== Аудит: битый импорт, откат журнала
   ok('markdown: 200 уровней списка не падают', !deepThrew && deepHtml.includes('пункт 199'));
 }
 
+console.log('\n== Аудит-2: свежие находки (импорт, права, кубики, стрим) ==');
+{
+  // characters:[null] раньше кирпичил boot всего приложения
+  let brickThrew = false;
+  let ndNull = null;
+  try { ndNull = normalizeDesk({ characters: [null, 42, 'x', { id: 'ok1', name: 'Живой' }] }); } catch { brickThrew = true; }
+  ok('normalizeDesk: characters с null не падает', !brickThrew && ndNull.characters.length === 1 && ndNull.characters[0].name === 'Живой');
+
+  // advantage: единый словарь none/high/low (+миграция adv/dis)
+  ok('advantage: high сохраняется', normalizeDesk({ rng: { advantage: 'high' } }).rng.advantage === 'high');
+  ok('advantage: adv/dis мигрируют', normalizeDesk({ rng: { advantage: 'adv' } }).rng.advantage === 'high' && normalizeDesk({ rng: { advantage: 'dis' } }).rng.advantage === 'low');
+  ok('advantage: мусор → none', normalizeDesk({ rng: { advantage: 'turbo' } }).rng.advantage === 'none');
+
+  // crit: числа и вайтлист стиля
+  const crit = normalizeDesk({ rng: { crit: { value: 'x"><svg onload=alert(1)>', sides: '20', style: 'evil class' } } }).rng.crit;
+  ok('crit: санитизирован', crit.value === 20 && crit.sides === 20 && crit.style === 'flash', JSON.stringify(crit));
+
+  // perms fail-closed
+  const permDesk = normalizeDesk({ perms: { lore: 123, inv: 'AUTO', map: 'auto' }, assistant: { perms: { lore: 'AUTO', inv: 'auto' } } });
+  ok('perms: мусор → ask/manual, валидные сохранены', permDesk.perms.lore === 'ask' && permDesk.perms.inv === 'ask' && permDesk.perms.map === 'auto' && permDesk.assistant.perms.lore === 'manual' && permDesk.assistant.perms.inv === 'auto', JSON.stringify(permDesk.perms));
+
+  // world / assistant строковые поля
+  const wDesk = normalizeDesk({ world: { enabled: 1, date: 12, time: ['вечер'], weather: { x: 1 } }, assistant: { prompt: 42, customActions: [null, 'junk', { label: 5, prompt: 6 }] } });
+  ok('world: числа → строки, массивы/объекты → пусто', wDesk.world.date === '12' && wDesk.world.time === '' && wDesk.world.weather === '' && wDesk.world.enabled === true, JSON.stringify(wDesk.world));
+  ok('assistant: prompt строковый, customActions почищены', typeof wDesk.assistant.prompt === 'string' && wDesk.assistant.customActions.length === 1 && wDesk.assistant.customActions[0].label === '5');
+
+  // combat / quests / journal / pending
+  const cDesk = normalizeDesk({
+    combat: { enabled: true, active: true, round: 'x', turn: 99, list: [null, { id: 'a"bad', name: 7, hp: 'x', maxHp: 10, init: '3', status: 5 }] },
+    journal: [{ id: 'j"bad', area: 'lore', summary: 9 }],
+    pending: [{ id: 'p"bad', area: 'inv' }],
+    quests: [{ id: 'q1', title: 'Цель', priority: 'urgent!!"><b>' }],
+  });
+  ok('combat: поля числами, id безопасен, turn клампится', /^[A-Za-z0-9_-]{1,64}$/.test(cDesk.combat.list[0]?.id || '') && cDesk.combat.list[0]?.name === '7' && cDesk.combat.list[0]?.hp === 0 && cDesk.combat.list[0]?.init === 3 && cDesk.combat.turn === 0 && cDesk.combat.round === 1, JSON.stringify(cDesk.combat));
+  ok('journal/pending: id санитизированы', /^[A-Za-z0-9_-]{1,64}$/.test(cDesk.journal[0]?.id || '') && /^[A-Za-z0-9_-]{1,64}$/.test(cDesk.pending[0]?.id || ''));
+  ok('quests: priority по вайтлисту', cDesk.quests[0]?.priority === 'normal');
+
+  // деньги/количество: отрицательные и гигантские не проходят
+  const moneyDesk = normalizeDesk({ inventory: { money: { enabled: true, amount: -50 }, items: [{ id: 'i1', name: 'Меч', qty: -5, weight: -2 }] }, characters: [{ id: 'c1', name: 'Герой', money: { name: 'золото', amount: -10 } }] });
+  ok('деньги/вес/qty: отрицательные срезаны', moneyDesk.inventory.money.amount === 0 && moneyDesk.characters[0].money.amount === 0 && moneyDesk.inventory.items[0].qty === 1 && moneyDesk.inventory.items[0].weight === 0);
+  const dMoney = defaultDesk();
+  dMoney.inventory.enabled = true;
+  dMoney.inventory.money.enabled = true;
+  dMoney.inventory.money.amount = 10;
+  const hugeDelta = applyOp(dMoney, { kind: 'money_change', args: { delta: 1e308 } });
+  ok('money_change: гигантская delta отклонена, баланс цел', hugeDelta.ok === false && dMoney.inventory.money.amount === 10);
+  const negQty = applyOp(dMoney, { kind: 'inv_change', args: { name: 'Камень', qty: -5, weight: -3 } });
+  const stone = dMoney.inventory.items.find((i) => i.name === 'Камень');
+  ok('inv_change: отрицательные qty/weight не создаются', negQty.ok === true && stone?.qty === 1 && stone?.weight === 0, JSON.stringify(stone));
+
+  // restoreArea: неизвестная область — false, честный undo не врёт
+  const rdX = defaultDesk();
+  ok('restoreArea: неизвестная область → false', restoreArea(rdX, 'nope', {}) === false);
+  ok('restoreArea: известная область → true', restoreArea(rdX, 'lore', []) === true);
+
+  // quest_add: схема даёт due и не содержит мёртвого properties2
+  const toolDefs = toolDefinitions(normalizeDesk({ quests: [{ id: 'q1', title: 'Цель' }] }));
+  const questSchema = toolDefs.find((t) => t.function?.name === 'quest_add');
+  ok('quest_add: в схеме есть due, нет properties2', !!questSchema?.function?.parameters?.properties?.due && !('properties2' in (questSchema?.function?.parameters || {})), JSON.stringify(questSchema?.function?.parameters));
+
+  // store.normalize: tags/snapshots/versions не роняют UI
+  const nc2 = normalizeChat({ id: 'cc2', messages: [{ id: 'm1', role: 'user', content: 'привет' }], tags: 42, snapshots: 'junk', versions: 'junk' });
+  ok('normalize чата: tags/snapshots/versions санитизированы', Array.isArray(nc2.tags) && nc2.tags.length === 0 && nc2.snapshots === undefined && nc2.versions === undefined, JSON.stringify({ tags: nc2.tags, snapshots: nc2.snapshots }));
+  const nc3 = normalizeChat({ id: 'cc3', messages: [], tags: [' а ', 'а', '', 5], snapshots: [{ label: 7, messages: 'bad' }, null], versions: [{ content: 5, desk: 'bad' }] });
+  ok('normalize чата: теги дедупятся, снимки чистятся', nc3.tags.length === 1 && nc3.tags[0] === 'а' && nc3.snapshots.length === 1 && nc3.snapshots[0].messages.length === 0 && nc3.versions[0].content === '' && nc3.versions[0].desk === undefined);
+
+  // обрыв чтения стрима — ошибка, а не «успешный» частичный ответ
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => {
+    const enc = new TextEncoder();
+    const body = new ReadableStream({
+      start(c) {
+        c.enqueue(enc.encode('data: {"choices":[{"delta":{"content":"половина"}}]}\n\n'));
+        setTimeout(() => c.error(new Error('socket reset')), 10);
+      },
+    });
+    return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  let streamErr = null;
+  const gotParts = [];
+  try {
+    await streamChat({ baseUrl: 'https://gw.example/v1', apiKey: 'x', model: 'm', messages: [] }, (d) => gotParts.push(d), new AbortController().signal);
+  } catch (e) { streamErr = e; }
+  ok('стрим: обрыв чтения пробрасывается ошибкой', streamErr instanceof ApiError && /оборвалось/.test(streamErr.message), String(streamErr));
+  ok('стрим: частичный контент при этом доставлен', gotParts.some((p) => p.content === 'половина'));
+  globalThis.fetch = original;
+}
+
 console.log('\n== CSP и разметка ==');
 {
   const fs = await import('node:fs');
