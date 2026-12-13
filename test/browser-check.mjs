@@ -902,6 +902,9 @@ async function main() {
   await evaluate("document.getElementById('settings').hidden = true");
   await sleep(300);
   await shot('desktop-chat.png');
+  // вернуть мобильный вьюпорт сразу: широкий режим теперь меняет поведение приложения (mqWide)
+  await call('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+  await sleep(400);
 
   console.log('\n== История ответов ==');
   await evaluate(`(() => {
@@ -2295,6 +2298,39 @@ async function main() {
   check('чейнджлог содержит текущую версию', await evaluate("/v1\\.32\\.\\d+/.test(document.getElementById('editorBody').innerText)"));
   check('чейнджлог содержит прошлые версии', await evaluate("document.getElementById('editorBody').innerText.includes('1.32.0') && document.getElementById('editorBody').innerText.includes('Учёт стоимости')"));
   await evaluate("document.getElementById('deskEditor').hidden = true");
+
+  console.log('\n== Пресеты интерфейса и десктопный layout ==');
+  await evaluate("document.querySelector('[data-preset-ui=\"minimal\"]').click()");
+  await sleep(500);
+  check('пресет: диалог подтверждения показан', await evaluate("!!document.querySelector('.ui-dialog-ok')"));
+  await evaluate("document.querySelector('.ui-dialog-ok')?.click()");
+  await sleep(600);
+  check('пресет Минимальный применён', await evaluate("(() => { const s = JSON.parse(localStorage.getItem('dc.settings.v1') || '{}'); return s.animations === 'none' && s.ui?.zenWriter === false && s.ui?.mapBackdrop === false; })()"));
+  check('кнопка пресета активна после применения', await evaluate("document.querySelector('[data-preset-ui=\"minimal\"]').classList.contains('active')"));
+  await evaluate("document.getElementById('settings').hidden = true");
+
+  await call('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+  await call('Page.reload');
+  check('wide: страница перезагрузилась', await waitReady());
+  await sleep(1200);
+  check('wide: body в wide-desktop режиме', await evaluate("document.body.classList.contains('wide-desktop')"));
+  check('wide: сайдбар чатов виден сам', await evaluate("(() => { const d = document.getElementById('drawer'); const r = d.getBoundingClientRect(); return !d.hidden && r.width > 200 && r.x < 10; })()"));
+  check('wide: кнопка палитры видна', await evaluate("document.getElementById('btnPalette').getBoundingClientRect().width > 0"));
+  await evaluate("document.getElementById('btnDesk').click()");
+  await sleep(800);
+  check('wide: стол в правой колонке', await evaluate("(() => { const d = document.getElementById('desk'); const r = d.getBoundingClientRect(); return !d.hidden && r.x > 900 && r.width > 300; })()"));
+  await evaluate("document.querySelector('[data-a=\"tool\"][data-v=\"lore\"]')?.click()");
+  await sleep(600);
+  check('wide: рельса инструментов стола видна', await evaluate("!!document.querySelector('.desk-rail')"));
+  await call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'k', code: 'KeyK', modifiers: 2 });
+  await call('Input.dispatchKeyEvent', { type: 'keyUp', key: 'k', code: 'KeyK', modifiers: 2 });
+  await sleep(600);
+  check('wide: Ctrl+K открывает палитру', await evaluate("document.getElementById('editorTitle').textContent === 'Команды и поиск' && !document.getElementById('deskEditor').hidden"));
+  await evaluate("(() => { const i = document.getElementById('palInput'); i.value = 'лор'; i.dispatchEvent(new Event('input', { bubbles: true })); return true; })()");
+  await sleep(300);
+  check('палитра фильтрует по запросу', await evaluate("(document.getElementById('palList').innerText || '').includes('Лорбук')"));
+  await evaluate("document.getElementById('deskEditor').hidden = true");
+  await call('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
 
   console.log('\n== Ошибки консоли ==');
   const realErrors = pageErrors.filter((e) => !/favicon|manifest|net::ERR|Download/.test(e));

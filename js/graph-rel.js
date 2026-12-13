@@ -106,6 +106,7 @@ export function graphHtml(desk, escapeHtml, relations = null) {
 function toSvg(svg, e) {
   const rect = svg.getBoundingClientRect();
   const vb = svg.viewBox.baseVal;
+  if (!rect.width || !rect.height) return { x: vb.x, y: vb.y };
   return {
     x: vb.x + ((e.clientX - rect.left) / rect.width) * vb.width,
     y: vb.y + ((e.clientY - rect.top) / rect.height) * vb.height,

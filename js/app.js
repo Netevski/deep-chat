@@ -26,7 +26,7 @@ import {
 } from './ask.js';
 
 /* ------------------------------- helpers ------------------------------- */
-const APP_VERSION = '1.32.3';
+const APP_VERSION = '1.33.0';
 const BOOT_TS = Date.now();
 const dicePlayed = new Map();
 /** Экранирование для подстановки id в селекторы: битый id не должен ронять querySelector */
@@ -187,7 +187,14 @@ function applyReading() {
 
 function applyAccent() {
   const root = document.documentElement;
-  const val = String(settings.accent || '').trim();
+  let val = String(settings.accent || '').trim();
+  // эксперимент: акцент следует за цветом текущей локации в погружении
+  if (settings.ui?.locAccent === true) {
+    const dsk = currentChat()?.desk;
+    const nd = dsk?.map?.nodes?.find((n) => n.id === dsk.map.current);
+    const col = (nd && !(dsk.concealEnabled && dsk.mode === 'immersion' && nd.hidden)) ? nd.color : '';
+    if (col) val = String(col);
+  }
   if (/^#?[0-9a-f]{6}$/i.test(val)) {
     const hex = val.startsWith('#') ? val : '#' + val;
     root.style.setProperty('--accent', hex);
@@ -709,6 +716,7 @@ function msgMenuHtml(m, isLast) {
     <button class="mm-btn" type="button" data-vprev="${m.id}" title="Предыдущий ответ" ${total < 2 ? 'disabled' : ''}>‹</button>
     <span class="mm-count">${cur} / ${total}</span>
     <button class="mm-btn" type="button" data-vnext="${m.id}" title="Следующий ответ" ${total < 2 ? 'disabled' : ''}>›</button>
+    ${settings.ui?.versionDiff === true && total > 1 ? `<button class="mm-btn" type="button" data-vdiff="${m.id}" title="Сравнить версии">⇄</button>` : ''}
     <div class="mm-spacer"></div>
     <button class="mm-btn" type="button" data-editmsg title="Изменить">✎</button>
     <button class="mm-btn" type="button" data-copy-msg title="Копировать">📄</button>
@@ -831,6 +839,7 @@ function messageNode(m, isLast) {
   const body = document.createElement('div');
   body.className = 'ai-body';
   body.innerHTML = aiBodyHtml(m);
+  if (!m.pending) processEntityLinks(body);
   body._lastHtml = body.innerHTML;
   node.appendChild(body);
   paintAsk(node, m);
@@ -1026,7 +1035,8 @@ function updateMessageNode(m) {
     if (body._lastHtml !== html) {
       captureAskState(body.querySelector('.ask-card.live'));
       body.innerHTML = html;
-      body._lastHtml = html;
+      if (!m.pending) processEntityLinks(body);
+      body._lastHtml = body.innerHTML;
     }
   }
   paintAsk(node, m);
@@ -1105,6 +1115,9 @@ function renderAll({ keepScroll = true } = {}) {
   applyAccent();
   renderMinimap(currentChat());
   renderStatusChips(currentChat());
+  renderHudStrip();
+  renderDiceTray();
+  syncTocScrubber();
   if (!keepScroll) { scrollToBottom(false); return; }
   const chatNow = currentChat();
   if (!chatNow || chatNow !== chatBefore) return; // смену чата восстанавливает openChat/boot
@@ -2051,6 +2064,7 @@ function openDesk(tool = 'grid') {
   elDesk().classList.remove('dragging');
   elDesk().style.removeProperty('transform');
   requestAnimationFrame(() => elDesk().classList.add('open'));
+  syncDesktopLayout();
   renderDesk();
 }
 
@@ -2063,8 +2077,9 @@ function closeDesk() {
   d.style.removeProperty('transform');
   deskView = 'grid';
   setTimeout(() => {
-    if (!d.classList.contains('open')) d.hidden = true;
+    if (!d.classList.contains('open')) { d.hidden = true; syncDesktopLayout(); }
   }, 280);
+  syncDesktopLayout();
 }
 
 function deskBack() {
@@ -2107,6 +2122,14 @@ function renderDesk() {
     case 'cfg': body.innerHTML = deskCfgHtml(desk); break;
     case 'assistant': body.innerHTML = assistantHtml(desk, settings); break;
     default: body.innerHTML = gridHtml(desk);
+  }
+  // Эксперименты/десктоп: быстрые вкладки (мобильный) или рельса инструментов (широкий экран)
+  if (deskView !== 'grid') {
+    if (document.body.classList.contains('wide-desktop')) {
+      body.innerHTML = '<div class="desk-split"><div class="desk-rail">' + deskToolsRailHtml() + '</div><div class="desk-pane">' + body.innerHTML + '</div></div>';
+    } else if (settings.ui?.deskTabs === true) {
+      body.innerHTML = deskQuickTabsHtml() + body.innerHTML;
+    }
   }
   body.classList.toggle('immersion', !!(settings.conceal && desk.mode === 'immersion'));
   elDesk().dataset.mode = settings.conceal ? desk.mode : '';
@@ -2579,6 +2602,14 @@ function openSheetHtml(title, html) {
 /** Краткая история версий для кнопки «Что нового» в настройках. Новые записи — сверху. */
 const CHANGELOG = [
   {
+    v: '1.33.0', date: '2026-12-13',
+    items: [
+      'Пресеты интерфейса в настройках: Минимальный, Обычный и Полный — одним нажатием.',
+      'Эксперименты под тумблерами: пишущий экран, HUD-строка, лоток кубиков, ссылки-сущности, diff версий, фон-карта и другие.',
+      'Десктопный интерфейс на широких экранах: чаты слева, стол — панелью справа, палитра Ctrl+K и ресайз панелей.',
+    ],
+  },
+  {
     v: '1.32.3', date: '2026-12-13',
     items: [
       'Фикс смешанного кэша после обновления: разметка и код всегда проверяются на сервере, кнопка «Что нового» больше не останется без обработчика.',
@@ -2663,6 +2694,384 @@ function openChangelog() {
     }).join('')
     + '</div>';
   openSheetHtml('Что нового', html);
+}
+
+/* ================= эксперименты и десктоп (1.33) ================= */
+
+function renderHudStrip() {
+  const elx = document.getElementById('hudStrip');
+  if (!elx) return;
+  if (settings.ui?.hudStrip !== true) { elx.hidden = true; elx.innerHTML = ''; return; }
+  const desk = currentChat()?.desk;
+  const chips = [];
+  if (desk) {
+    const node = desk.map?.enabled ? (desk.map.nodes || []).find((n) => n.id === desk.map.current) : null;
+    if (node) chips.push({ tool: 'map', label: '📍 ' + node.name, extra: node.weather || desk.world?.weather || '' });
+    const quest = (desk.quests || []).find((q) => !q.done);
+    if (quest) chips.push({ tool: 'quests', label: '🎯 ' + quest.title, extra: '' });
+    if (desk.inventory?.money?.enabled) {
+      const active = (desk.characters || []).find((c) => c.id === desk.activeCharacter);
+      const money = desk.synergy?.charInventory && active ? active.money : desk.inventory.money;
+      chips.push({ tool: 'inv', label: `💰 ${money?.name || 'золото'}: ${money?.amount ?? 0}`, extra: '' });
+    }
+  }
+  if (!chips.length) { elx.hidden = true; elx.innerHTML = ''; return; }
+  elx.hidden = false;
+  elx.innerHTML = chips.map((c) => `<button type="button" class="hud-chip" data-hud="${escapeHtml(c.tool)}">${escapeHtml(c.label)}${c.extra ? ' · ' + escapeHtml(c.extra) : ''}</button>`).join('');
+}
+
+function renderDiceTray() {
+  const elx = document.getElementById('diceTray');
+  if (!elx) return;
+  if (settings.ui?.diceTray !== true || settings.tools?.dice === false) { elx.hidden = true; return; }
+  const last = currentChat()?.desk?.rng?.last;
+  elx.hidden = false;
+  elx.innerHTML = `<span class="tray-last">${last ? '🎲 ' + escapeHtml(last.detail || String(last.total)) : 'Лоток кубиков'}</span>`
+    + ['d20', 'd6', 'd100'].map((n) => `<button type="button" class="mini-btn" data-dicetray="${n}">${n}</button>`).join('')
+    + '<button type="button" class="mini-btn" data-dicetray-open="1">Стол</button>';
+}
+
+function openWriter() {
+  openSheetHtml('Пишущий экран',
+    '<textarea id="writerText" class="writer-text" placeholder="Пишите сцену здесь — текст сразу попадает в композер"></textarea>'
+    + '<div class="writer-row"><span id="writerCount" class="writer-count"></span>'
+    + '<button type="button" class="btn primary" id="writerInsert">Вставить в композер</button></div>');
+  const ta = document.getElementById('writerText');
+  if (!ta) return;
+  ta.value = el.input.value || '';
+  const upd = () => {
+    el.input.value = ta.value;
+    autoGrow();
+    const words = ta.value.trim() ? ta.value.trim().split(/\s+/).length : 0;
+    const cnt = document.getElementById('writerCount');
+    if (cnt) cnt.textContent = words + ' слов · ' + ta.value.length + ' симв.';
+  };
+  ta.addEventListener('input', upd);
+  upd();
+  document.getElementById('writerInsert')?.addEventListener('click', () => {
+    $('#deskEditor').hidden = true;
+    el.input.focus();
+  });
+  ta.focus();
+}
+
+function paletteItems(q = '') {
+  const query = String(q || '').toLowerCase().trim();
+  const items = [];
+  for (const c of chats) items.push({ kind: 'chat', id: c.id, title: c.title || 'Без названия', hint: 'Чат' });
+  for (const [id, label] of TOOL_LABELS) {
+    if (toolVisible(id)) items.push({ kind: 'tool', id, title: label, hint: 'Авторский стол' });
+  }
+  items.push({ kind: 'action', id: 'newchat', title: 'Новый чат', hint: 'Действие' });
+  items.push({ kind: 'action', id: 'settings', title: 'Настройки', hint: 'Действие' });
+  items.push({ kind: 'action', id: 'changelog', title: 'Что нового', hint: 'Действие' });
+  items.push({ kind: 'action', id: 'diagnostics', title: 'Диагностика', hint: 'Действие' });
+  items.push({ kind: 'action', id: 'backup', title: 'Резервная копия', hint: 'Действие' });
+  items.push({ kind: 'action', id: 'deskgrid', title: 'Авторский стол (сетка)', hint: 'Действие' });
+  return query ? items.filter((i) => (i.title + ' ' + i.hint).toLowerCase().includes(query)) : items;
+}
+
+function runPaletteItem(kind, id) {
+  $('#deskEditor').hidden = true;
+  if (kind === 'chat') { if ($('#settings')) $('#settings').hidden = true; openChat(id); return; }
+  if (kind === 'tool') { openDesk(id); return; }
+  if (id === 'newchat') { createChat(); renderAll(); }
+  else if (id === 'settings') openSettings();
+  else if (id === 'changelog') openChangelog();
+  else if (id === 'diagnostics') document.getElementById('btnDiagnostics')?.click();
+  else if (id === 'backup') exportAll();
+  else if (id === 'deskgrid') openDesk('grid');
+}
+
+function openPalette() {
+  openSheetHtml('Команды и поиск',
+    '<input id="palInput" class="pal-input" type="search" placeholder="Чат, инструмент стола, действие…" autocomplete="off">'
+    + '<div id="palList" class="list"></div>');
+  const input = document.getElementById('palInput');
+  const list = document.getElementById('palList');
+  if (!input || !list) return;
+  const render = () => {
+    const items = paletteItems(input.value).slice(0, 40);
+    list.innerHTML = items.length
+      ? items.map((i) => `<button type="button" class="card pal-item" data-palkind="${escapeHtml(i.kind)}" data-palid="${escapeHtml(i.id)}"><div class="card-main"><div class="card-title">${escapeHtml(i.title)}</div><div class="card-meta">${escapeHtml(i.hint)}</div></div></button>`).join('')
+      : '<p class="tool-hint">Ничего не найдено</p>';
+    list.querySelectorAll('[data-palkind]').forEach((b) => b.addEventListener('click', () => runPaletteItem(b.dataset.palkind, b.dataset.palid)));
+  };
+  input.addEventListener('input', render);
+  render();
+  input.focus();
+}
+
+/** Подсветка имён персонажей/локаций из стола в готовом тексте ИИ (эксперимент). */
+function processEntityLinks(rootEl) {
+  if (!rootEl || settings.ui?.entityLinks !== true) return;
+  const desk = currentChat()?.desk;
+  if (!desk) return;
+  const ents = [];
+  for (const c of desk.characters || []) {
+    const name = String(c.name || '').trim();
+    if (name.length >= 3) ents.push({ name, kind: 'character', id: c.id });
+  }
+  for (const n of desk.map?.nodes || []) {
+    const name = String(n.name || '').trim();
+    if (name.length >= 3) ents.push({ name, kind: 'map', id: n.id });
+  }
+  if (!ents.length) return;
+  ents.sort((a, b) => b.name.length - a.name.length);
+  const walker = document.createTreeWalker(rootEl, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
+      const p = node.parentElement;
+      if (!p || p.closest('code, pre, a, button, .ent-link')) return NodeFilter.FILTER_REJECT;
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  const textNodes = [];
+  while (walker.nextNode()) textNodes.push(walker.currentNode);
+  for (const node of textNodes) {
+    let rest = node.nodeValue;
+    const frag = document.createDocumentFragment();
+    let changed = false;
+    while (rest) {
+      let best = null;
+      let bestIdx = -1;
+      for (const e of ents) {
+        const idx = rest.indexOf(e.name);
+        if (idx >= 0 && (bestIdx < 0 || idx < bestIdx || (idx === bestIdx && e.name.length > best.name.length))) { best = e; bestIdx = idx; }
+      }
+      if (!best) break;
+      if (bestIdx > 0) frag.appendChild(document.createTextNode(rest.slice(0, bestIdx)));
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ent-link';
+      btn.dataset.entKind = best.kind;
+      btn.dataset.entId = best.id;
+      btn.textContent = best.name;
+      frag.appendChild(btn);
+      rest = rest.slice(bestIdx + best.name.length);
+      changed = true;
+    }
+    if (changed) {
+      if (rest) frag.appendChild(document.createTextNode(rest));
+      node.replaceWith(frag);
+    }
+  }
+}
+
+/** Сравнение двух версий ответа: подсветка слов, которых нет в другой версии (без учёта порядка). */
+function openVersionDiff(msgId) {
+  const chat = currentChat();
+  const m = chat?.messages.find((x) => x.id === msgId);
+  const vs = m?.versions;
+  if (!m || !Array.isArray(vs) || vs.length < 2) return;
+  let curIdx = Math.min(Math.max(0, m.vIndex || 0), vs.length - 1);
+  let prevIdx = curIdx > 0 ? curIdx - 1 : 0;
+  if (curIdx === prevIdx) curIdx = prevIdx + 1;
+  const render = (text, otherText, cls) => {
+    const counts = new Map();
+    for (const w of String(otherText || '').split(/\s+/).filter(Boolean)) counts.set(w, (counts.get(w) || 0) + 1);
+    return String(text || '').split(/(\s+)/).map((tok) => {
+      if (!tok.trim()) return escapeHtml(tok);
+      const left = counts.get(tok) || 0;
+      if (left > 0) { counts.set(tok, left - 1); return escapeHtml(tok); }
+      return '<span class="' + cls + '">' + escapeHtml(tok) + '</span>';
+    }).join('');
+  };
+  const html = '<p class="tool-hint">Подсветка по словам без учёта порядка: <span class="vd-add">новое</span> — только во второй версии, <span class="vd-del">убрано</span> — только в первой.</p>'
+    + '<div class="vdiff-grid">'
+    + '<div class="vdiff-col"><h4>Версия ' + (prevIdx + 1) + '</h4><div class="vdiff-text">' + render(vs[prevIdx].content, vs[curIdx].content, 'vd-del') + '</div></div>'
+    + '<div class="vdiff-col"><h4>Версия ' + (curIdx + 1) + '</h4><div class="vdiff-text">' + render(vs[curIdx].content, vs[prevIdx].content, 'vd-add') + '</div></div>'
+    + '</div>';
+  openSheetHtml('Сравнение версий', html);
+}
+
+function showCoachIfFirst() {
+  if (settings.ui?.coachMarks === false) return;
+  let seen = false;
+  try { seen = !!getMeta().coachSeen; } catch { return; }
+  if (seen) return;
+  const bar = document.getElementById('coachBar');
+  if (bar) bar.hidden = false;
+}
+
+let tocChapters = [];
+function updateTocHandle() {
+  const h = document.getElementById('tocHandle');
+  if (!h) return;
+  const sc = el.scroller;
+  const max = sc.scrollHeight - sc.clientHeight;
+  const pct = max > 0 ? Math.min(1, Math.max(0, sc.scrollTop / max)) : 0;
+  h.style.top = 'calc(' + (pct * 100).toFixed(1) + '% - 11px)';
+  h.setAttribute('aria-valuenow', String(Math.round(pct * 100)));
+}
+function syncTocScrubber() {
+  const elx = document.getElementById('tocScrubber');
+  if (!elx) return;
+  const on = settings.ui?.tocScrubber === true && (currentChat()?.messages?.length || 0) > 3;
+  elx.hidden = !on;
+  if (on) {
+    tocChapters = extractChapters(currentChat());
+    elx.hidden = tocChapters.length === 0;
+    if (!elx.hidden) updateTocHandle();
+  }
+}
+function initTocScrubber() {
+  const rootEl = document.getElementById('tocScrubber');
+  const handle = document.getElementById('tocHandle');
+  if (!rootEl || !handle) return;
+  let drag = null;
+  handle.addEventListener('pointerdown', (e) => {
+    if (settings.ui?.tocScrubber !== true) return;
+    drag = { idx: -1 };
+    try { handle.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+    e.preventDefault();
+  });
+  handle.addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    const r = rootEl.getBoundingClientRect();
+    const ratio = Math.min(1, Math.max(0, (e.clientY - r.top) / Math.max(1, r.height)));
+    const idx = tocChapters.length ? Math.round(ratio * (tocChapters.length - 1)) : -1;
+    drag.idx = idx;
+    handle.style.top = 'calc(' + (ratio * 100).toFixed(1) + '% - 11px)';
+    const lab = document.getElementById('tocLabel');
+    if (lab && idx >= 0) { lab.hidden = false; lab.textContent = tocChapters[idx].text || ''; }
+  });
+  const end = () => {
+    if (!drag) return;
+    const idx = drag.idx;
+    drag = null;
+    const lab = document.getElementById('tocLabel');
+    if (lab) lab.hidden = true;
+    if (idx >= 0 && tocChapters[idx]) scrollToChapter(tocChapters[idx].msgId, tocChapters[idx].text);
+  };
+  handle.addEventListener('pointerup', end);
+  handle.addEventListener('pointercancel', end);
+  let tick = false;
+  el.scroller.addEventListener('scroll', () => {
+    if (tick) return;
+    tick = true;
+    requestAnimationFrame(() => {
+      tick = false;
+      if (settings.ui?.tocScrubber === true && !document.getElementById('tocScrubber')?.hidden) updateTocHandle();
+    });
+  }, { passive: true });
+}
+
+/* ---------------- десктопный layout ≥1280 ---------------- */
+
+const mqWide = window.matchMedia('(min-width: 1280px)');
+
+function applyLayoutVars() {
+  try {
+    const saved = JSON.parse(localStorage.getItem('dc.layout.v1') || '{}');
+    const clampNum = (v, dflt, lo, hi) => (Number.isFinite(Number(v)) ? Math.min(hi, Math.max(lo, Number(v))) : dflt);
+    document.documentElement.style.setProperty('--side-w', clampNum(saved.side, 300, 220, 420) + 'px');
+    document.documentElement.style.setProperty('--desk-w', clampNum(saved.desk, 420, 340, 640) + 'px');
+  } catch { /* ignore */ }
+}
+function persistLayoutVars() {
+  const st = document.documentElement.style;
+  const v = {
+    side: parseInt(st.getPropertyValue('--side-w'), 10) || 300,
+    desk: parseInt(st.getPropertyValue('--desk-w'), 10) || 420,
+  };
+  try { localStorage.setItem('dc.layout.v1', JSON.stringify(v)); } catch { /* ignore */ }
+}
+function syncDesktopLayout() {
+  const wide = mqWide.matches;
+  document.body.classList.toggle('wide-desktop', wide);
+  document.body.classList.toggle('wide-side', wide && !el.drawer.hidden);
+  document.body.classList.toggle('wide-desk', wide && !elDesk().hidden);
+}
+function bindLayoutResizers() {
+  const bind = (id, apply) => {
+    const elx = document.getElementById(id);
+    if (!elx) return;
+    elx.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      try { elx.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+      const move = (ev) => apply(ev.clientX);
+      const up = () => {
+        elx.removeEventListener('pointermove', move);
+        elx.removeEventListener('pointerup', up);
+        persistLayoutVars();
+      };
+      elx.addEventListener('pointermove', move);
+      elx.addEventListener('pointerup', up);
+    });
+  };
+  bind('sideResizer', (x) => {
+    document.documentElement.style.setProperty('--side-w', Math.round(Math.min(420, Math.max(220, x))) + 'px');
+  });
+  bind('deskResizer', (x) => {
+    document.documentElement.style.setProperty('--desk-w', Math.round(Math.min(640, Math.max(340, window.innerWidth - x))) + 'px');
+  });
+}
+
+function deskToolsRailHtml() {
+  return TOOL_LABELS
+    .filter(([id]) => toolVisible(id))
+    .map(([id, label]) => `<button type="button" class="rail-btn${deskView === id ? ' active' : ''}" data-a="tool" data-v="${escapeHtml(id)}">${escapeHtml(label)}</button>`)
+    .join('');
+}
+function deskQuickTabsHtml() {
+  return '<div class="desk-qtabs">'
+    + TOOL_LABELS
+      .filter(([id]) => toolVisible(id))
+      .map(([id, label]) => `<button type="button" class="qtab${deskView === id ? ' active' : ''}" data-a="tool" data-v="${escapeHtml(id)}">${escapeHtml(label)}</button>`)
+      .join('')
+    + '</div>';
+}
+
+function bindNewUiWidgets() {
+  document.getElementById('btnPalette')?.addEventListener('click', openPalette);
+  document.getElementById('btnWriter')?.addEventListener('click', openWriter);
+  document.getElementById('coachOk')?.addEventListener('click', () => {
+    setMeta({ coachSeen: 1 });
+    const bar = document.getElementById('coachBar');
+    if (bar) bar.hidden = true;
+  });
+  document.getElementById('hudStrip')?.addEventListener('click', (e) => {
+    const chip = e.target.closest('[data-hud]');
+    if (chip) openDesk(chip.dataset.hud);
+  });
+  document.getElementById('diceTray')?.addEventListener('click', async (e) => {
+    const openBtn = e.target.closest('[data-dicetray-open]');
+    if (openBtn) { openDesk('dice'); return; }
+    const rollBtn = e.target.closest('[data-dicetray]');
+    if (!rollBtn) return;
+    const chat = currentChat();
+    const desk = deskOf(chat);
+    if (!desk) return;
+    const res = rollDice(rollBtn.dataset.dicetray);
+    if (!res.ok) { toast(res.error || 'Не получилось бросить'); return; }
+    desk.rng.last = res;
+    desk.rng.log = desk.rng.log || [];
+    desk.rng.log.unshift({ ts: Date.now(), notation: res.notation, detail: res.detail, total: res.total });
+    if (desk.rng.log.length > 50) desk.rng.log.length = 50;
+    saveChat(chat);
+    renderDiceTray();
+    toast('🎲 ' + res.detail, 3000);
+  });
+  document.addEventListener('keydown', (e) => {
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      openPalette();
+      return;
+    }
+    if (mod && e.key === 'Enter' && document.activeElement === el.input) {
+      e.preventDefault();
+      if (!el.btnSend.disabled) el.btnSend.click();
+    }
+  });
+  initTocScrubber();
+  bindLayoutResizers();
+  mqWide.addEventListener?.('change', () => {
+    if (mqWide.matches && el.drawer.hidden) el.drawer.hidden = false;
+    syncDesktopLayout();
+    if (mqWide.matches) renderDesk();
+  });
 }
 
 /* ------------------------------ вызов инструментов ------------------------------ */
@@ -4417,6 +4826,16 @@ function applyLocationTint() {
   const color = (node && !(immersion && node.hidden)) ? (node.color || '') : '';
   document.documentElement.style.setProperty('--loc', color || 'transparent');
   document.documentElement.classList.toggle('has-loc', !!color);
+  // эксперимент: фон-карта погружения — картинка карты под лентой чата
+  const bd = document.getElementById('mapBackdrop');
+  if (bd) {
+    const show = settings.ui?.mapBackdrop === true && immersion && !!dsk?.map?.bgImage;
+    bd.hidden = !show;
+    if (show) {
+      const url = 'url("' + dsk.map.bgImage + '")';
+      if (bd.style.backgroundImage !== url) bd.style.backgroundImage = url;
+    }
+  }
 }
 
 /** Эффективная стоимость чата: сохранённая, а для легаси без поля cost — по токенам и кэшу по текущим ценам. */
@@ -4796,6 +5215,7 @@ let drawerHideTimer = null;
 let drawerSettleTimer = null;
 
 function openDrawer() {
+  if (mqWide.matches && !el.drawer.hidden) { closeDrawer(); return; }
   clearTimeout(drawerHideTimer);
   el.drawer.hidden = false;
   renderChatList();
@@ -4803,6 +5223,7 @@ function openDrawer() {
   refreshBackupNote();
   el.drawer.classList.remove('dragging');
   requestAnimationFrame(() => el.drawer.classList.add('open'));
+  syncDesktopLayout();
 }
 
 function closeDrawer() {
@@ -4811,8 +5232,9 @@ function closeDrawer() {
   el.search.value = '';
   clearTimeout(drawerHideTimer);
   drawerHideTimer = setTimeout(() => {
-    if (!el.drawer.classList.contains('open')) el.drawer.hidden = true;
+    if (!el.drawer.classList.contains('open')) { el.drawer.hidden = true; syncDesktopLayout(); }
   }, 260);
+  syncDesktopLayout();
 }
 
 function beginDrag() {
@@ -4864,7 +5286,106 @@ const UI_LABELS = {
   autoTitle: 'Автоназвания чатов',
   dossier: 'ИИ-досье персонажа',
   continuity: 'Проверка континуитета',
+  zenWriter: 'Пишущий экран',
+  hudStrip: 'HUD-строка над композером',
+  entityLinks: 'Ссылки-сущности в тексте',
+  coachMarks: 'Подсказки жестов (один раз)',
+  tocScrubber: 'Ползунок оглавления',
+  deskTabs: 'Быстрые вкладки стола',
+  mapBackdrop: 'Фон-карта в погружении',
+  locAccent: 'Акцент следует за локацией',
+  diceTray: 'Лоток кубиков',
+  versionDiff: 'Сравнение версий (diff)',
 };
+
+const UI_CHAT_KEYS = ['minimap', 'statusChips', 'journal', 'movingGrid', 'viewTransitions', 'swipeActions', 'chatStats', 'compact', 'sound', 'autoTitle', 'zenWriter', 'hudStrip', 'entityLinks', 'coachMarks', 'tocScrubber', 'locAccent', 'versionDiff'];
+const UI_DESK_KEYS = ['deskSections', 'previews', 'badges', 'graphHighlight', 'weightBar', 'avatars', 'detailSheet', 'kanban', 'timeline', 'fog', 'dossier', 'continuity', 'deskTabs', 'mapBackdrop', 'diceTray'];
+const EXP_UI_KEYS = ['zenWriter', 'hudStrip', 'entityLinks', 'coachMarks', 'tocScrubber', 'deskTabs', 'mapBackdrop', 'locAccent', 'diceTray', 'versionDiff'];
+
+/** Пресеты интерфейса: меняют только оформление/поведение, не ключ/модель/промпт/стол. */
+const UI_PRESETS = {
+  minimal: {
+    label: 'Минимальный',
+    desc: 'Ничего лишнего: только чат.',
+    animations: 'none', smoothOutput: false, pseudoStream: false, askTool: false, autoSummary: false,
+    ui: {
+      ...Object.fromEntries([...UI_CHAT_KEYS, ...UI_DESK_KEYS].map((k) => [k, false])),
+      bgAnim: false, bookMode: false, msgAvatars: false, density: 'normal', bubbleStyle: 'bubbles',
+    },
+  },
+  default: {
+    label: 'Обычный',
+    desc: 'Заводские настройки интерфейса.',
+    animations: DEFAULT_SETTINGS.animations, smoothOutput: false, pseudoStream: false, askTool: true, autoSummary: false,
+    ui: { ...DEFAULT_SETTINGS.ui },
+  },
+  full: {
+    label: 'Полный',
+    desc: 'Все интерфейсные возможности и эксперименты включены.',
+    animations: 'full', smoothOutput: true, pseudoStream: false, askTool: true, autoSummary: false,
+    ui: {
+      minimap: true, statusChips: true, journal: true, movingGrid: true, viewTransitions: true,
+      swipeActions: true, chatStats: true, compact: false, sound: true, autoTitle: true,
+      deskSections: true, previews: true, badges: true, graphHighlight: true, weightBar: true,
+      avatars: true, detailSheet: true, kanban: true, timeline: true, fog: true,
+      dossier: true, continuity: true, bgAnim: true, bookMode: false, msgAvatars: true,
+      zenWriter: true, hudStrip: true, entityLinks: true, coachMarks: true, tocScrubber: true,
+      deskTabs: true, mapBackdrop: true, locAccent: true, diceTray: true, versionDiff: true,
+    },
+  },
+};
+
+function refreshUiPresetButtons() {
+  $$('.uipreset-btn').forEach((btn) => {
+    const p = UI_PRESETS[btn.dataset.presetUi];
+    if (!p) return;
+    const uiMatch = Object.entries(p.ui).every(([k, v]) => settings.ui?.[k] === v);
+    const topMatch = ['animations', 'smoothOutput', 'pseudoStream', 'askTool', 'autoSummary']
+      .every((k) => p[k] === undefined || settings[k] === p[k]);
+    const active = uiMatch && topMatch;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
+  });
+}
+
+async function applyUiPreset(name) {
+  const p = UI_PRESETS[name];
+  if (!p) return;
+  if (!(await uiConfirm(`Применить пресет «${p.label}»? ${p.desc}\nТекущие настройки интерфейса будут заменены. Ключ, модель, промпт и материалы стола не изменятся.`, { okText: 'Применить', danger: false }))) return;
+  settings = { ...settings, ui: { ...settings.ui, ...p.ui } };
+  for (const k of ['animations', 'smoothOutput', 'pseudoStream', 'askTool', 'autoSummary']) {
+    if (p[k] !== undefined) settings[k] = p[k];
+  }
+  saveSettings(settings);
+  fillSettingsForm();
+  applyTheme(settings.theme);
+  applyAccent();
+  applyReading();
+  applyAnim();
+  syncExperimental();
+  renderAll();
+  toast(`Пресет «${p.label}» применён`);
+}
+
+/** Применяет экспериментальные тумблеры: классы на html + видимость виджетов. */
+function syncExperimental() {
+  const ui = settings.ui || {};
+  const root = document.documentElement;
+  const classMap = [
+    ['zenWriter', 'exp-zen'], ['hudStrip', 'exp-hud'], ['entityLinks', 'exp-entities'],
+    ['tocScrubber', 'exp-toc'], ['deskTabs', 'exp-deskTabs'], ['mapBackdrop', 'exp-mapbd'],
+    ['locAccent', 'exp-locacc'], ['diceTray', 'exp-dice'], ['versionDiff', 'exp-vdiff'],
+  ];
+  for (const [k, cls] of classMap) root.classList.toggle(cls, ui[k] === true);
+  const show = (id, on) => { const elx = document.getElementById(id); if (elx) elx.hidden = !on; };
+  show('btnWriter', ui.zenWriter === true);
+  show('tocScrubber', ui.tocScrubber === true);
+  if (ui.hudStrip !== true) show('hudStrip', false);
+  else renderHudStrip();
+  if (ui.diceTray !== true) show('diceTray', false);
+  else renderDiceTray();
+  applyLocationTint();
+}
 
 function fillSettingsForm() {
   $('#skKey').value = settings.apiKey || '';
@@ -4916,11 +5437,9 @@ function fillSettingsForm() {
   }
   // Тумблеры интерфейса делим на столовые и чатовые — раньше все 22 жили
   // одним списком в «Интерфейсе стола», хотя половина относится к чату.
-  const UI_DESK_KEYS = ['deskSections', 'previews', 'badges', 'graphHighlight', 'weightBar', 'avatars', 'detailSheet', 'kanban', 'timeline', 'fog', 'dossier', 'continuity'];
-  const UI_CHAT_KEYS = ['minimap', 'statusChips', 'journal', 'movingGrid', 'viewTransitions', 'swipeActions', 'chatStats', 'compact', 'sound', 'autoTitle'];
-  // sound/compact читаются как ===true, остальные тумблеры — «выкл только если false».
+  // sound/compact и все эксперименты читаются как ===true, остальные тумблеры — «выкл только если false».
   // Генератор обязан показывать фактическое состояние, а не «вкл при отсутствии ключа».
-  const UI_ON_ONLY = new Set(['sound', 'compact']);
+  const UI_ON_ONLY = new Set(['sound', 'compact', ...EXP_UI_KEYS]);
   const uiChecked = (k) => (UI_ON_ONLY.has(k) ? settings.ui?.[k] === true : settings.ui?.[k] !== false);
   const fillUiBox = (box, keys) => {
     if (!box) return;
@@ -4930,6 +5449,8 @@ function fillSettingsForm() {
     box.querySelectorAll('[data-ui]').forEach((cb) => cb.addEventListener('change', () => {
       settings = { ...settings, ui: { ...settings.ui, [cb.dataset.ui]: cb.checked } };
       saveSettings(settings);
+      syncExperimental();
+      refreshUiPresetButtons();
       renderDesk();
       renderAll();
     }));
@@ -4938,6 +5459,8 @@ function fillSettingsForm() {
   fillUiBox($('#uiTogglesChat'), UI_CHAT_KEYS);
   $('#skMaxCtx').value = String(settings.maxContext ?? 64000);
   applyTheme(settings.theme || 'dark');
+  syncExperimental();
+  refreshUiPresetButtons();
 }
 
 async function refreshStorage() {
@@ -5499,6 +6022,7 @@ function bindSwipe() {
 
   document.addEventListener('touchstart', (e) => {
     drag = null;
+    if (mqWide.matches) return; // на широких экранах панели не свайпаются, а докнуты
     if (e.touches.length !== 1) return;
     if (anySheetOpen()) return;
 
@@ -5798,6 +6322,7 @@ function bindSettings() {
 
   $('#btnUpdate').addEventListener('click', forceUpdate);
   $('#btnChangelog')?.addEventListener('click', openChangelog);
+  $$('.uipreset-btn').forEach((b) => b.addEventListener('click', () => applyUiPreset(b.dataset.presetUi)));
   $('#btnImport').addEventListener('click', () => $('#importFile').click());
   $('#importFile').addEventListener('change', async (e) => {
     const file = e.target.files?.[0];
@@ -5935,6 +6460,7 @@ function bindSettings() {
 }
 
 function bindEvents() {
+  bindNewUiWidgets();
   el.btnNew.addEventListener('click', () => {
     if (busy) { toast('Дождитесь ответа или остановите его'); return; }
     createChat();
@@ -5964,7 +6490,10 @@ function bindEvents() {
   el.search.addEventListener('input', () => { clearTimeout(chatSearchT); chatSearchT = setTimeout(renderChatList, 140); });
 
   /* ---- авторский стол ---- */
-  $('#btnDesk').addEventListener('click', () => openDesk('grid'));
+  $('#btnDesk').addEventListener('click', () => {
+    if (mqWide.matches && !elDesk().hidden) closeDesk();
+    else openDesk('grid');
+  });
   $('#deskBack').addEventListener('click', deskBack);
   $('#deskMenuBtn').addEventListener('click', () => { $('#deskMenu').hidden = false; });
   $$('[data-close-deskmenu]').forEach((n) => n.addEventListener('click', () => { $('#deskMenu').hidden = true; }));
@@ -6740,6 +7269,11 @@ function bindEvents() {
   el.scroller.addEventListener('touchstart', () => { stickBottom = false; }, { passive: true });
 
   el.messages.addEventListener('click', async (e) => {
+    // --- эксперименты: entity-ссылки и diff версий ---
+    const ent = e.target.closest('[data-ent-kind]');
+    if (ent) { openNodeDetails(ent.dataset.entId, ent.dataset.entKind); return; }
+    const vdiff = e.target.closest('[data-vdiff]');
+    if (vdiff) { openVersionDiff(vdiff.dataset.vdiff); return; }
     // --- опросник ---
     const askToggle = e.target.closest('[data-ask-toggle]');
     if (askToggle) {
@@ -7025,6 +7559,7 @@ function bindPWA() {
 /* --------------------------------- boot --------------------------------- */
 
 async function boot() {
+  applyLayoutVars();
   showSkeletonIfSlow();
   const loaded = await initChats();
   chats = loaded.chats;
@@ -7071,9 +7606,11 @@ async function boot() {
     history.replaceState(null, '', location.pathname);
   }
 
+  if (mqWide.matches) el.drawer.hidden = false;
   fillSettingsForm();
   applyTheme(settings.theme || 'dark');
   applyAnim();
+  syncDesktopLayout();
   // Восстановление позиции — тем же путём, что в openChat: раньше boot
   // всегда открывал низ ленты, хотя scrollAnchorId лежал в хранилище.
   viewPendingAnchor = pendingAnchorFor(currentChat());
@@ -7089,6 +7626,7 @@ async function boot() {
   autoGrow();
   updateSendState();
   refreshBackupNote();
+  showCoachIfFirst();
 
   const verEl = $('#appVersion');
   if (verEl) verEl.textContent = `v${APP_VERSION}`;

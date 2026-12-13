@@ -18,7 +18,7 @@ const browserGlobals = {
   FormData: 'readonly', Blob: 'readonly', File: 'readonly', FileReader: 'readonly',
   Image: 'readonly', Audio: 'readonly', AudioContext: 'readonly', webkitAudioContext: 'readonly',
   WebSocket: 'readonly', Event: 'readonly', CustomEvent: 'readonly', InputEvent: 'readonly', KeyboardEvent: 'readonly', MouseEvent: 'readonly', TouchEvent: 'readonly',
-  MutationObserver: 'readonly', ResizeObserver: 'readonly', IntersectionObserver: 'readonly',
+  MutationObserver: 'readonly', ResizeObserver: 'readonly', IntersectionObserver: 'readonly', NodeFilter: 'readonly',
   getComputedStyle: 'readonly', CSS: 'readonly', crypto: 'readonly', structuredClone: 'readonly',
   queueMicrotask: 'readonly', performance: 'readonly',
   HTMLElement: 'readonly', Element: 'readonly', Node: 'readonly', SVGElement: 'readonly',

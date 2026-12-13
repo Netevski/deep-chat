@@ -42,6 +42,10 @@
       </button>
     </div>
 
+    <button id="btnPalette" class="icon-btn palette-btn" aria-label="Команды и поиск (Ctrl+K)" title="Команды и поиск (Ctrl+K)">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M15.5 8.5 13 13l-4.5 2.5L11 11Z"/></svg>
+    </button>
+
     <button id="btnDesk" class="icon-btn" aria-label="Авторский стол">
       <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4H19v16H5.5A1.5 1.5 0 0 1 4 18.5Z"/><path d="M8 4v16M11 8h5M11 12h4"/></svg>
     </button>
@@ -87,6 +91,13 @@
     <div id="messages" class="messages" role="log" aria-live="polite"></div>
   </main>
 
+  <div id="mapBackdrop" class="map-backdrop" hidden aria-hidden="true"></div>
+  <div id="tocScrubber" class="toc-scrubber" hidden>
+    <div id="tocHandle" class="toc-handle" role="slider" aria-label="Оглавление истории" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0">
+      <span id="tocLabel" class="toc-label" hidden></span>
+    </div>
+  </div>
+
   <button id="btnDown" class="down-btn" hidden aria-label="К последнему сообщению">
     <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M6 13l6 6 6-6"/></svg>
     <span id="btnDownCount" class="down-count" hidden aria-hidden="true"></span>
@@ -94,6 +105,12 @@
 
   <footer class="composer-wrap">
     <div id="emptyHint" class="empty-hint" hidden>Пусто → сгенерировать продолжение</div>
+    <div id="hudStrip" class="hud-strip" hidden></div>
+    <div id="diceTray" class="dice-tray" hidden></div>
+    <div id="coachBar" class="coach-bar" hidden>
+      <span class="coach-text">Свайп справа налево — авторский стол · слева направо — список чатов · долгое нажатие на сообщение — меню</span>
+      <button type="button" id="coachOk" class="mini-btn">Понятно</button>
+    </div>
     <div id="statusChips" class="status-chips" hidden></div>
     <div id="cmdPalette" class="cmd-palette" hidden></div>
     <div class="composer" id="composer">
@@ -102,6 +119,9 @@
         <button id="btnThink" class="chip-btn" aria-pressed="false" aria-label="Глубокое размышление" title="Модель deepseek-reasoner: сначала рассуждает, потом отвечает">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a5 5 0 0 0-3 9v2h6v-2a5 5 0 0 0-3-9Z"/><path d="M9.5 18h5M10.5 21h3"/></svg>
           <span>Глубокое размышление</span>
+        </button>
+        <button id="btnWriter" class="icon-btn small" title="Пишущий экран — длинная сцена на весь экран" aria-label="Пишущий экран" hidden>
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4h14v16H5z"/><path d="M9 9h6M9 13h6M9 17h4"/></svg>
         </button>
         <button id="btnAttach" class="icon-btn small" disabled title="Официальный API DeepSeek принимает только текст">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M21 12.5 12.6 21a5 5 0 0 1-7-7l8-8a3.4 3.4 0 0 1 4.8 4.8l-8 8a1.7 1.7 0 0 1-2.4-2.4l7.3-7.3"/></svg>
@@ -330,6 +350,16 @@
         </div>
         <div class="set-group-body">
       <section class="field">
+        <label>Пресеты интерфейса</label>
+        <div class="preset-row uipreset-row" role="group" aria-label="Пресеты интерфейса">
+          <button type="button" class="mini-btn uipreset-btn" data-preset-ui="minimal" aria-pressed="false">Минимальный</button>
+          <button type="button" class="mini-btn uipreset-btn" data-preset-ui="default" aria-pressed="false">Обычный</button>
+          <button type="button" class="mini-btn uipreset-btn" data-preset-ui="full" aria-pressed="false">Полный</button>
+        </div>
+        <p class="hint">Минимальный: «ничего лишнего» — только чат, без анимаций, экспериментов и лишних панелей. Обычный: заводские настройки. Полный: все интерфейсные возможности и эксперименты включены. Пресеты не трогают ключ, модель, промпт и стол.</p>
+      </section>
+
+      <section class="field">
         <label>Тема</label>
         <div class="theme-grid" id="themeGrid">
           <button type="button" class="theme-opt" data-theme="dark" aria-pressed="true">
@@ -527,7 +557,7 @@
 
       <button id="btnChangelog" class="btn block">Что нового</button>
       <button id="btnClearAll" class="btn danger block">Удалить все чаты</button>
-      <p class="about">Deep Chat <span id="appVersion">v1.32.3</span> · свой ключ, свои лимиты.<br>С версии 1.26.1 — опросник, надёжные права ИИ на стол и граф связей.</p>
+      <p class="about">Deep Chat <span id="appVersion">v1.33.0</span> · свой ключ, свои лимиты.<br>С версии 1.26.1 — опросник, надёжные права ИИ на стол и граф связей.</p>
         </div>
       </div>
     </div>
@@ -586,6 +616,9 @@
     </div>
   </div>
 </div>
+
+<div id="sideResizer" class="layout-resizer" aria-hidden="true"></div>
+<div id="deskResizer" class="layout-resizer" aria-hidden="true"></div>
 
 <script src="js/file-warn.js"></script>
 <script type="module" src="js/app.js"></script>

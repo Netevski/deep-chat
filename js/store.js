@@ -84,6 +84,17 @@ export const DEFAULT_SETTINGS = {
     autoTitle: false,
     dossier: false,
     continuity: false,
+    // Экспериментальные интерфейсы (по умолчанию выключены, кроме coach-подсказок)
+    zenWriter: false,
+    hudStrip: false,
+    entityLinks: false,
+    coachMarks: true,
+    tocScrubber: false,
+    deskTabs: false,
+    mapBackdrop: false,
+    locAccent: false,
+    diceTray: false,
+    versionDiff: false,
   },
 };
 

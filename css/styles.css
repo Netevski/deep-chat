@@ -2641,3 +2641,181 @@ html[data-bg-pattern="particles"] .bg-fx {
   white-space: pre-wrap; word-break: break-word;
   max-height: 240px; overflow: auto;
 }
+
+/* ============ эксперименты и десктоп (1.33) ============ */
+
+/* пресеты интерфейса */
+.uipreset-btn.active { border-color: var(--accent); color: var(--accent); background: var(--elev); }
+
+/* HUD-строка и лоток кубиков над композером */
+.hud-strip, .dice-tray {
+  display: flex; gap: 6px; align-items: center; flex-wrap: wrap;
+  padding: 0 2px 6px;
+}
+.hud-chip {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 4px 10px; border-radius: 999px;
+  background: var(--elev); border: 1px solid var(--line-soft);
+  color: var(--text-dim); font-size: 12px;
+}
+.hud-chip:active, .hud-chip:hover { border-color: var(--accent); color: var(--text); }
+.dice-tray .tray-last { font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+/* подсказки жестов (coach-marks) */
+.coach-bar {
+  display: flex; align-items: center; gap: 10px;
+  margin: 0 2px 8px; padding: 8px 12px;
+  border-radius: 12px; background: color-mix(in srgb, var(--accent) 14%, var(--elev));
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--line));
+  font-size: 12.5px; color: var(--text);
+}
+.coach-bar .coach-text { flex: 1; line-height: 1.45; }
+
+/* пишущий экран */
+.writer-text {
+  width: 100%; min-height: 52vh; box-sizing: border-box;
+  padding: 34vh 18px 18px;
+  background: var(--inset); color: var(--text);
+  border: 1px solid var(--line); border-radius: 14px;
+  font-size: 17px; line-height: 1.75; resize: vertical;
+  scroll-padding-top: 40vh;
+}
+.writer-row { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+.writer-count { flex: 1; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+/* ссылки-сущности в тексте ИИ */
+.ent-link {
+  color: var(--accent); text-decoration: underline dotted;
+  text-underline-offset: 3px; background: none; border: none;
+  font: inherit; padding: 0; cursor: pointer;
+}
+
+/* сравнение версий (diff) */
+.vdiff-grid { display: grid; grid-template-columns: 1fr; gap: 12px; }
+@media (min-width: 700px) { .vdiff-grid { grid-template-columns: 1fr 1fr; } }
+.vdiff-col { min-width: 0; }
+.vdiff-col h4 { margin: 0 0 6px; font-size: 13px; color: var(--muted); }
+.vdiff-text { font-size: 13.5px; line-height: 1.6; white-space: pre-wrap; word-break: break-word; }
+.vd-add { background: color-mix(in srgb, var(--ok, #3fae6a) 24%, transparent); border-radius: 3px; padding: 0 1px; }
+.vd-del { background: color-mix(in srgb, #d95757 22%, transparent); border-radius: 3px; padding: 0 1px; }
+
+/* быстрые вкладки стола (мобильный эксперимент) */
+.desk-qtabs {
+  position: sticky; top: 0; z-index: 3;
+  display: flex; gap: 6px; overflow-x: auto;
+  padding: 8px 10px; background: var(--topbar);
+  border-bottom: 1px solid var(--line-soft);
+  scrollbar-width: none;
+}
+.desk-qtabs::-webkit-scrollbar { display: none; }
+.desk-qtabs .qtab {
+  flex: 0 0 auto; padding: 5px 12px; border-radius: 999px;
+  background: var(--elev); border: 1px solid var(--line-soft);
+  color: var(--muted); font-size: 12.5px; white-space: nowrap;
+}
+.desk-qtabs .qtab.active { color: var(--accent); border-color: var(--accent); }
+
+/* ползунок оглавления */
+.toc-scrubber {
+  position: absolute; right: 6px; top: 24%; height: 52%;
+  width: 26px; z-index: 25; pointer-events: none;
+}
+.toc-scrubber::before {
+  content: ''; position: absolute; left: 50%; top: 0; bottom: 0;
+  width: 3px; margin-left: -1.5px; border-radius: 3px;
+  background: var(--line); opacity: .7;
+}
+.toc-handle {
+  position: absolute; left: 50%; top: 0;
+  width: 22px; height: 22px; margin-left: -11px;
+  border-radius: 50%; background: var(--elev);
+  border: 1px solid var(--line); color: var(--accent);
+  pointer-events: auto; touch-action: none; cursor: grab;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 11px; font-weight: 700;
+}
+.toc-label {
+  position: absolute; right: 28px; top: 50%; transform: translateY(-50%);
+  max-width: 220px; padding: 5px 10px; border-radius: 10px;
+  background: var(--elev); border: 1px solid var(--line);
+  color: var(--text); font-size: 12px; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
+}
+
+/* фон-карта в погружении */
+.scroller { position: relative; z-index: 1; }
+.topbar, .composer-wrap { position: relative; z-index: 2; }
+.map-backdrop {
+  position: absolute; inset: 0; z-index: 0; pointer-events: none;
+  background-size: cover; background-position: center;
+  opacity: .16;
+}
+.palette-btn { display: none; }
+.pal-input { width: 100%; box-sizing: border-box; margin-bottom: 10px; }
+.pal-item { width: 100%; text-align: left; }
+
+/* ресайзеры панелей (десктоп) */
+.layout-resizer { display: none; }
+
+/* ============ десктопный layout ≥1280px: три колонки ============ */
+@media (min-width: 1280px) {
+  body.wide-desktop {
+    display: grid;
+    grid-template-columns: var(--side-w, 300px) minmax(0, 1fr) var(--desk-w, 420px);
+    height: 100dvh;
+    overflow: hidden;
+  }
+  body.wide-desktop:not(.wide-side) { grid-template-columns: 0 minmax(0, 1fr) var(--desk-w, 420px); }
+  body.wide-desktop:not(.wide-desk) { grid-template-columns: var(--side-w, 300px) minmax(0, 1fr) 0; }
+  body.wide-desktop:not(.wide-side):not(.wide-desk) { grid-template-columns: 0 minmax(0, 1fr) 0; }
+  body.wide-desktop #fileWarn { grid-column: 1 / -1; }
+  body.wide-desktop .app {
+    grid-column: 2; max-width: none; margin: 0; width: auto; min-width: 0;
+  }
+  body.wide-desktop .messages { max-width: 780px; margin-inline: auto; width: 100%; box-sizing: border-box; }
+  body.wide-desktop .composer { max-width: 780px; margin-inline: auto; }
+  body.wide-desktop .disclaimer { text-align: center; }
+  body.wide-desktop .drawer {
+    position: static; grid-column: 1; z-index: auto; inset: auto;
+    min-width: 0; overflow: hidden;
+  }
+  body.wide-desktop .drawer-backdrop { display: none; }
+  body.wide-desktop .drawer-panel {
+    width: auto; height: 100dvh; transform: none !important;
+    box-shadow: none; border-right: 1px solid var(--line-soft);
+  }
+  body.wide-desktop .desk {
+    position: static; grid-column: 3; z-index: auto; inset: auto;
+    max-width: none; width: auto; height: 100dvh;
+    transform: none !important; transition: none; box-shadow: none;
+    border-left: 1px solid var(--line-soft); min-width: 0;
+  }
+  body.wide-desktop .palette-btn { display: inline-flex; }
+  body.wide-desktop .layout-resizer {
+    display: block; position: fixed; top: 0; bottom: 0; width: 10px;
+    z-index: 45; cursor: ew-resize; touch-action: none;
+  }
+  body.wide-desktop #sideResizer { left: calc(var(--side-w, 300px) - 5px); }
+  body.wide-desktop #deskResizer { right: calc(var(--desk-w, 420px) - 5px); }
+  body.wide-desktop:not(.wide-side) #sideResizer { display: none; }
+  body.wide-desktop:not(.wide-desk) #deskResizer { display: none; }
+  /* двухпанельный стол: рельса инструментов + контент */
+  .desk-split { display: flex; align-items: flex-start; min-height: 100%; }
+  .desk-rail {
+    position: sticky; top: 0; flex: 0 0 190px; width: 190px;
+    display: flex; flex-direction: column; gap: 2px;
+    padding: 10px 8px; border-right: 1px solid var(--line-soft);
+    align-self: stretch;
+  }
+  .desk-rail .rail-btn {
+    text-align: left; padding: 8px 10px; border-radius: 10px;
+    color: var(--text-dim); font-size: 13px; background: none; border: none;
+  }
+  .desk-rail .rail-btn:hover { background: var(--elev); color: var(--text); }
+  .desk-rail .rail-btn.active { background: var(--elev); color: var(--accent); font-weight: 650; }
+  .desk-pane { flex: 1; min-width: 0; }
+}
+
+@media print {
+  .hud-strip, .dice-tray, .coach-bar, .toc-scrubber, .map-backdrop, .layout-resizer, .palette-btn { display: none !important; }
+}
