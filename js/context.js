@@ -27,7 +27,7 @@ export function toolsTokens(tools) {
 }
 
 /** Обрезает текст так, чтобы он уложился в лимит токенов (по оценке). */
-function truncateToTokens(text, maxTokens) {
+export function truncateToTokens(text, maxTokens) {
   const s = String(text || '');
   if (maxTokens <= 0) return '';
   if (estimateTokens(s) <= maxTokens) return s;
@@ -57,7 +57,10 @@ export function buildPayload(messages, opts = {}) {
   // Схемы инструментов уходят в тот же запрос, что и история, — раньше они
   // не вычитались из бюджета, и при большом наборе инструментов запрос
   // выходил за окно модели.
-  const budget = Math.max(1500, maxContext - reserveOutput - reserve);
+  // Раньше стоял пол в 1500 токенов: при маленьком окне и больших схемах
+  // инструментов бюджет был фиктивным и запрос гарантированно уходил за окно.
+  // Теперь бюджет честный (хоть и может быть 0 — тогда обрежется всё, кроме минимума).
+  const budget = Math.max(0, maxContext - reserveOutput - reserve);
   let used = sys.reduce((a, m) => a + estimateTokens(m.content) + MSG_OVERHEAD, 0);
 
   const all = Array.isArray(messages) ? messages : [];
@@ -115,7 +118,7 @@ export function buildPayload(messages, opts = {}) {
   // такие запросы модели часто отклоняют или трактуют неверно.
   // Но последнее сохранённое сообщение не сдвигаем: пустой запрос хуже.
   if (dropped > 0) {
-    while (kept.length > 1 && kept[0].role === 'assistant') {
+    while (kept.length > 1 && (kept[0].role === 'assistant' || kept[0].role === 'tool')) {
       kept.shift();
       dropped++;
     }

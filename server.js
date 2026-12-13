@@ -49,8 +49,20 @@ function proxy(req, res) {
     res.end();
     return;
   }
+  if (req.method !== 'GET' && req.method !== 'POST') {
+    res.writeHead(405, { ...CORS, 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Method not allowed');
+    return;
+  }
 
   const targetPath = req.url.replace(/^\/api/, '') || '/';
+  // проксируем только те эндпоинты, что использует приложение: /api — не общий шлюз на весь API
+  const cleanPath = targetPath.split('?')[0];
+  if (!['/chat/completions', '/v1/chat/completions', '/models', '/v1/models'].includes(cleanPath)) {
+    res.writeHead(404, { ...CORS, 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: { message: 'Path not allowed' } }));
+    return;
+  }
   let target;
   try {
     target = new URL(TARGET + targetPath);
@@ -98,9 +110,29 @@ function serveStatic(req, res) {
 
   if (urlPath === '/') urlPath = '/index.html';
 
+  // NUL-байт в path.normalize/join бросает TypeError вне try — сервер падал от GET /%00
+  if (urlPath.includes('\0')) {
+    res.writeHead(400); res.end('Bad request'); return;
+  }
+  // Служебные файлы проекта (.git, server.js и т.п.) по HTTP не отдаём —
+  // при HOST=0.0.0.0 они были бы видны всей локальной сети
+  const segments = urlPath.split('/').filter(Boolean);
+  if (segments.some((s) => s.startsWith('.')) || segments.includes('server.js')) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('404 — файл не найден');
+    return;
+  }
+
   const filePath = path.join(ROOT, path.normalize(urlPath).replace(/^(\.\.[/\\])+/, ''));
   if (!filePath.startsWith(ROOT)) {
     res.writeHead(403); res.end('Forbidden'); return;
+  }
+  // статика — только расширения, нужные браузеру для работы приложения
+  const SERVABLE = new Set(Object.keys(MIME));
+  if (!SERVABLE.has(path.extname(filePath).toLowerCase())) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('404 — файл не найден');
+    return;
   }
 
   fs.stat(filePath, (err, stat) => {

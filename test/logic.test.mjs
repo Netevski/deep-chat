@@ -3,7 +3,7 @@
  * Запуск:  node test/logic.test.mjs
  */
 import { renderMarkdown, renderUserMarkup, highlight, escapeHtml } from '../js/markdown.js';
-import { buildEndpoint, streamChat, ApiError } from '../js/api.js';
+import { buildEndpoint, streamChat, ApiError, normalizeUsage, calcCost, formatCost } from '../js/api.js';
 import { estimateTokens, buildPayload, toolsTokens } from '../js/context.js';
 import {
   defaultDesk, normalizeDesk, parseDice, rollDice, rollInt, pickRandom,
@@ -16,6 +16,7 @@ import {
   ASK_TOOL_NAME, askToolSchema, normalizeQuestions, askCardHtml, askSummaryHtml, askToolResult, collectAnswers,
 } from '../js/ask.js';
 import { normalize as normalizeChat } from '../js/store.js';
+import { parseShareParams } from '../js/share.js';
 
 let pass = 0;
 let fail = 0;
@@ -161,6 +162,7 @@ async function mockStream(chunks, status = 200) {
   ok('finish_reason', res.finish === 'stop', res.finish);
   ok('дельты отданы по одной', parts.filter((p) => p.content).length === 2 && parts.filter((p) => p.reasoning).length === 2, `parts=${parts.length}`);
   ok('тело запроса: stream=true', sentBody.stream === true);
+  ok('тело запроса: stream_options.include_usage', sentBody.stream_options?.include_usage === true);
   ok('тело запроса: модель', sentBody.model === 'deepseek-reasoner');
   ok('тело запроса: max_tokens', sentBody.max_tokens === 100);
 
@@ -199,6 +201,108 @@ async function mockStream(chunks, status = 200) {
   const res = await streamChat({ baseUrl: 'https://api.deepseek.com/v1', apiKey: 'x', model: 'deepseek-chat', messages: [] }, () => {}, new AbortController().signal);
   ok('поток без [DONE] корректно закрывается', res.content === 'част', res.content);
   globalThis.fetch = original;
+}
+
+console.log('\n== API: usage и стоимость ==');
+{
+  ok('normalizeUsage: DeepSeek поля', (() => { const u = normalizeUsage({ prompt_tokens: 100, completion_tokens: 20, total_tokens: 120, prompt_cache_hit_tokens: 40 }); return u.promptTokens === 100 && u.completionTokens === 20 && u.cacheHitTokens === 40 && u.totalTokens === 120; })());
+  ok('normalizeUsage: OpenAI cached_tokens', normalizeUsage({ prompt_tokens: 50, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 10 } }).cacheHitTokens === 10);
+  ok('normalizeUsage: кэш не больше prompt', normalizeUsage({ prompt_tokens: 10, completion_tokens: 1, prompt_cache_hit_tokens: 999 }).cacheHitTokens === 10);
+  ok('normalizeUsage: пусто → null', normalizeUsage(undefined) === null && normalizeUsage({}) === null && normalizeUsage('x') === null);
+
+  // стриминговый финальный чанк с usage (choices пуст) разбирается
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => mockStream([
+    'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n',
+    'data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120,"prompt_cache_hit_tokens":40}}\n\n',
+    'data: [DONE]\n\n',
+  ]);
+  const res = await streamChat({ baseUrl: 'https://api.deepseek.com/v1', apiKey: 'x', model: 'deepseek-chat', messages: [] }, () => {}, new AbortController().signal);
+  ok('стрим: usage из финального чанка', res.usage?.promptTokens === 100 && res.usage?.completionTokens === 20 && res.usage?.cacheHitTokens === 40, JSON.stringify(res.usage));
+  ok('стрим: content при этом собран', res.content === 'hi');
+
+  // не-стримовый JSON-ответ тоже несёт usage
+  globalThis.fetch = async () => new Response(JSON.stringify({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 7, completion_tokens: 3 } }), { headers: { 'content-type': 'application/json' } });
+  const res2 = await streamChat({ baseUrl: 'https://api.deepseek.com/v1', apiKey: 'x', model: 'deepseek-chat', messages: [] }, () => {}, new AbortController().signal);
+  ok('JSON-ответ: usage проброшен', res2.usage?.promptTokens === 7 && res2.usage?.completionTokens === 3);
+  globalThis.fetch = original;
+
+  // calcCost: цены за 1 млн; кэш дешевле, без цены кэша — по входной
+  const c1 = calcCost({ promptTokens: 1e6, completionTokens: 1e6 }, { priceIn: 0.27, priceOut: 1.10 });
+  ok('calcCost: базовый расчёт', Math.abs(c1 - 1.37) < 1e-9, String(c1));
+  const c2 = calcCost({ promptTokens: 1e6, completionTokens: 0, cacheHitTokens: 4e5 }, { priceIn: 1, priceOut: 2, priceCache: 0.1 });
+  ok('calcCost: кэш по своей цене', Math.abs(c2 - 0.64) < 1e-9, String(c2));
+  const c3 = calcCost({ promptTokens: 1e6, completionTokens: 0, cacheHitTokens: 4e5 }, { priceIn: 1, priceOut: 2, priceCache: 0 });
+  ok('calcCost: без цены кэша — по входной', Math.abs(c3 - 1) < 1e-9, String(c3));
+  ok('calcCost: цены не заданы → 0', calcCost({ promptTokens: 1000, completionTokens: 1000 }, {}) === 0);
+  ok('calcCost: отрицательное не считается', calcCost({ promptTokens: -5, completionTokens: 1e6 }, { priceIn: -1, priceOut: 1 }) === 1);
+  ok('calcCost: сырой usage провайдера', calcCost({ prompt_tokens: 1e6, completion_tokens: 0 }, { priceIn: 2, priceOut: 0 }) === 2);
+
+  ok('formatCost: копейки с 4 знаками', formatCost(0.0042, '$') === '$0.0042', formatCost(0.0042, '$'));
+  ok('formatCost: рубли с суффиксом', formatCost(12.3, '₽') === '₽12.30', formatCost(12.3, '₽'));
+  ok('formatCost: слово-валютa суффиксом', formatCost(1.5, 'USD') === '1.50 USD', formatCost(1.5, 'USD'));
+  ok('formatCost: ноль/мусор → пусто', formatCost(0) === '' && formatCost('x') === '');
+  ok('formatCost: микро-сумма не печатается как 0.0000', formatCost(0.00003, '$') === '$<0.0001', formatCost(0.00003, '$'));
+  ok('calcCost: 1 токен не округляется в ноль', Math.abs(calcCost({ promptTokens: 1, completionTokens: 0 }, { priceIn: 0.27, priceOut: 0 }) - 2.7e-7) < 1e-12);
+
+  // диалекты кэша: Anthropic аддитивен, явный 0 не глушит другой источник
+  const anth = normalizeUsage({ input_tokens: 100, cache_read_input_tokens: 40, output_tokens: 10 });
+  ok('normalizeUsage: Anthropic кэш аддитивен', anth.promptTokens === 140 && anth.cacheHitTokens === 40, JSON.stringify(anth));
+  const mixed = normalizeUsage({ prompt_tokens: 100, completion_tokens: 1, prompt_cache_hit_tokens: 0, prompt_tokens_details: { cached_tokens: 40 } });
+  ok('normalizeUsage: кэш — максимум источников', mixed.cacheHitTokens === 40, JSON.stringify(mixed));
+  ok('normalizeUsage: camelCase поля', normalizeUsage({ promptTokens: 10, completionTokens: 2, cacheHitTokens: 3 }).promptTokens === 10);
+}
+
+console.log('\n== API: stream_options и хвост SSE ==');
+{
+  const original = globalThis.fetch;
+  // строгий шлюз: 400 на stream_options → повтор без него проходит
+  let calls = 0;
+  const bodies = [];
+  globalThis.fetch = async (url, init) => {
+    calls++;
+    bodies.push(JSON.parse(init.body));
+    if (calls === 1) return new Response(JSON.stringify({ error: { message: 'unknown field stream_options' } }), { status: 400, headers: { 'content-type': 'application/json' } });
+    return mockStream(['data: {"choices":[{"delta":{"content":"ok"}}]}\n\n', 'data: [DONE]\n\n']);
+  };
+  const r1 = await streamChat({ baseUrl: 'https://gw.example/v1', apiKey: 'x', model: 'm', messages: [] }, () => {}, new AbortController().signal);
+  ok('400 stream_options: повтор без ключа', calls === 2 && r1.content === 'ok' && !('stream_options' in bodies[1]) && bodies[0].stream_options?.include_usage === true, `calls=${calls}`);
+
+  // обычный 400 без упоминания stream_options не ретраится
+  calls = 0;
+  globalThis.fetch = async () => { calls++; return new Response(JSON.stringify({ error: { message: 'bad model' } }), { status: 400, headers: { 'content-type': 'application/json' } }); };
+  let err400 = null;
+  try { await streamChat({ baseUrl: 'https://gw.example/v1', apiKey: 'x', model: 'm', messages: [] }, () => {}, new AbortController().signal); } catch (e) { err400 = e; }
+  ok('400 без stream_options: ошибка сразу', calls === 1 && err400 instanceof ApiError && err400.status === 400, `calls=${calls}`);
+
+  // хвост без завершающего перевода строки и без [DONE] не теряется
+  globalThis.fetch = async () => mockStream(['data: {"choices":[{"delta":{"content":"tail"}}]}']);
+  const r2 = await streamChat({ baseUrl: 'https://gw.example/v1', apiKey: 'x', model: 'm', messages: [] }, () => {}, new AbortController().signal);
+  ok('SSE: незавершённая последняя строка обработана', r2.content === 'tail', r2.content);
+
+  // многострочное data:-событие склеивается
+  globalThis.fetch = async () => mockStream(['data: {"choices":[{"delta":\n', 'data: {"content":"multi"}}]}\n\n', 'data: [DONE]\n\n']);
+  const r3 = await streamChat({ baseUrl: 'https://gw.example/v1', apiKey: 'x', model: 'm', messages: [] }, () => {}, new AbortController().signal);
+  ok('SSE: многострочный data payload склеен', r3.content === 'multi', r3.content);
+  globalThis.fetch = original;
+}
+
+console.log('\n== Шаринг (share_target) ==');
+{
+  ok('только text', parseShareParams('?text=hello')?.text === 'hello');
+  ok('text + url: url дописан', parseShareParams('?text=hello&url=https%3A%2F%2Fex.com%2Fa')?.text === 'hello\nhttps://ex.com/a');
+  ok('url уже в тексте — не дублируется', parseShareParams({}) === null && parseShareParams('?text=см https://ex.com/a&url=https://ex.com/a')?.text === 'см https://ex.com/a');
+  ok('нет text — заголовок как тело', parseShareParams('?title=Заголовок&url=https://ex.com')?.text === 'Заголовок\nhttps://ex.com');
+  ok('title при text игнорируется', parseShareParams('?title=Шум&text=тело')?.text === 'тело');
+  ok('пусто → null', parseShareParams('') === null && parseShareParams(null) === null && parseShareParams('?text=%20%20') === null && parseShareParams('?new=1') === null);
+  ok('URLSearchParams на входе', parseShareParams(new URLSearchParams('text=abc'))?.text === 'abc');
+  const long = parseShareParams('text=' + 'x'.repeat(9000));
+  ok('длинный text обрезан до 8000', long?.text.length === 8000, String(long?.text.length));
+  ok('url без text/title', parseShareParams('?url=https://ex.com/only')?.text === 'https://ex.com/only');
+  const surr = parseShareParams('?text=' + encodeURIComponent('x'.repeat(7999) + '\u{1F600}'));
+  ok('обрезка не режет суррогатную пару', surr !== null && [...surr.text].length === 8000 && surr.text.endsWith('\u{1F600}'), surr ? String([...surr.text].length) : 'null');
+  const surr2 = parseShareParams('?text=' + encodeURIComponent('x'.repeat(8000) + '\u{1F600}'));
+  ok('эмодзи за пределами капа отбрасывается целиком', surr2 !== null && [...surr2.text].length === 8000 && surr2.text.endsWith('x'));
 }
 
 console.log('\n== Окно контекста ==');
@@ -938,6 +1042,100 @@ console.log('\n== Сохранность данных: повторный ауд
 
   ok('подделка плейсхолдера кода не даёт undefined', !renderUserMarkup('\u00009\u0000').includes('undefined'));
   ok('математика 2*3*4 не жирнится', !renderUserMarkup('2 * 3 * 4').includes('u-star'));
+}
+
+console.log('\n== Аудит: битый импорт, откат журнала, бюджеты ==');
+{
+  // normalizeDesk: мусорные типы из импорта не должны ронять рендер/контекст
+  const rawDesk = defaultDesk();
+  rawDesk.inventory.items = [{ id: 'i1', name: 123, text: 42, tags: [null, 'ок', { name: 'тег', color: 'red;position:fixed' }], stats: 'bad', weight: '2' }];
+  rawDesk.quests = [{ id: 'q1', title: 777, text: null }];
+  rawDesk.map.nodes = [{ id: 'n1', name: 5, note: null }];
+  rawDesk.characters = [{
+    id: 'c1', name: 42, avatar: 'https://tracker.example/p.gif',
+    stats: 'bad', abilities: [{ id: 'a1', name: 9, stats: 'bad', tags: [null, 'сила'] }],
+  }];
+  rawDesk.inventory.slots = [{ id: 'bad "slot', name: 12, maxCount: 'x', maxWeight: -5 }];
+  let nd = null;
+  let ndThrew = false;
+  try { nd = normalizeDesk(rawDesk); } catch { ndThrew = true; }
+  ok('normalizeDesk: битый импорт не падает', !ndThrew && !!nd);
+  const it0 = nd?.inventory.items[0];
+  ok('normalizeDesk: предмет коэрсится в строки/массивы', it0?.name === '123' && it0?.text === '42' && Array.isArray(it0.tags) && it0.tags.length === 2 && it0.tags[0].name === 'ок' && Array.isArray(it0.stats) && it0.stats.length === 0, JSON.stringify(it0));
+  ok('normalizeDesk: цвет тега с CSS-инъекцией отброшен', it0?.tags?.[1]?.name === 'тег' && it0?.tags?.[1]?.color === undefined, JSON.stringify(it0?.tags));
+  ok('normalizeDesk: квест/узел — строковые заголовки', nd?.quests[0]?.title === '777' && nd?.map.nodes[0]?.name === '5');
+  ok('normalizeDesk: внешний avatar-URL срезан', nd?.characters[0]?.avatar === undefined);
+  ok('normalizeDesk: способности переживают stats-строку', nd?.characters[0]?.abilities[0]?.name === '9' && Array.isArray(nd?.characters[0]?.abilities[0]?.stats));
+  ok('normalizeDesk: слот санитизирован', /^[A-Za-z0-9_-]{1,64}$/.test(nd?.inventory.slots[0]?.id || '') && nd?.inventory.slots[0]?.maxCount === 0);
+
+  // restoreArea: снапшот из импортированного журнала не должен протаскивать XSS-id в DOM
+  const rd = defaultDesk();
+  restoreArea(rd, 'char', { characters: [{ id: 'x"><img src=x onerror=alert(1)>', name: 'Злодей' }], activeCharacter: 'x"><img>', relations: [{ id: 'r1', from: 'bad id!', to: 'also bad!', label: 'x' }] });
+  ok('restoreArea(char): опасный id заменён безопасным', /^[A-Za-z0-9_-]{1,64}$/.test(rd.characters[0]?.id || '') && !String(rd.characters[0]?.id).includes('<'), rd.characters[0]?.id);
+  ok('restoreArea(char): связи с битыми id отброшены', Array.isArray(rd.relations) && rd.relations.length === 0);
+  const rd2 = defaultDesk();
+  restoreArea(rd2, 'inv', { items: [{ id: 'i" onerror="x', name: 5, tags: [null], stats: null }], money: { amount: '50', name: 7 } });
+  ok('restoreArea(inv): предмет и деньги санитизированы', /^[A-Za-z0-9_-]{1,64}$/.test(rd2.inventory.items[0]?.id || '') && rd2.inventory.items[0]?.name === '5' && rd2.inventory.money.amount === 50);
+  // легитимный откат по-прежнему работает
+  const rd3 = defaultDesk();
+  rd3.lore.entries = [{ id: 'e1', name: 'Старая запись', text: 'текст' }];
+  const snap = JSON.parse(JSON.stringify(rd3.lore.entries));
+  rd3.lore.entries = [];
+  restoreArea(rd3, 'lore', snap);
+  ok('restoreArea(lore): честный откат работает', rd3.lore.entries[0]?.name === 'Старая запись');
+
+  // ask: битые options/answers не роняют рендер, escaper по умолчанию экранирует
+  const badAsk = { id: 'a1', questions: [{ question: 'Куда?', options: 'не-массив' }], answers: 'строка' };
+  let askHtml = '';
+  let askThrew = false;
+  try { askHtml = askCardHtml(badAsk, escapeHtml) + askSummaryHtml(badAsk, escapeHtml); } catch { askThrew = true; }
+  ok('ask: битые options/answers не падают', !askThrew && askHtml.includes('Куда?'), askHtml.slice(0, 120));
+  const defEscHtml = askCardHtml({ id: 'a2', questions: [{ question: '<script>alert(1)</script>', options: [] }] });
+  ok('ask: escaper по умолчанию экранирует', !defEscHtml.includes('<script>') && defEscHtml.includes('&lt;script&gt;'));
+
+  // store.normalize: usage-мусор приводится к числам
+  const nc = normalizeChat({ id: 'cc1', messages: [], usage: { in: 'x', out: 5, cost: Infinity, cache: -3 } });
+  ok('normalize: usage санитизирован', nc.usage?.in === 0 && nc.usage?.out === 5 && nc.usage?.cost === 0 && nc.usage?.cache === 0, JSON.stringify(nc.usage));
+
+  // контекст: честный бюджет без фиктивного пола 1500; ведущий tool выбрасывается
+  const tiny = buildPayload([{ role: 'user', content: 'привет' }], { maxContext: 2000, reserveOutput: 1000, toolsTokens: 900, autoTrim: true });
+  ok('buildPayload: бюджет без пола 1500', tiny.budget === 100, String(tiny.budget));
+  const boundary = buildPayload([
+    { role: 'assistant', content: 'а'.repeat(1000) },
+    { role: 'tool', content: 'б'.repeat(1000) },
+    { role: 'user', content: 'вопрос' },
+  ], { maxContext: 600, reserveOutput: 0, toolsTokens: 0, autoTrim: true });
+  ok('buildPayload: первое сохранённое сообщение — не tool/assistant', !boundary.messages.some((m) => m.role === 'tool') && boundary.messages[boundary.messages.length - 1]?.content === 'вопрос', boundary.messages.map((m) => m.role).join(','));
+
+  // контекст стола: общий кап не даёт материалам съесть всё окно
+  const bigDesk = defaultDesk();
+  bigDesk.characterEnabled = true;
+  bigDesk.characters = [{ id: 'c1', name: 'Герой', description: 'д'.repeat(120000), stats: [], abilities: [] }];
+  bigDesk.activeCharacter = 'c1';
+  const capped = buildDeskContext(bigDesk, { totalBudget: 1000 });
+  ok('buildDeskContext: общий бюджет стола соблюдён', capped.tokens <= 1100 && capped.text.includes('не поместилась в контекст'), String(capped.tokens));
+
+  // markdown: глубокая вложенность списков не роняет рендер
+  let deepHtml = '';
+  let deepThrew = false;
+  try { deepHtml = renderMarkdown(Array.from({ length: 200 }, (_, i) => ' '.repeat(i * 2) + '- пункт ' + i).join('\n')); } catch { deepThrew = true; }
+  ok('markdown: 200 уровней списка не падают', !deepThrew && deepHtml.includes('пункт 199'));
+}
+
+console.log('\n== CSP и разметка ==');
+{
+  const fs = await import('node:fs');
+  const html = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  const csp = html.match(/Content-Security-Policy" content="([^"]+)"/)?.[1] || '';
+  ok('CSP: script-src без unsafe-inline', /script-src 'self';/.test(csp) && !/script-src[^;]*unsafe-inline/.test(csp), csp.slice(0, 160));
+  ok('CSP: object-src none и base-uri self на месте', csp.includes("object-src 'none'") && csp.includes("base-uri 'self'"));
+  const inlineScripts = html.match(/<script(?![^>]*\bsrc=)[^>]*>/g) || [];
+  ok('инлайн-скриптов в index.html нет', inlineScripts.length === 0, inlineScripts.join(','));
+  ok('theme-boot и file-warn подключены', html.includes('js/theme-boot.js') && html.includes('js/file-warn.js'));
+  const boot = fs.readFileSync(new URL('../js/theme-boot.js', import.meta.url), 'utf8');
+  ok('theme-boot читает сохранённую тему', boot.includes('dc.settings.v1'));
+  const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.webmanifest', import.meta.url), 'utf8'));
+  ok('manifest: share_target задан', manifest.share_target?.action === './index.html' && manifest.share_target?.params?.text === 'text');
 }
 
 console.log(`\n──────────────────────────────\n  PASS: ${pass}   FAIL: ${fail}\n`);

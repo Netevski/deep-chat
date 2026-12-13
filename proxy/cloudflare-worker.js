@@ -37,7 +37,29 @@ export default {
     }
 
     const url = new URL(request.url);
+    // Защита от scheme-relative путей: pathname вида //evil.example/x при
+    // new URL(path, TARGET) подменил бы хост — получился бы открытый прокси
+    // на любой сайт с чужим Authorization. Проверяем origin и путь явно.
+    if (url.pathname.startsWith('//') || url.pathname.startsWith('/\\')) {
+      return new Response(JSON.stringify({ error: { message: 'Bad path' } }), {
+        status: 400,
+        headers: { ...cors, 'content-type': 'application/json' },
+      });
+    }
+    const allowed = ['/v1/chat/completions', '/chat/completions', '/v1/models', '/models'];
+    if (!allowed.includes(url.pathname)) {
+      return new Response(JSON.stringify({ error: { message: 'Path not allowed' } }), {
+        status: 404,
+        headers: { ...cors, 'content-type': 'application/json' },
+      });
+    }
     const target = new URL(url.pathname + url.search, TARGET);
+    if (target.origin !== TARGET) {
+      return new Response(JSON.stringify({ error: { message: 'Bad target' } }), {
+        status: 400,
+        headers: { ...cors, 'content-type': 'application/json' },
+      });
+    }
 
     const headers = new Headers();
     headers.set('content-type', request.headers.get('content-type') || 'application/json');
@@ -45,11 +67,19 @@ export default {
     if (auth) headers.set('authorization', auth);
     headers.set('accept', request.headers.get('accept') || 'application/json');
 
-    const upstream = await fetch(target.toString(), {
-      method: request.method,
-      headers,
-      body: request.method === 'GET' ? undefined : request.body,
-    });
+    let upstream;
+    try {
+      upstream = await fetch(target.toString(), {
+        method: request.method,
+        headers,
+        body: request.method === 'GET' ? undefined : request.body,
+      });
+    } catch (e) {
+      return new Response(JSON.stringify({ error: { message: 'Proxy upstream error: ' + (e?.message || e) } }), {
+        status: 502,
+        headers: { ...cors, 'content-type': 'application/json' },
+      });
+    }
 
     const out = new Headers(upstream.headers);
     for (const [k, v] of Object.entries(cors)) out.set(k, v);

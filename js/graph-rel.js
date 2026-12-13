@@ -2,6 +2,10 @@
  * Граф связей персонажей: рендер + перетаскивание узлов.
  * Вынесен отдельно, чтобы не раздувать app.js.
  */
+import { safeColor } from './desk.js';
+
+/** Экранирование значения для CSS-селектора с атрибутом. */
+const cssEscVal = (v) => (window.CSS?.escape ? CSS.escape(String(v)) : String(v).replace(/["\\[\]]/g, '\\$&'));
 
 export function relationsSectionHtml(desk, escapeHtml) {
   const graph = desk.relView === 'graph';
@@ -19,8 +23,8 @@ export function relationsSectionHtml(desk, escapeHtml) {
         + '<div class="card-title">' + escapeHtml(nm(r.from)) + ' → ' + escapeHtml(nm(r.to)) + '</div>'
         + '<div class="card-meta">' + escapeHtml(r.label || '') + (r.hidden ? ' <span class="badge muted">скрыта</span>' : '') + '</div>'
         + '</div><div class="card-actions">'
-        + '<button class="icon-btn small" data-a="relvis" data-id="' + r.id + '">' + (r.hidden ? '🙈' : '👁') + '</button>'
-        + '<button class="icon-btn small" data-a="reldel" data-id="' + r.id + '">🗑</button>'
+        + '<button class="icon-btn small" data-a="relvis" data-id="' + escapeHtml(r.id) + '">' + (r.hidden ? '🙈' : '👁') + '</button>'
+        + '<button class="icon-btn small" data-a="reldel" data-id="' + escapeHtml(r.id) + '">🗑</button>'
         + '</div></div>';
     }).join('') + '</div>'
     : '<p class="tool-hint">Связей пока нет: союзники, враги, долги.</p>';
@@ -73,13 +77,14 @@ export function graphHtml(desk, escapeHtml, relations = null) {
     if (!a || !b) return '';
     const mx = (a.px + b.px) / 2;
     const my = (a.py + b.py) / 2;
-    return `<line x1="${a.px}" y1="${a.py}" x2="${b.px}" y2="${b.py}" data-rf="${a.id}" data-rt="${b.id}" class="mg-edge${r.hidden ? ' hidden-rel' : ''}" marker-end="url(#rgArrow)"/>`
-      + (desk.relLabels !== false && r.label ? `<text x="${mx}" y="${my - 8}" data-rlf="${a.id}" data-rlt="${b.id}" class="mg-label">${escapeHtml(r.label)}</text>` : '');
+    return `<line x1="${a.px}" y1="${a.py}" x2="${b.px}" y2="${b.py}" data-rf="${escapeHtml(a.id)}" data-rt="${escapeHtml(b.id)}" class="mg-edge${r.hidden ? ' hidden-rel' : ''}" marker-end="url(#rgArrow)"/>`
+      + (desk.relLabels !== false && r.label ? `<text x="${mx}" y="${my - 8}" data-rlf="${escapeHtml(a.id)}" data-rlt="${escapeHtml(b.id)}" class="mg-label">${escapeHtml(r.label)}</text>` : '');
   }).join('');
 
   const glyphs = nodes.map((n) => {
-    const fill = n.color ? ` style="fill:${escapeHtml(n.color)}"` : '';
-    return `<g class="mg-node" data-rnode="${n.id}">
+    const fillColor = safeColor(n.color);
+    const fill = fillColor ? ` style="fill:${fillColor}"` : '';
+    return `<g class="mg-node" data-rnode="${escapeHtml(n.id)}">
       <circle cx="${n.px}" cy="${n.py}" r="26"${fill}/>
       ${n.emoji ? `<text x="${n.px}" y="${n.py + 9}" class="mg-emoji">${escapeHtml(n.emoji)}</text>` : ''}
       <text x="${n.px}" y="${n.py + 46}" class="mg-name">${escapeHtml(n.name || '—')}</text>
@@ -124,7 +129,7 @@ export function bindRelationDrag({ body, getChat, getDesk, save, render, blocked
     if (!drag.moved && Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 5) return;
     drag.moved = true;
     const { x, y } = toSvg(drag.svg, e);
-    const g = drag.svg.querySelector(`[data-rnode="${drag.id}"]`);
+    const g = drag.svg.querySelector(`[data-rnode="${cssEscVal(drag.id)}"]`);
     if (!g) return;
     const c = g.querySelector('circle');
     const em = g.querySelector('.mg-emoji');
@@ -135,7 +140,7 @@ export function bindRelationDrag({ body, getChat, getDesk, save, render, blocked
 
     drag.svg.querySelectorAll('line[data-rf]').forEach((ln) => {
       if (ln.dataset.rf !== drag.id && ln.dataset.rt !== drag.id) return;
-      const circle = (id) => drag.svg.querySelector(`[data-rnode="${id}"] circle`);
+      const circle = (id) => drag.svg.querySelector(`[data-rnode="${cssEscVal(id)}"] circle`);
       const a = circle(ln.dataset.rf);
       const b = circle(ln.dataset.rt);
       if (!a || !b) return;
@@ -143,7 +148,7 @@ export function bindRelationDrag({ body, getChat, getDesk, save, render, blocked
       const bx = b.getAttribute('cx'); const by = b.getAttribute('cy');
       ln.setAttribute('x1', ax); ln.setAttribute('y1', ay);
       ln.setAttribute('x2', bx); ln.setAttribute('y2', by);
-      const lb = drag.svg.querySelector(`text[data-rlf="${ln.dataset.rf}"][data-rlt="${ln.dataset.rt}"]`);
+      const lb = drag.svg.querySelector(`text[data-rlf="${cssEscVal(ln.dataset.rf)}"][data-rlt="${cssEscVal(ln.dataset.rt)}"]`);
       if (lb) {
         lb.setAttribute('x', (Number(ax) + Number(bx)) / 2);
         lb.setAttribute('y', (Number(ay) + Number(by)) / 2 - 8);

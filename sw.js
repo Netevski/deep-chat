@@ -3,7 +3,7 @@
    JS/CSS всегда сначала берутся из сети — иначе после обновления
    браузер может смешать новый index.html со старым app.js. */
 
-const CACHE = 'deepchat-v58';
+const CACHE = 'deepchat-v59';
 const ASSETS = [
   './',
   './index.html',
@@ -18,6 +18,13 @@ const ASSETS = [
   './js/desk.js',
   './js/graph-rel.js',
   './js/inv-ui.js',
+  './js/share.js',
+  './js/theme-boot.js',
+  './js/file-warn.js',
+  './js/util.js',
+  './js/icons.js',
+  './js/dialog.js',
+  './js/desk-ui.js',
   './manifest.webmanifest',
   './icons/icon-192.png',
   './icons/icon-512.png',
@@ -28,7 +35,8 @@ const ASSETS = [
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE)
-      .then((cache) => cache.addAll(ASSETS).catch(() => undefined))
+      // по-ассетно: один переименованный/404 файл не должен оставлять пустой кэш при живом воркере
+      .then((cache) => Promise.allSettled(ASSETS.map((a) => cache.add(a))))
       .then(() => self.skipWaiting())
   );
 });
@@ -56,8 +64,11 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(req)
         .then((res) => {
-          const copy = res.clone();
-          caches.open(CACHE).then((c) => c.put('./index.html', copy)).catch(() => undefined);
+          // только успешную навигацию кладём в офлайн-кэш: 404/500 как index.html ломали бы офлайн
+          if (res && res.ok) {
+            const copy = res.clone();
+            caches.open(CACHE).then((c) => c.put('./index.html', copy)).catch(() => undefined);
+          }
           return res;
         })
         .catch(() => caches.match('./index.html'))

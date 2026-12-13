@@ -69,31 +69,43 @@ export async function loadAllChats() {
   return Array.isArray(all) ? all : [];
 }
 
-export async function putChat(chat) {
-  const store = await tx(STORE_CHATS, 'readwrite');
-  await wrap(store.put(chat));
+/** Промис, который резолвится по коммиту транзакции, а не по одному запросу:
+    при abort (квота и т.п.) запрос может «успешно» выполниться, а транзакция — откатиться. */
+function txDone(db, storeName, run) {
+  return new Promise((resolve, reject) => {
+    const t = db.transaction(storeName, 'readwrite');
+    const store = t.objectStore(storeName);
+    let settled = false;
+    t.oncomplete = () => { if (!settled) { settled = true; resolve(); } };
+    t.onerror = () => { if (!settled) { settled = true; reject(t.error || new Error('IndexedDB transaction failed')); } };
+    t.onabort = () => { if (!settled) { settled = true; reject(t.error || new Error('IndexedDB transaction aborted')); } };
+    try { run(store); } catch (e) { try { t.abort(); } catch { /* ignore */ } reject(e); }
+  });
 }
 
-export async function putChats(list) {
-  if (!list.length) return;
+export async function putChat(chat) {
   const db = await open();
-  await new Promise((resolve, reject) => {
-    const t = db.transaction(STORE_CHATS, 'readwrite');
-    const store = t.objectStore(STORE_CHATS);
-    for (const c of list) store.put(c);
-    t.oncomplete = () => resolve();
-    t.onerror = () => reject(t.error);
+  await txDone(db, STORE_CHATS, (store) => store.put(chat));
+}
+
+/** Полная замена набора чатов: старые id, отсутствующие в списке, удаляются.
+    Раньше здесь был только upsert — удалённый чат мог воскреснуть после полного сейва. */
+export async function putChats(list) {
+  const db = await open();
+  await txDone(db, STORE_CHATS, (store) => {
+    store.clear();
+    for (const c of list || []) store.put(c);
   });
 }
 
 export async function removeChat(id) {
-  const store = await tx(STORE_CHATS, 'readwrite');
-  await wrap(store.delete(id));
+  const db = await open();
+  await txDone(db, STORE_CHATS, (store) => store.delete(id));
 }
 
 export async function clearChats() {
-  const store = await tx(STORE_CHATS, 'readwrite');
-  await wrap(store.clear());
+  const db = await open();
+  await txDone(db, STORE_CHATS, (store) => store.clear());
 }
 
 export async function getMeta(key, fallback = null) {

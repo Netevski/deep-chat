@@ -35,6 +35,15 @@ export const DEFAULT_SETTINGS = {
   // Скрывать плитки нельзя — стол выглядел пустым на первом запуске.
   tools: { notebook: true, notes: true, lore: true, character: true, inv: true, dice: true, map: true, quests: true, world: true, assistant: true, tables: true },
   maxContext: 64000,
+  // Цены провайдера за 1 млн токенов (валюта — costCurrency). 0 = не заданы:
+  // тогда деньги не считаются, только токены. priceCache=0 → кэш по входной цене.
+  priceIn: 0,
+  priceOut: 0,
+  priceCache: 0,
+  costCurrency: '$',
+  // Бюджет в единицах costCurrency по всем чатам; 0 = без предупреждения.
+  // Предупреждение показывается один раз при переходе через порог.
+  costLimit: 0,
   autoTrim: true,
   conceal: false,
   accent: '',
@@ -186,6 +195,23 @@ export function normalize(chat) {
   // якорь скролла подставляется в селекторы при восстановлении позиции —
   // битое значение из импорта не должно ронять открытие чата
   c.scrollAnchorId = (safeId(c.scrollAnchorId) && seenMsgIds.has(c.scrollAnchorId)) ? c.scrollAnchorId : undefined;
+  // usage из импорта мог быть мусором («x», Infinity) — суммы в UI
+  // превращались в строки/NaN; приводим к конечным неотрицательным числам с капом
+  if (c.usage && typeof c.usage === 'object') {
+    const num = (v, cap) => {
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? Math.min(n, cap) : 0;
+    };
+    c.usage = {
+      in: num(c.usage.in, 1e12),
+      out: num(c.usage.out, 1e12),
+      cache: num(c.usage.cache, 1e12),
+      cost: num(c.usage.cost, 1e12),
+    };
+    if (!c.usage.in && !c.usage.out && !c.usage.cache && !c.usage.cost) delete c.usage;
+  } else {
+    delete c.usage;
+  }
   c.createdAt = Number(c.createdAt) || Date.now();
   c.updatedAt = Number(c.updatedAt) || c.createdAt;
   return c;
@@ -216,9 +242,20 @@ export async function initChats() {
     const legacy = readJSON(K_CHATS_LEGACY, []);
     if (Array.isArray(legacy) && legacy.length) {
       const migrated = legacy.filter(valid).map(normalize);
-      await db.putChats(migrated).catch(() => {});
       chats = migrated;
-      try { localStorage.removeItem(K_CHATS_LEGACY); } catch { /* ignore */ }
+      // Легаси-ключ удаляем ТОЛЬКО после успешной записи в IDB: иначе при
+      // сбое записи (квота/блокировка) история осталась бы только в памяти
+      // и потерялась при перезагрузке.
+      let written = false;
+      try {
+        await db.putChats(migrated);
+        written = true;
+      } catch (e) {
+        console.warn('IndexedDB migration write failed, keeping legacy copy', e);
+      }
+      if (written) {
+        try { localStorage.removeItem(K_CHATS_LEGACY); } catch { /* ignore */ }
+      }
       return { chats, migrated: migrated.length, mode };
     }
   }

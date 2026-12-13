@@ -3,15 +3,20 @@ import {
   initChats, saveChats, removeChat, clearChats,
   ensurePersistent, storageInfo, storageMode, formatBytes, getMeta, setMeta, uid, normalize,
 } from './store.js';
-import { streamChat, checkConnection } from './api.js';
+import { streamChat, checkConnection, calcCost, formatCost } from './api.js';
+import { parseShareParams } from './share.js';
 import { renderMarkdown, renderUserMarkup } from './markdown.js';
+import { $, $$, byDataId, clamp, escapeHtml, timeLabel, fileToDataUrl, tableToMarkdown, tableToCsv, copyText, download, safeName, dateStamp, hexToRgba } from './util.js';
+import { ico, emptyArt } from './icons.js';
+import { toast, uiConfirm, uiPrompt } from './dialog.js';
+import { clampCardText, cardsToolHtml, loreHtml, diceHtml, assistantHtml, tablesHtml, questsHtml, worldHtml, combatHtml } from './desk-ui.js';
 import { buildPayload, estimateTokens, toolsTokens, MSG_OVERHEAD } from './context.js';
 import { relationsSectionHtml, bindRelationDrag } from './graph-rel.js';
 import { invHtml as invToolHtml } from './inv-ui.js';
 import {
   normalizeDesk, defaultDesk, buildDeskContext, toolDefinitions, runToolCall, safeParseArgs,
-  queuePending, snapshotArea, restoreArea, pushJournal, applyOp, describeOp, opArea, safeColor,
-  assistantEnabled, buildAssistantPayload, ASSISTANT_PRESETS, QUICK_ACTIONS, LORE_CATEGORIES,
+  queuePending, snapshotArea, restoreArea, pushJournal, describeOp, opArea, safeColor,
+  assistantEnabled, buildAssistantPayload, ASSISTANT_PRESETS, LORE_CATEGORIES,
   rollInt, rollDice, pickRandom, parseDice,
   parseCharacterCard, characterFromCard, parseTableText,
 } from './desk.js';
@@ -21,14 +26,10 @@ import {
 } from './ask.js';
 
 /* ------------------------------- helpers ------------------------------- */
-const APP_VERSION = '1.31.1';
+const APP_VERSION = '1.32.0';
 const BOOT_TS = Date.now();
 const dicePlayed = new Map();
-const $ = (sel, root = document) => root.querySelector(sel);
-const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 /** Экранирование для подстановки id в селекторы: битый id не должен ронять querySelector */
-const cssEsc = (s) => (window.CSS?.escape ? CSS.escape(String(s)) : String(s).replace(/["\\[\]]/g, '\\$&'));
-const byDataId = (root, id) => root.querySelector(`[data-id="${cssEsc(id)}"]`);
 
 const el = {
   scroller: $('#scroller'),
@@ -57,40 +58,6 @@ const el = {
   backupNote: $('#backupNote'),
   backupText: $('#backupText'),
 };
-
-const ICONS = {
-  lore: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4H11v16H5.5A1.5 1.5 0 0 1 4 18.5Z"/><path d="M20 5.5A1.5 1.5 0 0 0 18.5 4H13v16h5.5a1.5 1.5 0 0 0 1.5-1.5Z"/></svg>',
-  character: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>',
-  notes: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M6 3h9l4 4v14H6z"/><path d="M9 9h6M9 13h6M9 17h4"/></svg>',
-  map: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3Z"/><path d="M9 3v15M15 6v15"/></svg>',
-  quests: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/></svg>',
-  world: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/></svg>',
-  inv: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8h14l-1 12H6Z"/><path d="M9 8V6a3 3 0 0 1 6 0v2"/></svg>',
-  dice: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="3"/><circle cx="9" cy="9" r="1" fill="currentColor"/><circle cx="15" cy="15" r="1" fill="currentColor"/><circle cx="15" cy="9" r="1" fill="currentColor"/><circle cx="9" cy="15" r="1" fill="currentColor"/></svg>',
-  combat: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="m5 19 6-6M14 5l5 5M9 4l11 11M4 9l11 11"/></svg>',
-  notebook: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M5 4h14v16H5z"/><path d="M9 4v16M12 8h4M12 12h4"/></svg>',
-  assistant: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M4 6h16v10H9l-5 4z"/><path d="M8 10h8M8 13h5"/></svg>',
-  cfg: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>',
-  edit: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 20h4L19 9l-4-4L4 16z"/></svg>',
-  trash: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M9 7V5h6v2M7 7l1 13h8l1-13"/></svg>',
-  pin: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M9 4h6l-1 6 4 3v2H6v-2l4-3z"/><path d="M12 15v6"/></svg>',
-  eye: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>',
-  eyeOff: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 3l18 18M10.6 6.2A10 10 0 0 1 22 12c-1 1.6-2.6 3.2-4.4 4.3M6.1 7.7C4.2 8.9 2.8 10.5 2 12c1.4 2.7 5 7 10 7 1.6 0 3-.4 4.3-1"/></svg>',
-};
-
-function ico(name) { return ICONS[name] || ''; }
-
-function emptyArt(kind) {
-  const art = {
-    chat: '<svg viewBox="0 0 120 90" width="120" height="90" fill="none" stroke="currentColor" stroke-width="2" opacity=".55"><rect x="18" y="18" width="84" height="48" rx="12"/><path d="M38 66l-6 14 18-10"/><circle cx="46" cy="42" r="3"/><circle cx="60" cy="42" r="3"/><circle cx="74" cy="42" r="3"/></svg>',
-    lore: '<svg viewBox="0 0 120 90" width="120" height="90" fill="none" stroke="currentColor" stroke-width="2" opacity=".55"><path d="M22 18h34v54H22zM64 18h34v54H64z"/><path d="M30 30h18M30 38h18M72 30h18M72 38h18"/></svg>',
-    quests: '<svg viewBox="0 0 120 90" width="120" height="90" fill="none" stroke="currentColor" stroke-width="2" opacity=".55"><circle cx="60" cy="45" r="26"/><circle cx="60" cy="45" r="12"/><path d="M60 12v8M60 70v8M27 45h8M85 45h8"/></svg>',
-    map: '<svg viewBox="0 0 120 90" width="120" height="90" fill="none" stroke="currentColor" stroke-width="2" opacity=".55"><path d="M18 24l28-10 28 10 28-10v52l-28 10-28-10-28 10z"/><path d="M46 14v52M74 24v52"/></svg>',
-    pins: '<svg viewBox="0 0 120 90" width="120" height="90" fill="none" stroke="currentColor" stroke-width="2" opacity=".55"><path d="M60 14c-12 0-20 8-20 18 0 14 20 30 20 30s20-16 20-30c0-10-8-18-20-18z"/><circle cx="60" cy="32" r="7"/></svg>',
-    search: '<svg viewBox="0 0 120 90" width="120" height="90" fill="none" stroke="currentColor" stroke-width="2" opacity=".55"><circle cx="54" cy="40" r="20"/><path d="M69 55l14 14"/></svg>',
-  };
-  return '<div class="empty-art">' + (art[kind] || art.chat) + '</div>';
-}
 
 const TOOL_GUIDE_DEFAULTS = {
   lore: 'Лорбук — канон мира. Добавляй устойчивые факты (места, фракции, правила, важные предметы) через add_lore. Не дублируй записи: если факт изменился — обнови существующую. Удаляй только то, что устарело или ошибочно.',
@@ -160,25 +127,7 @@ function activeModel() {
   return settings.deepThink ? 'deepseek-reasoner' : settings.model || 'deepseek-chat';
 }
 
-function clamp(n, a, b) {
-  return Math.min(b, Math.max(a, n));
-}
 
-function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-}
-
-function timeLabel(ts) {
-  const d = new Date(ts);
-  const now = new Date();
-  if (d.toDateString() === now.toDateString()) {
-    return d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
-  }
-  const y = new Date(now);
-  y.setDate(now.getDate() - 1);
-  if (d.toDateString() === y.toDateString()) return 'вчера';
-  return d.toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' });
-}
 
 /** Операции над сообщениями/данными во время генерации запрещены:
     runCompletion пишет в объект чата, и правки под ним теряют ответ. */
@@ -188,168 +137,7 @@ function guardBusy() {
   return true;
 }
 
-let toastTimer = null;
-function toast(text, ms = 2400) {
-  el.toast.textContent = text;
-  el.toast.hidden = false;
-  requestAnimationFrame(() => el.toast.classList.add('show'));
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => {
-    el.toast.classList.remove('show');
-    setTimeout(() => { el.toast.hidden = true; }, 220);
-  }, ms);
-}
-
-/**
- * Свои диалоги вместо нативных confirm/prompt: в том же стиле, что всё
- * приложение, с поддержкой Escape/Enter и возвратом фокуса.
- * confirm → Promise<boolean>, prompt → Promise<string|null>.
- */
-function uiDialog({ title = '', message = '', input = false, value = '', okText = 'OK', cancelText = 'Отмена', danger = false } = {}) {
-  return new Promise((resolve) => {
-    const prevFocus = document.activeElement;
-    const wrap = document.createElement('div');
-    wrap.className = 'ui-dialog-backdrop';
-    wrap.innerHTML = '<div class="ui-dialog" role="dialog" aria-modal="true" aria-label="'
-      + escapeHtml(title || message) + '">'
-      + (title ? '<div class="ui-dialog-title">' + escapeHtml(title) + '</div>' : '')
-      + '<div class="ui-dialog-msg">' + escapeHtml(message) + '</div>'
-      + (input ? '<input class="ui-dialog-input" type="text" value="' + escapeHtml(value) + '">' : '')
-      + '<div class="ui-dialog-btns">'
-      + '<button type="button" class="btn ui-dialog-cancel">' + escapeHtml(cancelText) + '</button>'
-      + '<button type="button" class="btn ' + (danger ? 'danger' : 'primary') + ' ui-dialog-ok">' + escapeHtml(okText) + '</button>'
-      + '</div></div>';
-    document.body.appendChild(wrap);
-    const inp = wrap.querySelector('.ui-dialog-input');
-    const cancelBtn = wrap.querySelector('.ui-dialog-cancel');
-    const okBtn = wrap.querySelector('.ui-dialog-ok');
-    let settled = false;
-    const done = (val) => {
-      if (settled) return;
-      settled = true;
-      wrap.remove();
-      try { prevFocus?.focus?.(); } catch { /* ignore */ }
-      resolve(val);
-    };
-    const cancelVal = input ? null : false;
-    cancelBtn.addEventListener('click', () => done(cancelVal));
-    okBtn.addEventListener('click', () => done(input ? inp.value : true));
-    wrap.addEventListener('mousedown', (e) => { if (e.target === wrap) done(cancelVal); });
-    wrap.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done(cancelVal); }
-      if (e.key === 'Enter' && e.target !== cancelBtn) { e.preventDefault(); e.stopPropagation(); done(input ? inp.value : true); }
-      if (e.key === 'Tab') {
-        // ловушка фокуса: Tab не должен уводить на фон под модалкой
-        const focusables = [...wrap.querySelectorAll('button, input')].filter((n) => !n.disabled);
-        if (!focusables.length) return;
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
-        else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
-      }
-    });
-    if (inp) { inp.focus(); inp.select(); }
-    else if (danger) cancelBtn.focus();
-    else okBtn.focus();
-  });
-}
-
-async function uiConfirm(message, { okText = 'Удалить', cancelText = 'Отмена', danger = true, title = '' } = {}) {
-  return uiDialog({ title, message, okText, cancelText, danger });
-}
-
-async function uiPrompt(message, value = '', { okText = 'Сохранить' } = {}) {
-  return uiDialog({ message, input: true, value, okText });
-}
-
-/** Картинка → dataURL разумного размера (для фона карты и аватаров). */
-async function fileToDataUrl(file) {
-  try {
-    const bmp = await createImageBitmap(file);
-    const maxDim = 1600;
-    const scale = Math.min(1, maxDim / Math.max(bmp.width, bmp.height));
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.round(bmp.width * scale));
-    canvas.height = Math.max(1, Math.round(bmp.height * scale));
-    canvas.getContext('2d').drawImage(bmp, 0, 0, canvas.width, canvas.height);
-    try { bmp.close?.(); } catch { /* ignore */ }
-    return canvas.toDataURL('image/jpeg', 0.82);
-  } catch {
-    return new Promise((resolve, reject) => {
-      const r = new FileReader();
-      r.onload = () => resolve(String(r.result));
-      r.onerror = () => reject(r.error || new Error('read failed'));
-      r.readAsDataURL(file);
-    });
-  }
-}
-
-/** Таблица из ответа → markdown-текст для буфера. */
-function tableToMarkdown(tableEl) {
-  const rows = [...tableEl.querySelectorAll('tr')].map((tr) =>
-    [...tr.querySelectorAll('th, td')].map((c) => c.textContent.trim().replace(/\s*\n\s*/g, ' ').replace(/\|/g, '\\|')));
-  if (!rows.length) return '';
-  const sep = rows[0].map(() => '---');
-  return ['| ' + rows[0].join(' | ') + ' |', '| ' + sep.join(' | ') + ' |', ...rows.slice(1).map((r) => '| ' + r.join(' | ') + ' |')].join('\n');
-}
-
-/** Таблица из ответа → CSV. */
-function tableToCsv(tableEl) {
-  const esc = (s) => {
-    const v = String(s ?? '').trim();
-    const safe = /^[=+\-@\t\r]/.test(v) ? "'" + v : v;
-  return /[",\n]/.test(safe) ? '"' + safe.replace(/"/g, '""') + '"' : safe;
-  };
-  return [...tableEl.querySelectorAll('tr')]
-    .map((tr) => [...tr.querySelectorAll('th, td')].map((c) => esc(c.textContent)).join(','))
-    .join('\n');
-}
-
-async function copyText(text) {
-  try {
-    await navigator.clipboard.writeText(text);
-  } catch {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    try { document.execCommand('copy'); } catch { /* ignore */ }
-    ta.remove();
-  }
-}
-
-function download(filename, text, type) {
-  const blob = new Blob([text], { type: `${type};charset=utf-8` });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1500);
-}
-
-function safeName(s) {
-  return (s || 'chat').replace(/[\\/:*?"<>|\n\r]+/g, ' ').trim().slice(0, 60) || 'chat';
-}
-
-function dateStamp() {
-  const d = new Date();
-  const p = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
-}
-
 /* -------------------------------- тема -------------------------------- */
-
-function hexToRgba(hex, alpha) {
-  const h = String(hex || '').replace('#', '');
-  if (h.length !== 6) return 'rgba(109,139,255,' + alpha + ')';
-  const n = parseInt(h, 16);
-  return 'rgba(' + ((n >> 16) & 255) + ',' + ((n >> 8) & 255) + ',' + (n & 255) + ',' + alpha + ')';
-}
 
 let audioCtx = null;
 function beep(freq = 520, dur = 0.09, type = 'sine') {
@@ -606,7 +394,6 @@ const VIEW_MAX = 120; // верхняя граница числа DOM-узлов
 let viewAnchorId = null;      // id первого сообщения в окне (null — нижнее окно)
 let viewAnchorIdx = 0;        // индекс якоря: запасной вариант, если сообщение удалили
 let viewChatId = null;
-let viewLastId = null;        // id последнего сообщения при прошлом рендере
 let viewPendingAnchor = null; // якорь от openChat/boot (до первого рендера)
 let loadObs = null;
 let windowShifting = false;   // сдвиг окна вверх/вниз уже выполняется
@@ -641,7 +428,6 @@ function viewStartIndex(msgs) {
 function resetViewToBottom(msgs) {
   viewAnchorId = null;
   viewAnchorIdx = msgs ? Math.max(0, msgs.length - VIRTUAL_WINDOW) : 0;
-  viewLastId = msgs?.length ? msgs[msgs.length - 1].id : null;
 }
 
 /** Чистка якорей после удаления/отката сообщений. */
@@ -698,7 +484,6 @@ function ensureMessageRendered(id) {
     // вне окна в любую сторону: окно вокруг цели (цель — ближе к концу сдвига)
     viewAnchorIdx = Math.min(Math.max(0, idx - 40), Math.max(0, msgs.length - VIEW_MAX));
     viewAnchorId = msgs[viewAnchorIdx].id;
-    viewLastId = msgs[msgs.length - 1]?.id || null;
     renderMessages();
   }
 }
@@ -720,7 +505,6 @@ function shiftWindow(newStart) {
 
   viewAnchorIdx = newStart;
   viewAnchorId = msgs[newStart]?.id || null;
-  viewLastId = msgs[msgs.length - 1]?.id || null;
   renderMessages();
 
   const sc = el.scroller;
@@ -895,7 +679,10 @@ function toolEventChip(ev, enter) {
   if (ev.name === 'roll_dice' && (ev.ts || 0) >= BOOT_TS) {
     const now = Date.now();
     const until = dicePlayed.get(ev.id);
-    if (until === undefined) { dicePlayed.set(ev.id, now + 1600); fresh = true; }
+    if (until === undefined) {
+      dicePlayed.set(ev.id, now + 1600); fresh = true;
+      if (dicePlayed.size > 500) dicePlayed.delete(dicePlayed.keys().next().value);
+    }
     else if (now < until) fresh = true;
   }
   const anim = fresh ? ' anim-dice' : '';
@@ -905,17 +692,6 @@ function toolEventChip(ev, enter) {
     + '<span class="ev-label">' + escapeHtml(info.label) + '</span>'
     + (info.detail ? '<span class="ev-detail">' + escapeHtml(String(info.detail)) + '</span>' : '')
     + '</div>';
-}
-
-function toolEventsHtml(events) {
-  return '<div class="tool-events">' + events.map((ev) => {
-    const info = toolEventInfo(ev);
-    return `<div class="tool-ev${info.failed ? ' failed' : ''}${info.pending ? ' pending' : ''}${ev.name === 'roll_dice' ? ' dice' : ''}">
-      <span class="ev-icon">${info.icon}</span>
-      <span class="ev-label">${escapeHtml(info.label)}</span>
-      ${info.detail ? `<span class="ev-detail">${escapeHtml(String(info.detail))}</span>` : ''}
-    </div>`;
-  }).join('') + '</div>';
 }
 
 function msgMenuHtml(m, isLast) {
@@ -982,7 +758,10 @@ function aiBodyHtml(m) {
       const at = Math.max(prev, Math.min(content.length, ev.at));
       if (at > prev) out += renderMarkdown(content.slice(prev, at));
       const enter = !seenEvents.has(ev.id) && (ev.ts || 0) >= BOOT_TS;
-      if (enter) seenEvents.add(ev.id);
+      if (enter) {
+        seenEvents.add(ev.id);
+        if (seenEvents.size > 500) seenEvents.delete(seenEvents.values().next().value);
+      }
       out += toolEventChip(ev, enter);
       prev = at;
     }
@@ -1144,8 +923,7 @@ function renderMessages() {
     viewChatId = chatId;
     viewAnchorId = viewPendingAnchor;
     viewPendingAnchor = null;
-    viewLastId = msgs.length ? msgs[msgs.length - 1].id : null;
-  }
+    }
   msgs.forEach((m) => noteDoneMessage(m));
 
   const start = chat ? viewStartIndex(msgs) : 0;
@@ -1153,7 +931,6 @@ function renderMessages() {
     viewAnchorId = msgs[start]?.id || null;
     viewAnchorIdx = start;
   }
-  viewLastId = msgs.length ? msgs[msgs.length - 1].id : null;
   // Окно ограничено с обеих сторон: якорь у начала истории больше не
   // рендерит весь хвост чата (было: slice от якоря до конца без лимита).
   const end = msgs.length > VIRTUAL_MIN ? Math.min(msgs.length, start + VIEW_MAX) : msgs.length;
@@ -1415,7 +1192,9 @@ function updateChatStats() {
   const pct = sc && sc.scrollHeight > sc.clientHeight
     ? Math.min(100, Math.max(0, Math.round((sc.scrollTop / (sc.scrollHeight - sc.clientHeight)) * 100)))
     : 100;
-  box.textContent = n + ' сообщ · ~' + (approx >= 1000 ? (approx / 1000).toFixed(1) + 'k' : approx) + ' ток · ' + pct + '%';
+  const costStr = formatCost(usage.cost || 0, settings.costCurrency);
+  box.textContent = n + ' сообщ · ~' + (approx >= 1000 ? (approx / 1000).toFixed(1) + 'k' : approx) + ' ток'
+    + (costStr ? ' · ' + costStr : '') + ' · ' + pct + '%';
   box.hidden = false;
 }
 
@@ -1707,6 +1486,12 @@ async function runCompletion(chat, asst) {
   }
 
   const messages = built.messages.slice();
+  // Реальный usage провайдера суммируется по раундам (инструменты = несколько запросов)
+  let roundUsage = null;
+  // Хоть один запрос завершился ответом: за провальные попытки (401/сеть до
+  // первого байта) токены и деньги не начисляем, иначе статистика росла бы
+  // на размер всей истории за каждый неудачный пуск.
+  let anyResolved = false;
   let lastPaint = 0;
   let raf = 0;
   let lastSave = 0;
@@ -1738,7 +1523,7 @@ async function runCompletion(chat, asst) {
           apiKey: settings.apiKey,
           model,
           messages,
-          temperature: /reasoner/i.test(model) ? undefined : settings.temperature,
+          temperature: reasoner ? undefined : settings.temperature,
           maxTokens: Number(settings.maxTokens) || 4096,
           tools,
         },
@@ -1760,6 +1545,15 @@ async function runCompletion(chat, asst) {
         },
         abort.signal
       );
+      anyResolved = true;
+
+      if (res.usage) {
+        roundUsage = roundUsage || { promptTokens: 0, completionTokens: 0, cacheHitTokens: 0, totalTokens: 0 };
+        roundUsage.promptTokens += res.usage.promptTokens || 0;
+        roundUsage.completionTokens += res.usage.completionTokens || 0;
+        roundUsage.cacheHitTokens += res.usage.cacheHitTokens || 0;
+        roundUsage.totalTokens += res.usage.totalTokens || 0;
+      }
 
       if (!tools.length || !res.toolCalls?.length) break;
 
@@ -1863,12 +1657,40 @@ async function runCompletion(chat, asst) {
     abort = null;
     chat.updatedAt = Date.now();
     try {
-      const inTok = estimateTokens([settings.systemPrompt || '', ...messages.map((m) => m.content || '')].join('\n'));
-      const outTok = estimateTokens(asst.content || '') + estimateTokens(asst.reasoning || '');
-      chat.usage = chat.usage || { in: 0, out: 0 };
-      chat.usage.in += inTok;
-      chat.usage.out += outTok;
+      if (anyResolved) {
+        const prices = { priceIn: settings.priceIn, priceOut: settings.priceOut, priceCache: settings.priceCache };
+        const costBefore = totalChatsCost();
+        // Легаси-чат без сохранённой стоимости: один раз бэкфиллим её по
+        // накопленным токенам по текущим ценам, чтобы дальше счёт не терял историю
+        chat.usage = chat.usage || { in: 0, out: 0, cache: 0, cost: 0 };
+        const legacyCost = chat.usage.cost ? 0 : effectiveChatCost(chat);
+        let inTok;
+        let outTok;
+        let cacheTok = 0;
+        if (roundUsage && (roundUsage.promptTokens || roundUsage.completionTokens)) {
+          inTok = roundUsage.promptTokens;
+          outTok = roundUsage.completionTokens;
+          cacheTok = roundUsage.cacheHitTokens;
+        } else if (roundUsage && roundUsage.totalTokens) {
+          inTok = roundUsage.totalTokens;
+          outTok = 0;
+        } else {
+          inTok = estimateTokens([settings.systemPrompt || '', ...messages.map((m) => m.content || '')].join('\n'));
+          outTok = estimateTokens(asst.content || '') + estimateTokens(asst.reasoning || '');
+        }
+        chat.usage.in += inTok;
+        chat.usage.out += outTok;
+        chat.usage.cache = (chat.usage.cache || 0) + cacheTok;
+        const addCost = calcCost({ promptTokens: inTok, completionTokens: outTok, cacheHitTokens: cacheTok }, prices);
+        chat.usage.cost = (chat.usage.cost || 0) + legacyCost + addCost;
+        const limit = Number(settings.costLimit) || 0;
+        if (limit > 0 && costBefore < limit && costBefore + addCost >= limit) {
+          toast(`Бюджет учёта достигнут: потрачено ${formatCost(costBefore + addCost, settings.costCurrency)}. Проверьте цены в настройках или отключите лимит.`, 6000);
+        }
+      }
     } catch { /* ignore */ }
+    updateChatStats();
+    updateUsageLabel();
     if (chats.some((x) => x.id === chat.id)) saveChat(chat);
     {
       const cap = captureScrollPos();
@@ -2070,7 +1892,6 @@ async function deleteChat(id) {
 let deskView = 'grid';
 let deskRaf = 0;
 let asstAbort = null;
-let asstCfgDraft = null;
 
 const elDesk = () => $('#desk');
 const elDeskBody = () => $('#deskBody');
@@ -2264,18 +2085,17 @@ function renderDesk() {
   switch (deskView) {
     case 'notebook': body.innerHTML = cardsToolHtml(desk, 'notebook'); break;
     case 'notes': body.innerHTML = cardsToolHtml(desk, 'notes'); break;
-    case 'lore': body.innerHTML = loreHtml(desk); break;
+    case 'lore': body.innerHTML = loreHtml(desk, settings.ui); break;
     case 'inv': body.innerHTML = invToolHtml(desk, escapeHtml, tagChips, settings.ui); break;
     case 'dice': body.innerHTML = diceHtml(desk); break;
     case 'tables': body.innerHTML = tablesHtml(desk); break;
     case 'combat': body.innerHTML = combatHtml(desk); break;
     case 'character': body.innerHTML = characterHtml(desk); break;
     case 'map': body.innerHTML = mapHtml(desk); break;
-    case 'quests': body.innerHTML = questsHtml(desk); break;
-    case 'world': body.innerHTML = worldHtml(desk); break;
+    case 'quests': body.innerHTML = questsHtml(desk, settings.ui); break;
+    case 'world': body.innerHTML = worldHtml(desk, settings.ui); break;
     case 'cfg': body.innerHTML = deskCfgHtml(desk); break;
-    case 'journal': body.innerHTML = journalHtml(desk); break;
-    case 'assistant': body.innerHTML = assistantHtml(desk); break;
+    case 'assistant': body.innerHTML = assistantHtml(desk, settings); break;
     default: body.innerHTML = gridHtml(desk);
   }
   body.classList.toggle('immersion', !!(settings.conceal && desk.mode === 'immersion'));
@@ -2423,88 +2243,6 @@ function gridHtml(desk) {
     + '</div>';
 }
 
-function clampCardText(text) {
-  const s = String(text || '');
-  if (s.length <= 260) return '<div class="card-text">' + escapeHtml(s) + '</div>';
-  return '<div class="card-text clamp">' + escapeHtml(s) + '</div>'
-    + '<button class="mini-btn" data-expand>Показать полностью</button>';
-}
-
-function cardsToolHtml(desk, kind) {
-  const items = desk[kind] || [];
-  const isNote = kind === 'notes';
-
-  const list = items.length
-    ? `<div class="list">${items.map((it) => `
-      <div class="card">
-        <div class="card-main">
-          <div class="card-title">${it.pinned ? '<span class="pin">📌</span>' : ''}${escapeHtml(it.title || 'Без названия')}</div>
-          ${clampCardText(it.text)}
-        </div>
-        <div class="card-actions">
-          <button class="icon-btn small" data-a="pin" data-kind="${kind}" data-id="${it.id}" aria-label="Закрепить">${ico('pin')}</button>
-          <button class="icon-btn small" data-a="edit" data-kind="${kind}" data-id="${it.id}" aria-label="Изменить">${ico('edit')}</button>
-          <button class="icon-btn small" data-a="del" data-kind="${kind}" data-id="${it.id}" aria-label="Удалить">${ico('trash')}</button>
-        </div>
-      </div>`).join('')}</div>`
-    : emptyArt(isNote ? 'lore' : 'lore');
-
-  return `<div class="tool">
-    <p class="tool-hint">${isNote
-      ? 'Записки уходят в контекст модели: пожелания к стилю, сюжетные планы, «не убивай этого персонажа».'
-      : 'Личный блокнот. Не отправляется ни модели, ни помощнику — только вам.'}</p>
-    ${isNote ? `<p class="tool-hint">Права модели: <span class="seg"><button data-a="perm" data-area="notes" data-v="manual" aria-pressed="${desk.perms.notes === 'manual'}">вручную</button><button data-a="perm" data-area="notes" data-v="ask" aria-pressed="${desk.perms.notes === 'ask'}">спрашивать</button><button data-a="perm" data-area="notes" data-v="auto" aria-pressed="${desk.perms.notes === 'auto'}">свободно</button></span></p>` : ''}
-    <div class="tool-bar"><button class="btn primary" data-a="new" data-kind="${kind}" style="flex:0 0 auto;min-width:150px">＋ Добавить</button></div>
-    ${list}
-  </div>`;
-}
-
-/* -------------------------------- лорбук -------------------------------- */
-
-function loreHtml(desk) {
-  const lore = desk.lore;
-  const entries = lore.entries;
-
-  const list = entries.length
-    ? `<div class="list">${entries.map((e) => {
-      const meta = [e.category, e.tags, e.hidden ? 'скрыто из контекста' : ''].filter(Boolean).join(' · ');
-      return `<div class="card">
-        <div class="card-main">
-          <div class="card-title">${e.pinned ? '<span class="pin">📌</span>' : ''}${escapeHtml(e.name || 'Без названия')}</div>
-          ${clampCardText(e.text)}
-          ${meta ? `<div class="card-meta">${escapeHtml(meta)}</div>` : ''}
-        </div>
-        <div class="card-actions">
-          <button class="icon-btn small" data-a="pin" data-kind="lore" data-id="${e.id}" aria-label="Закрепить">${ico('pin')}</button>
-          <button class="icon-btn small" data-a="edit" data-kind="lore" data-id="${e.id}" aria-label="Изменить">${ico('edit')}</button>
-          <button class="icon-btn small" data-a="del" data-kind="lore" data-id="${e.id}" aria-label="Удалить">${ico('trash')}</button>
-        </div>
-      </div>`;
-    }).join('')}</div>`
-    : emptyArt('lore') + '<div class="empty">Пусто. Добавьте персонажей, места, правила мира — модель будет держать канон.</div>';
-
-  return `<div class="tool">
-    <div class="tool-bar">
-      <div class="seg" role="group" aria-label="Режим записей">
-        <button data-a="loremode" data-v="simple" aria-pressed="${lore.mode !== 'advanced'}">Простой</button>
-        <button data-a="loremode" data-v="advanced" aria-pressed="${lore.mode === 'advanced'}">Подробный</button>
-      </div>
-      <div class="spacer-v"></div>
-      ${settings.ui?.continuity === false ? '' : '<button class="mini-btn" data-a="continuity">Проверить континуитет</button>'}
-      <button class="btn primary" data-a="new" data-kind="lore" style="flex:0 0 auto;min-width:120px">＋ Запись</button>
-    </div>
-    <p class="tool-hint">Права модели:
-      <span class="seg" style="margin-left:4px">
-        <button data-a="perm" data-area="lore" data-v="manual" aria-pressed="${desk.perms.lore === 'manual'}">вручную</button>
-        <button data-a="perm" data-area="lore" data-v="ask" aria-pressed="${desk.perms.lore === 'ask'}">спрашивать</button>
-        <button data-a="perm" data-area="lore" data-v="auto" aria-pressed="${desk.perms.lore === 'auto'}">свободно</button>
-      </span>
-    </p>
-    ${list}
-    <button class="mini-btn" data-a="journal">Журнал правок (${desk.journal.length})</button>
-  </div>`;
-}
-
 /* ------------------------------- инвентарь ------------------------------- */
 
 /* --------------------------------- кубики --------------------------------- */
@@ -2550,123 +2288,7 @@ function maybeCrit(desk, res) {
   if (navigator.vibrate && navigator.userActivation?.isActive) navigator.vibrate([20, 30, 20]);
 }
 
-function diceHtml(desk) {
-  const r = desk.rng;
-  const last = r.last;
-
-  const log = r.log.length
-    ? `<div class="list">${r.log.slice(0, 12).map((l) => `<div class="log-row"><span>${new Date(l.ts).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })}</span><b>${escapeHtml(l.detail)}</b></div>`).join('')}</div>`
-    : '<div class="empty">Журнал пуст.</div>';
-
-  return `<div class="tool">
-    <h3 class="tool-title">Кубики</h3>
-    <div class="dice-result">${last ? escapeHtml(String(last.total)) : '—'}</div>
-    <div class="dice-detail">${last ? escapeHtml(last.detail) : 'нажмите «Бросить»'}</div>
-    ${(() => { const c = r.crit || { value: 20, sides: 20, style: 'flash' }; return `<div class="dice-row" style="align-items:flex-end">
-      <label>Эффект на<input id="critValue" type="number" value="${c.value}"></label>
-      <label>из d<input id="critSides" type="number" value="${c.sides}"></label>
-      <label>Стиль
-        <select id="critStyle">
-          <option value="flash"${c.style === 'flash' ? ' selected' : ''}>вспышка</option>
-          <option value="pulse"${c.style === 'pulse' ? ' selected' : ''}>пульс</option>
-          <option value="shake"${c.style === 'shake' ? ' selected' : ''}>тряска</option>
-        </select>
-      </label>
-    </div>`; })()}
-    <div class="tool-bar">
-      <input id="diceNotation" type="text" value="${escapeHtml(last?.notation || '1d20')}" placeholder="2d6+3" style="flex:1;min-width:110px">
-      <button class="btn primary" data-a="rolldice" style="flex:0 0 auto;min-width:110px">Бросить</button>
-    </div>
-    <div class="presets">
-      ${['d4', 'd6', 'd8', 'd10', 'd12', 'd20', 'd100', '2d6'].map((x) => `<button data-a="quickdice" data-v="${x}">${x}</button>`).join('')}
-    </div>
-    <div class="sep"></div>
-    <h3 class="tool-title">Генератор чисел</h3>
-    <div class="dice-row">
-      <label>Мин<input id="rngMin" type="number" value="${Number(r.min) || 0}"></label>
-      <label>Макс<input id="rngMax" type="number" value="${Number(r.max) || 0}"></label>
-      <label>Шаг<input id="rngStep" type="number" min="1" value="${Number(r.step) || 1}"></label>
-    </div>
-    <div class="dice-row">
-      <label>Сколько<input id="rngCount" type="number" min="1" max="20" value="${Number(r.count) || 1}"></label>
-      <label>Модиф.<input id="rngMod" type="number" value="${Number(r.modifier) || 0}"></label>
-      <label>Режим
-        <select id="rngAdv">
-          <option value="none"${r.advantage === 'none' ? ' selected' : ''}>обычный</option>
-          <option value="high"${r.advantage === 'high' ? ' selected' : ''}>преимущество</option>
-          <option value="low"${r.advantage === 'low' ? ' selected' : ''}>помеха</option>
-        </select>
-      </label>
-    </div>
-    <button class="btn" data-a="rollnumber">Сгенерировать</button>
-    <div class="sep"></div>
-    <h3 class="tool-title">Случайный выбор</h3>
-    <textarea id="pickList" placeholder="По одному варианту в строке">${escapeHtml(r.pickList || '')}</textarea>
-    <button class="btn" data-a="pickrandom">Выбрать</button>
-    <div class="sep"></div>
-    <div class="tool-bar"><h3 class="tool-title" style="margin:0">Журнал</h3><div class="spacer-v"></div><button class="mini-btn" data-a="clearlog">Очистить</button></div>
-    ${log}
-  </div>`;
-}
-
 /* ------------------------------- помощник ------------------------------- */
-
-function assistantThreadHtml(desk) {
-  const as = desk.assistant;
-  if (!as.messages.length) {
-    return '<div class="empty">Помощник пока молчит. Спросите что-нибудь о сцене, персонажах или попросите варианты развития.</div>';
-  }
-  return `<div class="asst-thread">${as.messages.map((m) => {
-    if (m.role === 'user') {
-      return `<div class="asst-msg user">${renderUserMarkup(m.content)}</div>`;
-    }
-    const body = m.error
-      ? `<div class="err-card"><b>Ошибка</b>${escapeHtml(m.error)}</div>`
-      : m.pending && !m.content
-        ? '<div class="typing"><i></i><i></i><i></i></div>'
-        : renderMarkdown(m.content);
-    return `<div class="asst-msg ai${m.pending ? ' pending' : ''}" data-mid="${m.id}">${body}</div>`;
-  }).join('')}</div>`;
-}
-
-function assistantHtml(desk) {
-  const as = desk.assistant;
-  const on = assistantEnabled(desk, settings);
-
-  const header = `<div class="tool-bar">
-    <span class="hint">${on ? `Модель: ${escapeHtml(as.model || settings.model)}` : 'Не настроен'}</span>
-    <div class="spacer-v"></div>
-    <button class="mini-btn" data-a="asstcfg">Настройки</button>
-    ${as.messages.length ? '<button class="mini-btn" data-a="asstclear">Очистить</button>' : ''}
-  </div>`;
-
-  if (!on) {
-    return `<div class="tool">${header}
-      <div class="card"><div class="card-main">
-        <div class="card-title">Нужен отдельный ключ</div>
-        <div class="card-text">Помощник — вторая модель со своим промптом. Он видит материалы стола (кроме блокнота) и, по желанию, последние сообщения чата. Основная модель его ответов не видит.</div>
-      </div></div>
-      <button class="btn primary" data-a="asstcfg">Настроить помощника</button>
-    </div>`;
-  }
-
-  const custom = Array.isArray(as.customActions) ? as.customActions : [];
-  const chips = [...QUICK_ACTIONS, ...custom].map((q) => (
-    `<button data-a="qa" data-q="${escapeHtml(q.prompt)}">${escapeHtml(q.label)}</button>`
-  )).join('');
-
-  return `<div class="tool">
-    ${header}
-    ${assistantThreadHtml(desk)}
-    <div class="quick-row">${chips}<button data-a="qaadd">＋ своё</button></div>
-    <div class="asst-composer">
-      <textarea id="asstInput" rows="1" placeholder="Спросите помощника…"></textarea>
-      <button class="send-btn" data-a="asstsend" aria-label="Отправить">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
-      </button>
-    </div>
-  </div>`;
-}
 
 /* -------------------------------- редактор -------------------------------- */
 
@@ -2791,7 +2413,7 @@ function openEntryEditor(kind, id) {
         ...(desk.inventory.weight.enabled ? [{ key: 'weight', label: 'Вес за штуку, кг', type: 'number', step: '0.1', value: item?.weight ?? 0 }] : []),
         ...(false ? [{ key: 'slot', label: 'Слот', type: 'select', options: ['', ...(desk.inventory.slots || []).map((s) => s.name)], value: (desk.inventory.slots || []).find((s) => s.id === item?.slot)?.name || '' }] : []),
         ...(desk.synergy?.charInventory ? [{ key: 'owner', label: 'Чей предмет', type: 'select', options: ['', ...(desk.characters || []).map((c) => c.name)], value: (desk.characters || []).find((c) => c.id === item?.owner)?.name || '' }] : []),
-        { key: 'tags', label: 'Теги через запятую (можно «тег:#ffcc00»)', type: 'text', value: (item?.tags || []).map((t) => (typeof t === 'string' ? t : (t.color ? t.name + ':' + t.color : t.name))).join(', ') },
+        { key: 'tags', label: 'Теги через запятую (можно «тег:#ffcc00»)', type: 'text', value: tagText(item) },
       ]
       : [
         { key: 'title', label: 'Заголовок', value: item?.title || '' },
@@ -3854,34 +3476,6 @@ function mapHtml(desk) {
   </div>`;
 }
 
-function tablesHtml(desk) {
-  const tables = desk.tables || [];
-  if (!tables.length) {
-    return '<div class="tool">'
-      + emptyArt('dice')
-      + '<div class="empty">Таблиц пока нет. Создайте первую: погода, случайные встречи, повороты сюжета — модель будет бросать по ним кубик сама.</div>'
-      + '<button class="btn primary" data-a="tablenew">＋ таблица</button></div>';
-  }
-  const cards = tables.map((t) => `
-    <div class="card">
-      <div class="card-main">
-        <div class="card-title">📋 ${escapeHtml(t.name)} <span class="card-meta">${escapeHtml(t.notation || '1d100')} · ${(t.rows || []).length} строк</span></div>
-        <div class="card-text">${(t.rows || []).slice(0, 6).map((r) => escapeHtml(r.from + (r.from !== r.to ? '–' + r.to : '') + ': ' + r.text)).join('<br>')}${(t.rows || []).length > 6 ? '<br>…' : ''}</div>
-      </div>
-      <div class="card-actions">
-        <button class="mini-btn" data-a="tableroll" data-id="${t.id}">🎲 бросить</button>
-        <button class="icon-btn small" data-a="tableedit" data-id="${t.id}" aria-label="Изменить">✎</button>
-        <button class="icon-btn small" data-a="tabledel" data-id="${t.id}" aria-label="Удалить">🗑</button>
-      </div>
-    </div>`).join('');
-  return `<div class="tool">
-    <div class="tool-bar"><h3 class="tool-title" style="margin:0">Таблицы случайных событий</h3><div class="spacer-v"></div>
-      <button class="mini-btn" data-a="tablenew">＋ таблица</button></div>
-    <div class="list">${cards}</div>
-    <p class="tool-hint">Модель бросает по таблицам сама (инструмент roll_table), результат попадает в журнал кубиков. Отключается в «Настройки стола».</p>
-  </div>`;
-}
-
 function openTableEditor(id) {
   const chat = currentChat();
   const desk = deskOf(chat);
@@ -3976,84 +3570,6 @@ function openLinkEditor() {
   });
 }
 
-function questCard(q) {
-  return `<div class="q-card prio-${q.priority || 'normal'}${q.done ? ' done' : ''} swipe-card" data-swipe="quest:${q.id}" data-swipe-left="del" data-swipe-right="toggle">
-    <button class="q-check" data-a="qtoggle" data-id="${q.id}" aria-label="Переключить">${q.done ? '✓' : ''}</button>
-    <div class="q-body">
-      <div class="q-title">${escapeHtml(q.title)}</div>
-      ${q.text ? `<div class="q-text">${escapeHtml(q.text)}</div>` : ''}
-      ${q.due ? `<div class="q-due">⏳ ${escapeHtml(q.due)}</div>` : ''}
-      <div class="q-actions">
-        <button class="mini-btn" data-a="qedit" data-id="${q.id}">Изменить</button>
-        <button class="mini-btn" data-a="qdel" data-id="${q.id}">Удалить</button>
-      </div>
-    </div>
-  </div>`;
-}
-
-function questsHtml(desk) {
-  const active = desk.quests.filter((q) => !q.done);
-  const done = desk.quests.filter((q) => q.done);
-  const kanban = settings.ui?.kanban !== false;
-
-  const body = !desk.quests.length
-    ? '<div class="empty">Квестов нет. Добавьте цель — модель будет держать её в голове и предлагать шаги.</div>'
-    : kanban
-      ? `<div class="q-board">
-          <section class="q-col">
-            <h4 class="q-col-title">Активные <span class="q-count">${active.length}</span></h4>
-            ${active.length ? active.map(questCard).join('') : '<div class="q-empty">Пусто — можно выдохнуть.</div>'}
-          </section>
-          <section class="q-col">
-            <h4 class="q-col-title">Выполненные <span class="q-count">${done.length}</span></h4>
-            ${done.length ? done.map(questCard).join('') : '<div class="q-empty">Пока ничего.</div>'}
-          </section>
-        </div>`
-      : `<div class="list">${desk.quests.map((q) => `
-        <div class="card"><div class="card-main">
-          <div class="card-title">${q.done ? '✅' : '⬜'} ${escapeHtml(q.title)}</div>
-          ${q.text ? `<div class="card-text">${escapeHtml(q.text)}</div>` : ''}
-          ${q.due ? `<div class="card-meta">срок: ${escapeHtml(q.due)}</div>` : ''}
-        </div><div class="card-actions">
-          <button class="mini-btn" data-a="qtoggle" data-id="${q.id}">${q.done ? 'Вернуть' : 'Готово'}</button>
-          <button class="icon-btn small" data-a="qedit" data-id="${q.id}">✎</button>
-          <button class="icon-btn small" data-a="qdel" data-id="${q.id}">🗑</button>
-        </div></div>`).join('')}</div>`;
-
-  return `<div class="tool">
-    <div class="tool-bar">
-      <button class="btn primary" data-a="qnew" style="flex:0 0 auto;min-width:150px">＋ квест</button>
-      <div class="spacer-v"></div>
-      <span class="tool-hint">Активных: ${active.length}</span>
-    </div>
-    ${body}
-    <p class="tool-hint">Права модели: <span class="seg"><button data-a="perm" data-area="quests" data-v="manual" aria-pressed="${desk.perms.quests === 'manual'}">вручную</button><button data-a="perm" data-area="quests" data-v="ask" aria-pressed="${desk.perms.quests === 'ask'}">спрашивать</button><button data-a="perm" data-area="quests" data-v="auto" aria-pressed="${desk.perms.quests === 'auto'}">свободно</button></span></p>
-    <p class="tool-hint">Квесты уходят в контекст: модель знает цели и не забывает про них.</p>
-  </div>`;
-}
-
-function worldHtml(desk) {
-  const w = desk.world;
-  return `<div class="tool">
-    <label class="check">
-      <input type="checkbox" data-a="worldtoggle"${w.enabled ? ' checked' : ''}>
-      <span>Передавать время и погоду модели</span>
-    </label>
-    ${settings.ui?.timeline === false ? '' : `<div class="world-timeline" role="group" aria-label="Время суток">
-      ${['утро', 'день', 'вечер', 'ночь'].map((p) => `<button class="phase${(desk.world.time || '').toLowerCase().includes(p) ? ' on' : ''}" data-a="worldtime" data-v="${p}">${p}</button>`).join('')}
-    </div>`}
-    ${desk.world.weather ? `<p class="tool-hint">Погода: ${escapeHtml(desk.world.weather)}</p>` : ''}
-    <section class="field"><label>Дата в мире</label>
-      <input id="worldDate" type="text" value="${escapeHtml(w.date)}" placeholder="12 число Месяца Пепла"></section>
-    <section class="field"><label>Время суток</label>
-      <input id="worldTime" type="text" value="${escapeHtml(w.time)}" placeholder="вечер"></section>
-    <section class="field"><label>Погода</label>
-      <input id="worldWeather" type="text" value="${escapeHtml(w.weather)}" placeholder="холодный дождь"></section>
-    <p class="tool-hint">Права модели: <span class="seg"><button data-a="perm" data-area="world" data-v="manual" aria-pressed="${desk.perms.world === 'manual'}">вручную</button><button data-a="perm" data-area="world" data-v="ask" aria-pressed="${desk.perms.world === 'ask'}">спрашивать</button><button data-a="perm" data-area="world" data-v="auto" aria-pressed="${desk.perms.world === 'auto'}">свободно</button></span></p>
-    <p class="tool-hint">Модель получит блок «[МИР] Сейчас: …» и будет учитывать его в описаниях.</p>
-  </div>`;
-}
-
 /* ---------------------------- настройки стола ---------------------------- */
 
 const TOOL_LABELS = [
@@ -4080,48 +3596,6 @@ function setNarrator(on) {
   const all = Object.fromEntries(TOOL_LABELS.map(([id]) => [id, !on || id === 'notebook' || id === 'notes' || id === 'lore' || id === 'assistant']));
   settings.tools = all;
   saveSettings(settings);
-}
-
-function combatHtml(desk) {
-  const c = desk.combat;
-  const list = (c.list || []).slice().sort((a, b) => (b.init || 0) - (a.init || 0));
-  const rows = list.length
-    ? '<div class="list">' + list.map((p, i) => {
-      const cur = c.active && (c.list[c.turn] || {}).id === p.id;
-      const pct = Math.max(0, Math.min(100, Math.round((p.hp / Math.max(1, p.maxHp)) * 100)));
-      return '<div class="card combat-row' + (cur ? ' current' : '') + '">'
-        + '<div class="card-main"><div class="card-title">' + (cur ? '▶ ' : '') + escapeHtml(p.name) + '</div>'
-        + '<div class="hp-bar"><i style="width:' + pct + '%"></i></div>'
-        + '<div class="card-meta">HP ' + p.hp + '/' + p.maxHp + ' · инициатива ' + p.init + (p.status ? ' · ' + escapeHtml(p.status) : '') + '</div></div>'
-        + '<div class="card-actions">'
-        + '<button class="mini-btn" data-a="combatdamage" data-id="' + p.id + '">HP</button>'
-        + '<button class="icon-btn small" data-a="combatdel" data-id="' + p.id + '">🗑</button>'
-        + '</div></div>';
-    }).join('') + '</div>'
-    : '<div class="empty">Добавьте участников боя.</div>';
-
-  return '<div class="tool">'
-    + '<div class="tool-bar">'
-    + '<button class="btn primary" data-a="combatadd">＋ участник</button>'
-    + '<button class="mini-btn" data-a="combatroll">🎲 инициатива</button>'
-    + '<button class="mini-btn" data-a="combatnext">Следующий ход</button>'
-    + '<button class="mini-btn" data-a="combatend">' + (c.active ? 'Завершить' : 'Начать бой') + '</button>'
-    + '</div>'
-    + '<p class="tool-hint">' + (c.active ? 'Раунд ' + c.round + ' · ход: ' + escapeHtml((c.list[c.turn] || {}).name || '—') : 'Бой не начат') + '</p>'
-    + rows + '</div>';
-}
-
-function journalHtml(desk) {
-  const list = (desk.journal || []).length
-    ? '<div class="list">' + desk.journal.map((j) => `<div class="card"><div class="card-main">
-        <div class="card-title">${escapeHtml(j.area)} · ${escapeHtml(j.summary || '')}</div>
-        <div class="card-meta">${new Date(j.ts).toLocaleTimeString('ru-RU')}${j.undone ? ' · отменено' : ''}</div>
-      </div><div class="card-actions">
-        ${j.undone ? '' : '<button class="mini-btn" data-a="undoentry" data-id="' + j.id + '">Отменить</button>'}
-      </div></div>`).join('') + '</div>'
-    : '<div class="empty">Пока пусто: здесь появятся все правки стола с возможностью отмены.</div>';
-
-  return '<div class="tool"><div class="tool-bar"><h3 class="tool-title" style="margin:0">Журнал правок</h3></div>' + list + '</div>';
 }
 
 function deskCfgHtml(desk) {
@@ -4710,7 +4184,6 @@ let deskAction = async (e) => {
     case 'clearlog': desk.rng.log = []; desk.rng.last = null; save(); break;
 
     case 'journal': openJournal(); break;
-    case 'undo': undoJournalEntry(btn.dataset.id); break;
 
     case 'asstcfg': openAssistantConfig(); break;
     case 'asstclear': {
@@ -4837,14 +4310,29 @@ function applyLocationTint() {
   document.documentElement.classList.toggle('has-loc', !!color);
 }
 
+/** Эффективная стоимость чата: сохранённая, а для легаси без поля cost — по токенам и кэшу по текущим ценам. */
+function effectiveChatCost(c) {
+  const u = c?.usage;
+  if (!u) return 0;
+  if (u.cost > 0) return u.cost;
+  return calcCost(
+    { promptTokens: u.in || 0, completionTokens: u.out || 0, cacheHitTokens: u.cache || 0 },
+    { priceIn: settings.priceIn, priceOut: settings.priceOut, priceCache: settings.priceCache }
+  );
+}
+
+function totalChatsCost() {
+  return chats.reduce((s, c) => s + effectiveChatCost(c), 0);
+}
+
 function updateUsageLabel() {
   const el = $('.drawer-ver');
   if (!el) return;
   const sum = chats.reduce((a, c) => ({ i: a.i + (c.usage?.in || 0), o: a.o + (c.usage?.out || 0) }), { i: 0, o: 0 });
   const total = sum.i + sum.o;
-  const cost = (sum.i * 0.27 + sum.o * 1.10) / 1e6;
+  const costStr = formatCost(totalChatsCost(), settings.costCurrency);
   el.textContent = total
-    ? 'Deep Chat v' + APP_VERSION + ' · ~' + total.toLocaleString('ru-RU') + ' ток · ~$' + cost.toFixed(4)
+    ? 'Deep Chat v' + APP_VERSION + ' · ~' + total.toLocaleString('ru-RU') + ' ток' + (costStr ? ' · ~' + costStr : '')
     : 'Deep Chat v' + APP_VERSION + ' · неофициальный клиент';
 }
 
@@ -4954,17 +4442,8 @@ function stripMarkdown(src) {
 }
 
 async function copyToClipboard(text) {
-  try {
-    await navigator.clipboard.writeText(text);
-    toast('Скопировано');
-  } catch {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    document.body.appendChild(ta);
-    ta.select();
-    try { document.execCommand('copy'); toast('Скопировано'); } catch { toast('Не удалось скопировать'); }
-    ta.remove();
-  }
+  if (await copyText(text)) toast('Скопировано');
+  else toast('Не удалось скопировать');
 }
 
 function openMessageMenu(id) {
@@ -5204,10 +4683,6 @@ function openTextColor(id) {
 const drawerPanel = () => $('.drawer-panel', el.drawer);
 const drawerBackdrop = () => $('.drawer-backdrop', el.drawer);
 
-function panelWidth() {
-  return Math.min(window.innerWidth * 0.86, 330);
-}
-
 let drawerHideTimer = null;
 let drawerSettleTimer = null;
 
@@ -5215,6 +4690,7 @@ function openDrawer() {
   clearTimeout(drawerHideTimer);
   el.drawer.hidden = false;
   renderChatList();
+  updateUsageLabel();
   refreshBackupNote();
   el.drawer.classList.remove('dragging');
   requestAnimationFrame(() => el.drawer.classList.add('open'));
@@ -5228,14 +4704,6 @@ function closeDrawer() {
   drawerHideTimer = setTimeout(() => {
     if (!el.drawer.classList.contains('open')) el.drawer.hidden = true;
   }, 260);
-}
-
-/** Двигает панель «за пальцем»: p = 0 закрыто, 1 открыто */
-function applyDrag(p) {
-  const clamped = Math.max(0, Math.min(1, p));
-  drawerPanel().style.transform = `translateX(${(-100 + clamped * 100).toFixed(2)}%)`;
-  drawerBackdrop().style.opacity = String((clamped * 0.55).toFixed(3));
-  return clamped;
 }
 
 function beginDrag() {
@@ -5296,6 +4764,11 @@ function fillSettingsForm() {
   $('#skTemp').value = String(settings.temperature ?? 0.75);
   $('#tempVal').textContent = String(settings.temperature ?? 0.75);
   $('#skMax').value = String(settings.maxTokens ?? 4096);
+  if ($('#skPriceIn')) $('#skPriceIn').value = settings.priceIn ? String(settings.priceIn) : '';
+  if ($('#skPriceOut')) $('#skPriceOut').value = settings.priceOut ? String(settings.priceOut) : '';
+  if ($('#skPriceCache')) $('#skPriceCache').value = settings.priceCache ? String(settings.priceCache) : '';
+  if ($('#skCostCurrency')) $('#skCostCurrency').value = settings.costCurrency || '$';
+  if ($('#skCostLimit')) $('#skCostLimit').value = settings.costLimit ? String(settings.costLimit) : '';
   $('#skSys').value = settings.systemPrompt || '';
   $('#skAutoTrim').checked = settings.autoTrim !== false;
   if ($('#skAutoSummary')) $('#skAutoSummary').checked = settings.autoSummary === true;
@@ -5872,22 +5345,23 @@ function applyDeskDrag(p) {
   return clamped;
 }
 
+let deskSettleTimer = null;
 function settleDesk(open) {
   const d = elDesk();
   d.classList.remove('dragging');
   if (open) {
     d.style.transform = 'translateX(0)';
-    clearTimeout(drawerSettleTimer);
-    drawerSettleTimer = setTimeout(() => {
+    clearTimeout(deskSettleTimer);
+    deskSettleTimer = setTimeout(() => {
       d.classList.add('open');
       d.style.removeProperty('transform');
     }, 280);
   } else {
     d.style.transform = 'translateX(100%)';
-    clearTimeout(drawerSettleTimer);
-    drawerSettleTimer = setTimeout(() => {
+    clearTimeout(deskSettleTimer);
+    deskSettleTimer = setTimeout(() => {
       d.classList.remove('open');
-      d.style.removeProperty('transform');
+      d.style.transform = '';
       d.hidden = true;
     }, 280);
   }
@@ -6095,6 +5569,8 @@ function bindSettings() {
     saveSettings(settings);
     updateModelPill();
     updateSendState();
+    updateUsageLabel();
+    updateChatStats();
   };
 
   $('#skKey').addEventListener('input', (e) => save({ apiKey: e.target.value.trim() }));
@@ -6107,6 +5583,12 @@ function bindSettings() {
   });
   $('#skMax').addEventListener('input', (e) => save({ maxTokens: clamp(Number(e.target.value) || 4096, 64, 65536) }));
   $('#skMax').addEventListener('change', (e) => { const v = clamp(Number(e.target.value) || 4096, 64, 65536); e.target.value = String(v); save({ maxTokens: v }); });
+  const priceVal = (v) => { const n = Number(String(v).replace(',', '.')); return Number.isFinite(n) && n > 0 ? Math.min(n, 1e7) : 0; };
+  $('#skPriceIn')?.addEventListener('input', (e) => save({ priceIn: priceVal(e.target.value) }));
+  $('#skPriceOut')?.addEventListener('input', (e) => save({ priceOut: priceVal(e.target.value) }));
+  $('#skPriceCache')?.addEventListener('input', (e) => save({ priceCache: priceVal(e.target.value) }));
+  $('#skCostCurrency')?.addEventListener('input', (e) => save({ costCurrency: e.target.value.trim().slice(0, 5) || '$' }));
+  $('#skCostLimit')?.addEventListener('input', (e) => save({ costLimit: priceVal(e.target.value) }));
   $('#skMaxCtx').addEventListener('input', (e) => save({ maxContext: clamp(Number(e.target.value) || 64000, 4000, 1000000) }));
   $('#skMaxCtx').addEventListener('change', (e) => { const v = clamp(Number(e.target.value) || 64000, 4000, 1000000); e.target.value = String(v); save({ maxContext: v }); });
   $('#skAutoTrim').addEventListener('change', (e) => save({ autoTrim: e.target.checked }));
@@ -6235,6 +5717,10 @@ function bindSettings() {
       }
       if (clean.maxContext !== undefined) clean.maxContext = clamp(Number(clean.maxContext) || 64000, 4000, 1000000);
       if (clean.maxTokens !== undefined) clean.maxTokens = clamp(Number(clean.maxTokens) || 4096, 64, 65536);
+      for (const pk of ['priceIn', 'priceOut', 'priceCache', 'costLimit']) {
+        if (clean[pk] !== undefined) clean[pk] = Number.isFinite(Number(clean[pk])) && Number(clean[pk]) > 0 ? Math.min(Number(clean[pk]), 1e7) : 0;
+      }
+      if (clean.costCurrency !== undefined) clean.costCurrency = String(clean.costCurrency).trim().slice(0, 5) || '$';
       if (clean.ui && 'bgAnim' in clean.ui) clean.ui.bgAnim = !(clean.ui.bgAnim === false || clean.ui.bgAnim === 'false');
       settings = { ...settings, ...clean, ui: { ...settings.ui, ...(clean.ui || {}) } };
       saveSettings(settings);
@@ -6713,8 +6199,6 @@ function bindEvents() {
         };
         saveChat(chat);
       }
-    } else if (t.dataset && t.dataset.journalOpen) {
-      openDesk('journal');
     } else if (t.id === 'worldDate' || t.id === 'worldTime' || t.id === 'worldWeather') {
       const chat = currentChat();
       const desk = deskOf(chat);
@@ -7421,7 +6905,24 @@ async function boot() {
   bindEvents();
   bindPWA();
   const params = new URLSearchParams(location.search);
-  if (params.has('new')) {
+  const shared = parseShareParams(params);
+  if (!shared && ['text', 'title', 'url'].some((k) => params.has(k))) {
+    // пустой/битый шаринг: параметры всё равно вычищаем из адреса и истории,
+    // остальные параметры (new/desk/open) при этом сохраняем
+    for (const k of ['text', 'title', 'url']) params.delete(k);
+    const qs = params.toString();
+    history.replaceState(null, '', location.pathname + (qs ? '?' + qs : ''));
+  }
+  if (shared) {
+    // поделились текстом из другого приложения: новый чат + текст в черновик.
+    // URL чистим сразу — в нём может быть сам текст, ему не место в истории браузера
+    const c = createChat();
+    c.draft = shared.text;
+    persist(c);
+    el.input.value = shared.text; // renderAll черновик в поле не подставляет — это делает openChat
+    history.replaceState(null, '', location.pathname);
+    setTimeout(() => toast('Поделённый текст — в черновике нового чата'), 300);
+  } else if (params.has('new')) {
     createChat();
     history.replaceState(null, '', location.pathname);
   } else if (params.get('desk') === '1') {

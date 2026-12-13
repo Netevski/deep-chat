@@ -139,8 +139,8 @@ export function askSignature(ask, live) {
     intro: ask.intro || '',
     live: !!live,
     skipped: !!ask.skipped,
-    answers: (ask.answers || []).map((a) => [a.q, a.a, a.picks || a.selected || null]),
-    questions: (ask.questions || []).map((q) => [q.question, q.options, q.multiple, q.maxSelections ?? null, q.free]),
+    answers: (Array.isArray(ask.answers) ? ask.answers : []).map((a) => [a?.q, a?.a, a?.picks || a?.selected || null]),
+    questions: (Array.isArray(ask.questions) ? ask.questions : []).map((q) => [q?.question, q?.options, q?.multiple, q?.maxSelections ?? null, q?.free]),
   });
 }
 
@@ -153,13 +153,22 @@ export function askSignature(ask, live) {
 const CHECK_SVG = '<svg class="ask-check" viewBox="0 0 12 10" fill="none" aria-hidden="true"><path d="M1 5.2 4.2 8.2 11 1.6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const SEND_ARROW = '<svg class="ask-send-arrow" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12h13M13 6l6 6-6 6" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
+/** Локальный экранировщик по умолчанию: identity-фолбэк пропускал сырой текст в HTML. */
+function defaultEsc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
 export function askCardHtml(ask, esc, { live = false } = {}) {
   if (!ask || !Array.isArray(ask.questions) || !ask.questions.length) return '';
-  const e = typeof esc === 'function' ? esc : (s) => String(s ?? '');
-  const answered = Array.isArray(ask.answers) && ask.answers.length > 0;
+  const e = typeof esc === 'function' ? esc : defaultEsc;
+  // импортированная карточка могла быть битым JSON: рендер не должен падать на options-строке
+  const questions = ask.questions.filter((q) => q && typeof q === 'object');
+  if (!questions.length) return '';
+  const answers = (Array.isArray(ask.answers) ? ask.answers : []).filter((a) => a && typeof a === 'object');
+  const answered = answers.length > 0;
   const skipped = ask.skipped === true;
   const open = live && !answered && !skipped;
-  const total = ask.questions.length;
+  const total = questions.length;
   // id из импорта мог содержать пробелы/кавычки — для DOM-id чистим жёстко
   const safeAskId = String(ask.id || 'ask').replace(/[^\w-]/g, '-');
 
@@ -188,7 +197,7 @@ export function askCardHtml(ask, esc, { live = false } = {}) {
   const steps = open
     ? '<div class="ask-steps" role="tablist" aria-label="Вопросы">'
       + '<span class="ask-tab-ind" aria-hidden="true"></span>'
-      + ask.questions.map((q, qi) => (
+      + questions.map((q, qi) => (
         '<button type="button" class="ask-tab' + (qi === 0 ? ' current' : '') + '" data-ask-tab="' + qi + '"'
         + ' role="tab" aria-controls="ask-q-' + safeAskId + '-' + qi + '-panel" aria-selected="' + (qi === 0 ? 'true' : 'false') + '"'
         + ' aria-label="Вопрос ' + (qi + 1) + ': ' + e(q.question) + '">'
@@ -206,8 +215,9 @@ export function askCardHtml(ask, esc, { live = false } = {}) {
 
   const intro = ask.intro ? '<div class="ask-intro">' + e(ask.intro) + '</div>' : '';
 
-  const body = ask.questions.map((q, qi) => {
-    const found = answered ? ask.answers.find((a) => a.q === q.question) : null;
+  const body = questions.map((q, qi) => {
+    const opts = Array.isArray(q.options) ? q.options : [];
+    const found = answered ? answers.find((a) => a.q === q.question) : null;
     const answer = found?.a || '';
     // Отмеченные варианты: из picks (новый формат) или из строки ответа (старые)
     const picked = new Set(
@@ -219,14 +229,14 @@ export function askCardHtml(ask, esc, { live = false } = {}) {
 
     // maxSelections из импортированной карточки мог быть строкой — рендерим только целое число
     const maxSelRaw = Number(q.maxSelections);
-    const maxSel = (q.options || []).length > 1 && Number.isInteger(maxSelRaw) && maxSelRaw >= 2
-      ? Math.min(maxSelRaw, (q.options || []).length)
+    const maxSel = opts.length > 1 && Number.isInteger(maxSelRaw) && maxSelRaw >= 2
+      ? Math.min(maxSelRaw, opts.length)
       : null;
     const kind = q.multiple
       ? '<span class="ask-kind multi">можно несколько' + (maxSel ? ' · до ' + maxSel : '') + '</span>'
-      : (q.options || []).length ? '<span class="ask-kind single">один ответ</span>' : '';
+      : opts.length ? '<span class="ask-kind single">один ответ</span>' : '';
 
-    const options = (q.options || []).map((opt, oi) => {
+    const options = opts.map((opt, oi) => {
       const isPicked = picked.has(opt);
       const mark = q.multiple
         ? '<span class="ask-mark" aria-hidden="true">' + CHECK_SVG + '</span>'
@@ -237,7 +247,7 @@ export function askCardHtml(ask, esc, { live = false } = {}) {
         + (open ? '' : ' disabled') + '>' + mark + '<span class="ask-opt-label">' + e(opt) + '</span></button>';
     }).join('');
 
-    const freeInput = q.free || !(q.options || []).length
+    const freeInput = q.free || !opts.length
       ? '<label class="ask-free-wrap"><span class="ask-free-ico" aria-hidden="true">✎</span>'
         + '<input class="ask-free" data-ask-free="' + qi + '" type="text" autocomplete="off" spellcheck="false"'
         + ' maxlength="500" placeholder="' + (answered ? 'Свой вариант' : 'Свой ответ — необязательно') + '"'
@@ -296,18 +306,20 @@ const CHEVRON_SVG = '<svg class="ask-chev-svg" viewBox="0 0 24 24" fill="none" a
  */
 export function askSummaryHtml(ask, esc) {
   if (!ask || !Array.isArray(ask.questions) || !ask.questions.length) return '';
-  const e = typeof esc === 'function' ? esc : (s) => String(s ?? '');
-  const answered = Array.isArray(ask.answers) && ask.answers.length > 0;
+  const e = typeof esc === 'function' ? esc : defaultEsc;
+  const questions = ask.questions.filter((q) => q && typeof q === 'object');
+  const answers = (Array.isArray(ask.answers) ? ask.answers : []).filter((a) => a && typeof a === 'object');
+  const answered = answers.length > 0;
   const skipped = ask.skipped === true;
 
-  const parts = ask.questions
-    .map((q) => ask.answers?.find((a) => a.q === q.question)?.a || '')
+  const parts = questions
+    .map((q) => answers.find((a) => a.q === q.question)?.a || '')
     .filter(Boolean);
   const text = skipped
     ? 'пропущено'
     : parts.length
       ? parts.join(' · ')
-      : ask.questions.map((q) => q.question).join(' · ');
+      : questions.map((q) => q.question).join(' · ');
   const label = skipped ? 'Уточнение' : answered ? 'Уточнение' : 'Без ответа';
   const icon = answered ? '✓' : skipped ? '–' : '?';
 

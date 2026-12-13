@@ -1,0 +1,74 @@
+name: test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  logic:
+    name: lint + logic tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: ESLint
+        run: pnpm run lint
+      - name: Logic tests
+        run: pnpm test
+
+  # Браузерный прогон написан под Windows (пути к Chrome/Edge) и перезаписывает
+  # скриншоты в рабочем дереве, поэтому запускается только вручную:
+  # Actions → test → Run workflow. На раннере это не ломает репозиторий.
+  browser:
+    name: browser check (manual)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Start server
+        shell: pwsh
+        run: |
+          $proc = Start-Process node -ArgumentList 'server.js' -PassThru -NoNewWindow
+          "SERVER_PID=$($proc.Id)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          for ($i = 0; $i -lt 30; $i++) {
+            try { Invoke-WebRequest -Uri http://127.0.0.1:8080/ -UseBasicParsing -TimeoutSec 2 | Out-Null; break }
+            catch { Start-Sleep -Seconds 1 }
+          }
+          try { Invoke-WebRequest -Uri http://127.0.0.1:8080/ -UseBasicParsing -TimeoutSec 3 | Out-Null }
+          catch { Write-Error 'Сервер не поднялся за 30 секунд'; exit 1 }
+      - name: Browser check
+        shell: pwsh
+        run: node test/browser-check.mjs
+      - name: Upload screenshots on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-screenshots
+          path: screenshots/
+          if-no-files-found: ignore
+      - name: Stop server
+        if: always()
+        shell: pwsh
+        run: |
+          if ($env:SERVER_PID) { Stop-Process -Id $env:SERVER_PID -Force -ErrorAction SilentlyContinue }

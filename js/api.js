@@ -30,6 +30,67 @@ export function buildRoot(baseUrl) {
   return buildEndpoint(baseUrl).replace(/\/chat\/completions$/i, '');
 }
 
+/**
+ * Нормализует usage из ответа провайдеров (DeepSeek/OpenAI/OpenRouter).
+ * @returns {{promptTokens:number, completionTokens:number, cacheHitTokens:number, totalTokens:number}|null}
+ */
+export function normalizeUsage(u) {
+  if (!u || typeof u !== 'object') return null;
+  const num = (v) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Math.round(Number(v)) : 0);
+  let promptTokens = num(u.prompt_tokens ?? u.input_tokens ?? u.promptTokens ?? u.inputTokens);
+  const completionTokens = num(u.completion_tokens ?? u.output_tokens ?? u.completionTokens ?? u.outputTokens);
+  // Кэш в разных диалектах: у DeepSeek/OpenAI он — подмножество prompt_tokens,
+  // у Anthropic (cache_read_input_tokens) — аддитивен к input_tokens.
+  // Берём максимум из источников кэша, а не первое ненулевое: явный 0 в одном
+  // поле не должен глушить реальное значение в другом диалекте.
+  const cacheCandidates = [
+    num(u.prompt_cache_hit_tokens),
+    num(u.prompt_tokens_details?.cached_tokens),
+    num(u.input_tokens_details?.cached_tokens),
+    num(u.cacheHitTokens),
+  ];
+  const additiveCache = num(u.cache_read_input_tokens);
+  let cacheHitTokens = Math.max(...cacheCandidates);
+  if (additiveCache > 0) {
+    promptTokens += additiveCache;
+    cacheHitTokens = Math.max(cacheHitTokens, additiveCache);
+  }
+  cacheHitTokens = Math.min(promptTokens, cacheHitTokens);
+  const totalTokens = num(u.total_tokens ?? u.totalTokens) || promptTokens + completionTokens;
+  if (!promptTokens && !completionTokens && !totalTokens) return null;
+  return { promptTokens, completionTokens, cacheHitTokens, totalTokens };
+}
+
+/**
+ * Стоимость запроса по ценам пользователя (за 1 млн токенов, валюта — его же).
+ * Токены из кэша провайдера тарифицируются по priceCache, если он задан (>0),
+ * иначе по обычной входной цене.
+ */
+export function calcCost(usage, prices) {
+  const u = normalizeUsage(usage) || usage || {};
+  const p = prices || {};
+  const pos = (v) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : 0);
+  const priceIn = pos(p.priceIn);
+  const priceOut = pos(p.priceOut);
+  const priceCache = pos(p.priceCache) || priceIn;
+  const prompt = pos(u.promptTokens ?? u.prompt_tokens);
+  const completion = pos(u.completionTokens ?? u.completion_tokens);
+  const cacheHit = Math.min(prompt, pos(u.cacheHitTokens ?? u.prompt_cache_hit_tokens));
+  const cost = ((prompt - cacheHit) * priceIn + cacheHit * priceCache + completion * priceOut) / 1e6;
+  // 9 знаков, чтобы короткие реплики не округлялись в безвозвратный ноль
+  return Math.round(cost * 1e9) / 1e9;
+}
+
+/** Компактный формат суммы для UI: $0.0042 / $0.35 / $12.30; 0 → пустая строка */
+export function formatCost(cost, currency = '$') {
+  const c = Number(cost);
+  if (!Number.isFinite(c) || c <= 0) return '';
+  const cur = String(currency || '').trim() || '$';
+  let sum = c < 0.01 ? c.toFixed(4) : c < 1 ? c.toFixed(3) : c.toFixed(2);
+  if (c > 0 && Number(sum) === 0) sum = '<0.0001'; // микро-сумма меньше последнего знака: «<$0.0001» честнее, чем $0.0000
+  return /[₽$€£¥]/.test(cur) ? cur + sum : sum + ' ' + cur;
+}
+
 function authHeaders(apiKey) {
   return {
     'Content-Type': 'application/json',
@@ -85,6 +146,9 @@ export async function streamChat(opts, onDelta, signal) {
     model,
     messages,
     stream: true,
+    // финальный чанк с usage — для честного учёта токенов и денег;
+    // провайдер без поддержки просто проигнорирует ключ
+    stream_options: { include_usage: true },
     temperature: typeof temperature === 'number' ? temperature : 0.7,
   };
   if (maxTokens) body.max_tokens = maxTokens;
@@ -102,7 +166,13 @@ export async function streamChat(opts, onDelta, signal) {
   });
   const RETRYABLE = new Set([429, 502, 503]);
   let res = null;
+  // Часть строго валидирующих шлюзов отвечает 400 на незнакомое поле
+  // stream_options вместо того, чтобы его игнорировать. Такой запрос
+  // повторяем один раз без ключа (usage тогда просто не придёт).
+  let includeUsage = true;
   for (let attempt = 0; ; attempt++) {
+    if (includeUsage) body.stream_options = { include_usage: true };
+    else delete body.stream_options;
     try {
       res = await fetch(endpoint, {
         method: 'POST',
@@ -115,6 +185,14 @@ export async function streamChat(opts, onDelta, signal) {
       if (attempt >= 2) throw corsError();
       await wait(600 * (attempt + 1));
       continue;
+    }
+    if (!res.ok && includeUsage && res.status === 400) {
+      const errText = await res.text().catch(() => '');
+      if (/stream_options/.test(errText)) {
+        includeUsage = false;
+        continue;
+      }
+      throw friendlyHttpError(res.status, errText);
     }
     if (res.ok || !RETRYABLE.has(res.status) || attempt >= 2) break;
     await res.text().catch(() => ''); // дренируем тело перед повтором
@@ -141,6 +219,7 @@ export async function streamChat(opts, onDelta, signal) {
         reasoning: msg.reasoning_content || '',
         finish: data?.choices?.[0]?.finish_reason || '',
         toolCalls: Array.isArray(msg.tool_calls) ? msg.tool_calls : [],
+        usage: normalizeUsage(data?.usage),
       };
     }
     throw new ApiError('Не удалось разобрать ответ API', { raw: text.slice(0, 400) });
@@ -153,6 +232,65 @@ export async function streamChat(opts, onDelta, signal) {
   let reasoning = '';
   let finish = '';
   const toolAcc = [];
+  let usage = null;
+
+  const result = () => ({ content, reasoning, finish, toolCalls: toolAcc.filter(Boolean), usage });
+
+  // SSE: подряд идущие data:-строки одного события склеиваем через перевод строки
+  // (по спецификации), события разделяются пустой строкой. Раньше каждая строка
+  // парсилась отдельно — многострочный payload от прокси терялся молча.
+  let dataBuf = '';
+  const processPayload = (payload) => {
+    if (payload === '[DONE]') return true;
+    let json;
+    try { json = JSON.parse(payload); } catch { return false; }
+    if (json.error) {
+      throw new ApiError(json.error.message || 'Ошибка в потоке ответа', { raw: payload });
+    }
+    // финальный чанк с usage приходит после finish_reason, часто с пустым choices
+    const normUsage = normalizeUsage(json.usage);
+    if (normUsage) usage = normUsage;
+    const choice = json.choices?.[0];
+    if (!choice) return false;
+    const d = choice.delta || {};
+    if (d.reasoning_content) {
+      reasoning += d.reasoning_content;
+      onDelta({ reasoning: d.reasoning_content });
+    }
+    if (d.content) {
+      content += d.content;
+      onDelta({ content: d.content });
+    }
+    if (Array.isArray(d.tool_calls)) {
+      for (const tc of d.tool_calls) {
+        const idx = typeof tc.index === 'number' ? tc.index : toolAcc.length;
+        if (!toolAcc[idx]) toolAcc[idx] = { id: '', type: 'function', function: { name: '', arguments: '' } };
+        const acc = toolAcc[idx];
+        if (tc.id) acc.id = tc.id;
+        if (tc.type) acc.type = tc.type;
+        if (tc.function?.name) acc.function.name += tc.function.name;
+        if (tc.function?.arguments) acc.function.arguments += tc.function.arguments;
+      }
+    }
+    if (choice.finish_reason) finish = choice.finish_reason;
+    return false;
+  };
+  const onLine = (rawLine) => {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (!line) {
+      if (!dataBuf) return false;
+      const p = dataBuf; dataBuf = '';
+      return processPayload(p);
+    }
+    if (line.startsWith(':')) return false; // keep-alive комментарий
+    if (line.startsWith('data:')) {
+      const part = line.slice(5).trim();
+      if (part) dataBuf = dataBuf ? dataBuf + '\n' + part : part;
+      return false;
+    }
+    if (dataBuf) { const p = dataBuf; dataBuf = ''; return processPayload(p); }
+    return false;
+  };
 
   while (true) {
     let chunk;
@@ -168,58 +306,28 @@ export async function streamChat(opts, onDelta, signal) {
 
     let nl;
     while ((nl = buffer.indexOf('\n')) !== -1) {
-      let line = buffer.slice(0, nl);
+      const line = buffer.slice(0, nl);
       buffer = buffer.slice(nl + 1);
-      if (line.endsWith('\r')) line = line.slice(0, -1);
-      if (!line) continue;
-      if (line.startsWith(':')) continue; // keep-alive комментарий
-
-      if (!line.startsWith('data:')) continue;
-      const payload = line.slice(5).trim();
-      if (!payload) continue;
-      if (payload === '[DONE]') {
-        buffer = '';
-        return { content, reasoning, finish, toolCalls: toolAcc.filter(Boolean) };
-      }
-
-      let json;
-      try {
-        json = JSON.parse(payload);
-      } catch {
-        continue;
-      }
-
-      if (json.error) {
-        throw new ApiError(json.error.message || 'Ошибка в потоке ответа', { raw: payload });
-      }
-
-      const choice = json.choices?.[0];
-      if (!choice) continue;
-      const d = choice.delta || {};
-      if (d.reasoning_content) {
-        reasoning += d.reasoning_content;
-        onDelta({ reasoning: d.reasoning_content });
-      }
-      if (d.content) {
-        content += d.content;
-        onDelta({ content: d.content });
-      }
-      if (Array.isArray(d.tool_calls)) {
-        for (const tc of d.tool_calls) {
-          const idx = typeof tc.index === 'number' ? tc.index : toolAcc.length;
-          if (!toolAcc[idx]) toolAcc[idx] = { id: '', type: 'function', function: { name: '', arguments: '' } };
-          const acc = toolAcc[idx];
-          if (tc.id) acc.id = tc.id;
-          if (tc.type) acc.type = tc.type;
-          if (tc.function?.name) acc.function.name += tc.function.name;
-          if (tc.function?.arguments) acc.function.arguments += tc.function.arguments;
-        }
-      }
-      if (choice.finish_reason) finish = choice.finish_reason;
+      if (onLine(line)) return result();
     }
   }
 
-  return { content, reasoning, finish, toolCalls: toolAcc.filter(Boolean) };
+  // Хвост без завершающего перевода строки: прокси могли закрыть поток на
+  // полуслове — последняя дельта, usage или фрагмент аргументов инструмента
+  // иначе терялись молча.
+  buffer += decoder.decode();
+  if (buffer) {
+    for (const line of buffer.split('\n')) {
+      if (onLine(line)) return result();
+    }
+    buffer = '';
+  }
+  if (dataBuf) {
+    const p = dataBuf; dataBuf = '';
+    processPayload(p);
+  }
+
+  return { content, reasoning, finish, toolCalls: toolAcc.filter(Boolean), usage };
 }
 
 /** Проверка ключа: GET /models */

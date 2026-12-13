@@ -2268,6 +2268,27 @@ async function main() {
   check('в ветке сообщение не отправлено', (await evaluate("document.querySelectorAll('.msg').length")) <= 1);
   check('текст перенесён в поле ввода', (await evaluate("document.getElementById('input').value")).length > 0);
 
+  console.log('\n== Стоимость и шаринг ==');
+  await evaluate(`(() => {
+    const set = (id, v) => { const el = document.getElementById(id); el.value = v; el.dispatchEvent(new Event('input', { bubbles: true })); };
+    set('skPriceIn', '0.27');
+    set('skPriceOut', '1.1');
+    set('skCostCurrency', '€');
+    return true;
+  })()`);
+  await sleep(300);
+  check('цены токенов сохраняются', await evaluate("JSON.parse(localStorage.getItem('dc.settings.v1') || '{}').priceIn === 0.27 && JSON.parse(localStorage.getItem('dc.settings.v1') || '{}').priceOut === 1.1"));
+  check('валюта учёта сохраняется', await evaluate("JSON.parse(localStorage.getItem('dc.settings.v1') || '{}').costCurrency === '€'"));
+
+  const shareUrl = APP + '?text=' + encodeURIComponent('поделённый текст сцены') + '&url=' + encodeURIComponent('https://example.com/scene');
+  await call('Page.navigate', { url: shareUrl });
+  check('страница после шаринга загрузилась', await waitReady());
+  await sleep(900);
+  check('поделённый текст — в черновике', (await evaluate("document.getElementById('input').value")).includes('поделённый текст сцены'));
+  check('url из шаринга дописан в черновик', (await evaluate("document.getElementById('input').value")).includes('https://example.com/scene'));
+  check('query очищен из адреса после шаринга', (await evaluate("location.search")) === '');
+  check('под шаринг создан новый пустой чат', (await evaluate("document.querySelectorAll('.msg').length")) === 0);
+
   console.log('\n== Ошибки консоли ==');
   const realErrors = pageErrors.filter((e) => !/favicon|manifest|net::ERR|Download/.test(e));
   check('нет JS-исключений', realErrors.length === 0, realErrors.join(' | ').slice(0, 300));

@@ -196,7 +196,7 @@ function splitRow(line) {
   return s.split('|').map((c) => c.trim());
 }
 
-function renderList(lines, start) {
+function renderList(lines, start, depth = 0) {
   const ordered = RE_OL.test(lines[start]);
   const baseIndent = lines[start].match(/^(\s*)/)[1].length;
   const itemRe = ordered ? RE_OL : RE_UL;
@@ -228,9 +228,16 @@ function renderList(lines, start) {
     if (indent < baseIndent) break;
 
     if (indent > baseIndent && items.length) {
-      const sub = renderList(lines, i);
-      items[items.length - 1].nested.push(sub.html);
-      i = sub.next;
+      // глубже капа не рекурсируем: тысячи вложенных уровней из битого текста
+      // иначе давали RangeError и ломали рендер всего сообщения
+      if (depth < 12) {
+        const sub = renderList(lines, i, depth + 1);
+        items[items.length - 1].nested.push(sub.html);
+        i = sub.next;
+      } else {
+        items[items.length - 1].extra.push(line.trim());
+        i++;
+      }
       continue;
     }
 

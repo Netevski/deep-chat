@@ -2,6 +2,7 @@
  * Редизайн инвентаря: выбор персонажа, его деньги и лимит веса,
  * слоты (отключаемые), теги с цветами, поиск.
  */
+import { safeColor } from './desk.js';
 export function invHtml(desk, escapeHtml, tagChips, ui = {}) {
   const inv = desk.inventory;
   const slotsOn = false; // система слотов временно отключена
@@ -15,7 +16,7 @@ export function invHtml(desk, escapeHtml, tagChips, ui = {}) {
         <div class="card-title">Инвентарь отключён</div>
         <div class="card-text">У персонажа «${escapeHtml(active.name || '—')}» инвентарь отключён.</div>
       </div></div>
-      <button class="btn primary" data-a="charinv" data-id="${active.id}">Включить инвентарь персонажа</button>
+      <button class="btn primary" data-a="charinv" data-id="${escapeHtml(active.id)}">Включить инвентарь персонажа</button>
     </div>`;
   }
 
@@ -45,7 +46,7 @@ export function invHtml(desk, escapeHtml, tagChips, ui = {}) {
 
 
   const charTabs = perChar ? `<div class="char-tabs">${chars.map((c) => `
-      <button class="char-tab${c.id === active?.id ? ' active' : ''}" data-a="invchar" data-id="${c.id}">
+      <button class="char-tab${c.id === active?.id ? ' active' : ''}" data-a="invchar" data-id="${escapeHtml(c.id)}">
         ${c.emoji ? `<span class="ct-emoji">${escapeHtml(c.emoji)}</span>` : ''}${escapeHtml(c.name || 'Без имени')}
       </button>`).join('') || '<span class="tool-hint">Нет персонажей — предметы общие.</span>'}</div>` : '';
 
@@ -78,8 +79,8 @@ export function invHtml(desk, escapeHtml, tagChips, ui = {}) {
 
   const itemCard = (it) => {
     const colorTag = (it.tags || []).find((tg) => (inv.tagColors || {})[tg.name] || tg.color);
-    const color = colorTag ? ((inv.tagColors || {})[colorTag.name] || colorTag.color) : '';
-    return `<div class="card swipe-card rarity-${rarityOf(it)}" data-swipe="item:${it.id}" data-swipe-left="del" data-swipe-right="edit">
+    const color = safeColor(colorTag ? ((inv.tagColors || {})[colorTag.name] || colorTag.color) : '');
+    return `<div class="card swipe-card rarity-${rarityOf(it)}" data-swipe="item:${escapeHtml(it.id)}" data-swipe-left="del" data-swipe-right="edit">
       <div class="card-main">
         <div class="card-title"><span class="item-ico">${itemIcon(it)}</span><span${color ? ` style="color:${escapeHtml(color)}"` : ''}>${escapeHtml(it.name)}</span>${Number(it.qty) > 1 ? ` ×${it.qty}` : ''}</div>
         ${it.text ? `<div class="card-text">${escapeHtml(it.text)}</div>` : ''}
@@ -92,8 +93,8 @@ export function invHtml(desk, escapeHtml, tagChips, ui = {}) {
         ].filter(Boolean).join(' · ')}</div>
       </div>
       <div class="card-actions">
-        <button class="icon-btn small" data-a="edit" data-kind="inv" data-id="${it.id}" aria-label="Изменить">✎</button>
-        <button class="icon-btn small" data-a="del" data-kind="inv" data-id="${it.id}" aria-label="Удалить">🗑</button>
+        <button class="icon-btn small" data-a="edit" data-kind="inv" data-id="${escapeHtml(it.id)}" aria-label="Изменить">✎</button>
+        <button class="icon-btn small" data-a="del" data-kind="inv" data-id="${escapeHtml(it.id)}" aria-label="Удалить">🗑</button>
       </div>
     </div>`;
   };
@@ -111,14 +112,14 @@ export function invHtml(desk, escapeHtml, tagChips, ui = {}) {
   };
   const itemColor = (it) => {
     const tg = (it.tags || []).find((x) => (inv.tagColors || {})[x.name] || x.color);
-    return tg ? ((inv.tagColors || {})[tg.name] || tg.color) : '';
+    return tg ? safeColor((inv.tagColors || {})[tg.name] || tg.color) : '';
   };
 
   const slotCell = (slot) => {
     const list = (groups.get(slot.id) || []);
     const over = slot.maxCount && list.length > slot.maxCount;
     const chips = list.map((it) => `<span class="eq-item"${itemColor(it) ? ` style="color:${escapeHtml(itemColor(it))}"` : ''}>${escapeHtml(itemGlyph(it))} ${escapeHtml(it.name)}${Number(it.qty) > 1 ? ' ×' + it.qty : ''}</span>`).join('');
-    return `<button class="equip-cell${list.length ? ' filled' : ''}${over ? ' over' : ''}" data-a="equipslot" data-id="${slot.id}">
+    return `<button class="equip-cell${list.length ? ' filled' : ''}${over ? ' over' : ''}" data-a="equipslot" data-id="${escapeHtml(slot.id)}">
       <span class="eq-name">${escapeHtml(slot.name)}</span>
       <span class="eq-items">${chips || '<span class="eq-empty">пусто</span>'}</span>
       ${slot.maxCount ? `<span class="eq-count${over ? ' warn' : ''}">${list.length}/${slot.maxCount}</span>` : ''}
@@ -155,8 +156,8 @@ export function invHtml(desk, escapeHtml, tagChips, ui = {}) {
   const tags = [...new Set(inv.items.flatMap((i) => (i.tags || []).map((t) => t.name)))].filter(Boolean);
   const tagsBlock = tags.length ? `
     <div class="tag-bar">${tags.map((name) => {
-      const c = (inv.tagColors || {})[name] || '';
-      return `<button class="tag tag-btn" data-a="tagcolor" data-tag="${escapeHtml(name)}"${c ? ` style="border-color:${escapeHtml(c)};color:${escapeHtml(c)}"` : ''}>${escapeHtml(name)}</button>`;
+      const c = safeColor((inv.tagColors || {})[name] || '');
+      return `<button class="tag tag-btn" data-a="tagcolor" data-tag="${escapeHtml(name)}"${c ? ` style="border-color:${c};color:${c}"` : ''}>${escapeHtml(name)}</button>`;
     }).join('')}</div>` : '';
 
   return `<div class="tool">

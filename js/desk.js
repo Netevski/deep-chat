@@ -2,7 +2,7 @@
  * Авторский стол — модель данных, кубики и логика контекста.
  * Чистые функции без DOM: их удобно тестировать отдельно.
  */
-import { estimateTokens } from './context.js';
+import { estimateTokens, truncateToTokens } from './context.js';
 
 export const DESK_VERSION = 1;
 
@@ -204,10 +204,21 @@ export function normalizeDesk(raw) {
     perms: { ...base.perms, ...(raw.perms || {}) },
   };
 
+  // Поля из импорта могли быть числами/null — рендер и поиск по ним
+  // вызывали .toLowerCase()/.map() и роняли весь чат, поэтому коэрсим строки здесь
   for (const key of ['notebook', 'notes']) {
-    d[key] = Array.isArray(raw[key]) ? raw[key].filter((x) => x && typeof x === 'object').map(keepId) : [];
+    d[key] = Array.isArray(raw[key])
+      ? raw[key].filter((x) => x && typeof x === 'object').map((x) => keepId({ ...x, title: String(x.title ?? ''), text: String(x.text ?? '') }))
+      : [];
   }
-  d.lore.entries = Array.isArray(d.lore.entries) ? d.lore.entries.filter((x) => x && typeof x === 'object').map(keepId) : [];
+  d.lore.entries = Array.isArray(d.lore.entries)
+    ? d.lore.entries.filter((x) => x && typeof x === 'object').map((x) => keepId({
+      ...x,
+      name: String(x.name ?? ''), text: String(x.text ?? ''),
+      category: String(x.category ?? ''), tags: String(x.tags ?? ''),
+      pinned: !!x.pinned, hidden: !!x.hidden,
+    }))
+    : [];
   d.inventory.items = Array.isArray(d.inventory.items) ? d.inventory.items.filter((x) => x && typeof x === 'object') : [];
   d.assistant.messages = Array.isArray(d.assistant.messages) ? d.assistant.messages.filter((m) => m && m.role && typeof m.content === 'string').map(keepId) : [];
   d.assistant.customActions = Array.isArray(d.assistant.customActions) ? d.assistant.customActions : [];
@@ -239,13 +250,25 @@ export function normalizeDesk(raw) {
       color: safeColor(c.color),
       money: { name: String(c.money?.name || 'золото'), amount: Number(c.money?.amount) || 0 },
       weightLimit: Number.isFinite(Number(c.weightLimit)) && Number(c.weightLimit) > 0 ? Number(c.weightLimit) : 0,
-      stats: Array.isArray(c.stats) ? c.stats.filter((x) => x && x.k) : [],
+      stats: statsArray(c.stats),
       abilities: Array.isArray(c.abilities)
-        ? c.abilities.filter((x) => x && x.id).map((a) => ({ ...a, tags: Array.isArray(a.tags) ? a.tags : [] }))
+        ? c.abilities.filter((x) => x && x.id).map((a) => ({
+          ...a,
+          name: String(a.name ?? ''), text: String(a.text ?? ''),
+          stats: statsArray(a.stats),
+          tags: (Array.isArray(a.tags) ? a.tags : [])
+            .map((t) => {
+              if (typeof t === 'string') return t;
+              const col = safeColor(t?.color);
+              return t?.name ? { name: String(t.name), ...(col ? { color: col } : {}) } : null;
+            })
+            .filter((t) => (typeof t === 'string' ? t.trim() : t !== null)),
+        }))
         : [],
     };
-    // аватар из PNG-карточки — только если задан (не ломает форму старых записей)
-    if (!(typeof c.avatar === 'string' && c.avatar && c.avatar.length < 160000)) delete out.avatar;
+    // аватар — только dataURL картинки из файла/PNG-карточки: внешний URL
+    // из импорта превратился бы в трекер загрузки при открытии персонажа
+    if (!(typeof c.avatar === 'string' && /^data:image\//i.test(c.avatar) && c.avatar.length < 160000)) delete out.avatar;
     for (const key of ['relX', 'relY']) {
       if (Number.isFinite(Number(c[key]))) out[key] = Number(c[key]);
       else delete out[key];
@@ -256,12 +279,27 @@ export function normalizeDesk(raw) {
     d.activeCharacter = d.characters[0]?.id || null;
   }
   d.map.nodes = Array.isArray(d.map.nodes)
-    ? d.map.nodes.filter((n) => n && typeof n === 'object').map((n) => keepId({ ...n, hidden: !!n.hidden, seen: n.seen !== false }))
+    ? d.map.nodes.filter((n) => n && typeof n === 'object').map((n) => keepId({
+      ...n, hidden: !!n.hidden, seen: n.seen !== false,
+      name: String(n.name ?? ''), note: String(n.note ?? ''),
+    }))
     : [];
   d.map.edges = Array.isArray(d.map.edges)
     ? d.map.edges.filter((e) => e && safeId(e.from) && safeId(e.to)).map((e) => ({ ...e, from: safeId(e.from), to: safeId(e.to) }))
     : [];
 
+  // Слоты тоже приходят из импорта: id — в атрибуты, имя/лимиты — в разметку
+  if (Array.isArray(d.inventory.slots) && d.inventory.slots.length) {
+    const numOr0 = (v) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : 0);
+    d.inventory.slots = d.inventory.slots
+      .filter((s) => s && typeof s === 'object')
+      .map((s) => ({
+        id: safeId(s.id) || uid(),
+        name: String(s.name || 'Слот').slice(0, 60),
+        maxCount: numOr0(s.maxCount),
+        maxWeight: numOr0(s.maxWeight),
+      }));
+  }
   if (!Array.isArray(d.inventory.slots) || !d.inventory.slots.length) {
     d.inventory.slots = JSON.parse(JSON.stringify(BASE_SLOTS));
   }
@@ -272,16 +310,26 @@ export function normalizeDesk(raw) {
   d.inventory.weight.limit = Number.isFinite(Number(d.inventory.weight.limit)) ? Math.max(0, Number(d.inventory.weight.limit)) : 20;
   d.inventory.items.forEach((it) => {
     keepId(it);
-    if (!Array.isArray(it.tags)) it.tags = [];
-    if (typeof it.owner !== 'string') it.owner = '';
-    if (!Array.isArray(it.stats)) it.stats = [];
-    if (typeof it.slot !== 'string') it.slot = '';
+    // теги/ТТХ из импорта могли быть мусором ([null], строка вместо массива) —
+    // рендер инвентаря падал на .name/.k; прогоняем через те же коэрсии, что и редактор
+    it.name = String(it.name ?? '');
+    it.text = String(it.text ?? '');
+    it.tags = tagsArray(it.tags);
+    it.stats = statsArray(it.stats);
+    it.owner = typeof it.owner === 'string' ? it.owner : '';
+    it.slot = typeof it.slot === 'string' ? it.slot : '';
     it.weight = Number.isFinite(Number(it.weight)) ? Number(it.weight) : 0;
     it.qty = Number.isFinite(Number(it.qty)) ? Number(it.qty) : 1;
   });
 
   d.synergy = { ...base.synergy, ...(d.synergy || {}) };
-  d.quests = Array.isArray(d.quests) ? d.quests.filter((q) => q && typeof q === 'object').map(keepId) : [];
+  d.quests = Array.isArray(d.quests)
+    ? d.quests.filter((q) => q && typeof q === 'object').map((q) => keepId({
+      ...q,
+      title: String(q.title ?? ''), text: String(q.text ?? ''),
+      due: typeof q.due === 'string' ? q.due : '',
+    }))
+    : [];
   {
     const seenTableNames = new Set();
     d.tables = Array.isArray(d.tables)
@@ -475,7 +523,7 @@ function inventoryBlocked(d) {
   return !!(active && active.invEnabled === false);
 }
 
-export function buildDeskContext(desk, { loreBudget = 6000, notesBudget, tablesBudget = 1500, recentText = '', enabled = {} } = {}) {
+export function buildDeskContext(desk, { loreBudget = 6000, notesBudget, tablesBudget = 1500, totalBudget = 16000, recentText = '', enabled = {} } = {}) {
   const parts = [];
   const d = normalizeDesk(desk);
 
@@ -672,8 +720,17 @@ export function buildDeskContext(desk, { loreBudget = 6000, notesBudget, tablesB
     'Результат броска — канон, не переигрывай его.'
   );
 
-  const text = parts.join('\n\n');
-  return { text, tokens: estimateTokens(text), parts };
+  let text = parts.join('\n\n');
+  let tokens = estimateTokens(text);
+  // Разделы без собственных бюджетов (персонажи, квесты, инвентарь, карта, бой)
+  // суммарно не должны вытеснять историю целиком: общий потолок контекста стола.
+  // Порядок частей сохранён — режется хвост, служебные правила случайности
+  // при этом могут попасть под обрезку, но это лучше, чем гарантированный 400.
+  if (Number.isFinite(totalBudget) && totalBudget > 0 && tokens > totalBudget) {
+    text = truncateToTokens(text, totalBudget) + '\n\n[…часть материалов стола не поместилась в контекст]';
+    tokens = estimateTokens(text);
+  }
+  return { text, tokens, parts };
 }
 
 /* ------------------------------ права и журнал ------------------------------ */
@@ -692,27 +749,60 @@ export function snapshotArea(desk, area) {
 }
 
 export function restoreArea(desk, area, snapshot) {
-  if (area === 'lore') desk.lore.entries = JSON.parse(JSON.stringify(snapshot));
+  if (!desk || !snapshot || typeof snapshot !== 'object') return;
+  const clone = (v) => JSON.parse(JSON.stringify(v));
+  // Снапшот мог прийти из импортированного журнала: id/имена/цвета в нём не
+  // санитизированы, а дальше попадают в innerHTML. Поэтому восстановленную
+  // область прогоняем через normalizeDesk, как и любой импорт, и берём
+  // обратно только уже безопасные значения.
+  const base = normalizeDesk(desk);
+  const cand = { ...base };
+  if (area === 'lore') cand.lore = { ...base.lore, entries: Array.isArray(snapshot) ? clone(snapshot) : [] };
   else if (area === 'inv') {
-    desk.inventory.items = JSON.parse(JSON.stringify(snapshot.items || []));
-    if (snapshot.money) desk.inventory.money = { ...desk.inventory.money, ...snapshot.money };
-    if (snapshot.slots) desk.inventory.slots = JSON.parse(JSON.stringify(snapshot.slots));
-  } else if (area === 'notes') desk.notes = JSON.parse(JSON.stringify(snapshot));
-  else if (area === 'quests') {
-    desk.quests = JSON.parse(JSON.stringify(snapshot));
-  } else if (area === 'combat') {
-    desk.combat = JSON.parse(JSON.stringify(snapshot));
-  } else if (area === 'world') {
-    desk.world = JSON.parse(JSON.stringify(snapshot));
-  } else if (area === 'char') {
-    desk.characters = JSON.parse(JSON.stringify(snapshot.characters || []));
-    desk.activeCharacter = snapshot.activeCharacter || null;
+    cand.inventory = {
+      ...base.inventory,
+      items: Array.isArray(snapshot.items) ? clone(snapshot.items) : [],
+      money: { ...base.inventory.money, ...(snapshot.money || {}) },
+      slots: Array.isArray(snapshot.slots) ? clone(snapshot.slots) : base.inventory.slots,
+    };
+  }
+  else if (area === 'notes') cand.notes = Array.isArray(snapshot) ? clone(snapshot) : [];
+  else if (area === 'quests') cand.quests = Array.isArray(snapshot) ? clone(snapshot) : [];
+  else if (area === 'combat') cand.combat = { ...base.combat, ...clone(snapshot) };
+  else if (area === 'world') cand.world = { ...base.world, ...(clone(snapshot) || {}) };
+  else if (area === 'char') {
+    cand.characters = Array.isArray(snapshot.characters) ? clone(snapshot.characters) : [];
+    cand.activeCharacter = snapshot.activeCharacter || null;
     // удаление персонажа вычищает его связи — откат должен вернуть и их
-    if (Array.isArray(snapshot.relations)) desk.relations = JSON.parse(JSON.stringify(snapshot.relations));
+    if (Array.isArray(snapshot.relations)) cand.relations = clone(snapshot.relations);
   } else if (area === 'map') {
-    desk.map.nodes = JSON.parse(JSON.stringify(snapshot.nodes || []));
-    desk.map.edges = JSON.parse(JSON.stringify(snapshot.edges || []));
-    desk.map.current = snapshot.current || null;
+    cand.map = {
+      ...base.map,
+      nodes: Array.isArray(snapshot.nodes) ? clone(snapshot.nodes) : [],
+      edges: Array.isArray(snapshot.edges) ? clone(snapshot.edges) : [],
+      current: snapshot.current || null,
+    };
+  } else return;
+
+  const nd = normalizeDesk(cand);
+  const put = (v) => clone(v);
+  if (area === 'lore') desk.lore.entries = put(nd.lore.entries);
+  else if (area === 'inv') {
+    desk.inventory.items = put(nd.inventory.items);
+    desk.inventory.money = put(nd.inventory.money);
+    desk.inventory.slots = put(nd.inventory.slots);
+  } else if (area === 'notes') desk.notes = put(nd.notes);
+  else if (area === 'quests') desk.quests = put(nd.quests);
+  else if (area === 'combat') desk.combat = put(nd.combat);
+  else if (area === 'world') desk.world = put(nd.world);
+  else if (area === 'char') {
+    desk.characters = put(nd.characters);
+    desk.activeCharacter = nd.activeCharacter;
+    desk.relations = put(nd.relations);
+  } else if (area === 'map') {
+    desk.map.nodes = put(nd.map.nodes);
+    desk.map.edges = put(nd.map.edges);
+    desk.map.current = nd.map.current && nd.map.nodes.some((n) => n.id === nd.map.current) ? nd.map.current : null;
   }
 }
 
@@ -1130,6 +1220,8 @@ export function parseCharacterCard(input) {
   try {
     const buf = input instanceof Uint8Array ? input : new Uint8Array(input);
     if (!buf.length) return null;
+    // карточка с аватаром в разумных пределах; гигантский файл повесит вкладку байт-в-байт сборкой строк
+    if (buf.length > 16 * 1024 * 1024) return null;
     if (buf[0] === 0x7b) { // '{' — JSON-файл
       return normalizeCard(JSON.parse(new TextDecoder().decode(buf)));
     }
@@ -1704,11 +1796,11 @@ export function safeParseArgs(raw) {
 export function assistantEnabled(desk, settings) {
   const d = normalizeDesk(desk);
   if (!d.assistant.configured) return false;
-  if (d.assistant.useMainKey) return !!settings.apiKey;
+  if (d.assistant.useMainKey) return !!settings?.apiKey;
   return !!d.assistant.apiKey;
 }
 
-export function buildAssistantPayload({ desk, settings, chatMessages, enabled = {} }) {
+export function buildAssistantPayload({ desk, chatMessages, enabled = {} }) {
   const d = normalizeDesk(desk);
   const as = d.assistant;
 
