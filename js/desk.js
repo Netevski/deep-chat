@@ -612,9 +612,20 @@ function inventoryBlocked(d) {
   return !!(active && active.invEnabled === false);
 }
 
+/** Стол уже нормализован на границах (boot/импорт/восстановление) — горячие пути
+    на каждый запрос не гоняют normalizeDesk по всему столу повторно. */
+function deskShapeOk(d) {
+  return !!d && typeof d === 'object'
+    && !!d.lore && Array.isArray(d.lore.entries)
+    && !!d.inventory && Array.isArray(d.inventory.items)
+    && !!d.map && Array.isArray(d.map.nodes)
+    && !!d.rng && !!d.assistant && !!d.perms;
+}
+const asIsDesk = (desk) => (deskShapeOk(desk) ? desk : normalizeDesk(desk));
+
 export function buildDeskContext(desk, { loreBudget = 6000, notesBudget, tablesBudget = 1500, totalBudget = 16000, recentText = '', enabled = {} } = {}) {
   const parts = [];
-  const d = normalizeDesk(desk);
+  const d = asIsDesk(desk);
 
   // Лорбук
   if (enabled.lore !== false && d.lore.entries.length) {
@@ -1236,7 +1247,7 @@ const SCHEMAS = {
 
 /** Набор инструментов с учётом прав: при 'manual' запись недоступна. */
 export function toolDefinitions(desk, { assistant = false, enabled = {} } = {}) {
-  const d = normalizeDesk(desk);
+  const d = asIsDesk(desk);
   const on = (key) => enabled[key] !== false;
   const tools = [];
   const perms = assistant ? { ...d.perms, ...(d.assistant.perms || {}) } : d.perms;

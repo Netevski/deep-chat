@@ -10,10 +10,9 @@ import { renderMarkdown, renderUserMarkup } from './markdown.js';
 import { $, $$, cssEsc, byDataId, clamp, escapeHtml, timeLabel, fileToDataUrl, tableToMarkdown, tableToCsv, copyText, download, safeName, dateStamp, hexToRgba } from './util.js';
 import { ico, emptyArt } from './icons.js';
 import { toast, uiConfirm, uiPrompt } from './dialog.js';
-import { clampCardText, cardsToolHtml, loreHtml, diceHtml, assistantHtml, tablesHtml, questsHtml, worldHtml, combatHtml } from './desk-ui.js';
 import { buildPayload, estimateTokens, toolsTokens, MSG_OVERHEAD } from './context.js';
-import { relationsSectionHtml, bindRelationDrag } from './graph-rel.js';
-import { invHtml as invToolHtml } from './inv-ui.js';
+// desk-ui.js / inv-ui.js / graph-rel.js грузятся лениво при первом открытии стола
+// (loadDeskModules ниже) — они не нужны для первого экрана чата.
 import {
   normalizeDesk, defaultDesk, buildDeskContext, toolDefinitions, runToolCall, safeParseArgs,
   queuePending, snapshotArea, restoreArea, pushJournal, describeOp, opArea, safeColor,
@@ -27,7 +26,7 @@ import {
 } from './ask.js';
 
 /* ------------------------------- helpers ------------------------------- */
-const APP_VERSION = '1.34.1';
+const APP_VERSION = '1.34.2';
 const BOOT_TS = Date.now();
 const dicePlayed = new Map();
 /** Экранирование для подстановки id в селекторы: битый id не должен ронять querySelector */
@@ -119,6 +118,18 @@ const trimWarned = new Set();
 // флаги рантайма не должны попадать в сохраняемый чат
 const summarizingChats = new Set();
 const isTouch = matchMedia('(hover: none)').matches;
+
+/** Столы нормализуются лениво: при старте — только текущий чат, остальные при первом открытии. */
+const normDesks = new WeakSet();
+function ensureDeskNormalized(chat) {
+  if (!chat) return;
+  if (!chat.desk) { chat.desk = defaultDesk(); normDesks.add(chat.desk); return; }
+  if (!normDesks.has(chat.desk)) {
+    try { chat.desk = normalizeDesk(chat.desk); }
+    catch (e) { console.warn('desk normalize failed for chat', chat.id, e); chat.desk = defaultDesk(); }
+    normDesks.add(chat.desk);
+  }
+}
 
 function currentChat() {
   return chats.find((c) => c.id === currentId) || null;
@@ -794,6 +805,32 @@ function aiBodyHtml(m) {
   return done(withStreamCaret(renderMarkdown(content), m, content));
 }
 
+/**
+ * Инкрементальный рендер длинного стрима: префикс до последней двойной границы
+ * блоков рендерится один раз и кэшируется на DOM-узле, каждый пейнт дорисовывает
+ * только хвост. Полный markdown растущего текста на каждый кадр — O(n²) на длинных ответах.
+ * Только для обычного (не reveal) стрима без tool-событий; иначе null — старый полный путь.
+ */
+function incrementalAiHtml(body, m) {
+  if (!m.pending || m._display !== undefined || !m.content || m.content.length < 3000) return null;
+  if ((m.events || []).some((e) => e && e.visible !== false)) return null;
+  const limit = Math.floor(m.content.length * 0.7);
+  let boundary = -1;
+  for (let i = limit; i > 0; i--) {
+    if (m.content.startsWith('\n\n', i)) { boundary = i; break; }
+  }
+  if (boundary < 800) return null;
+  const prefix = m.content.slice(0, boundary);
+  if (((prefix.match(/```/g) || []).length % 2) !== 0) return null; // граница внутри кода — не режем
+  const key = m.id + '|' + (m.vIndex || 0) + '|' + boundary + '|' + prefix.slice(0, 60) + '|' + prefix.slice(-60);
+  if (body._incKey !== key || !body._incPrefixHtml) {
+    body._incPrefixHtml = aiBodyHtml({ ...m, content: prefix, events: [], pending: false, _display: undefined, _smooth: undefined });
+    body._incKey = key;
+  }
+  return body._incPrefixHtml
+    + aiBodyHtml({ ...m, content: m.content.slice(boundary), events: [], pending: true, _display: undefined, _smooth: undefined });
+}
+
 const expandedMsgs = new Set();
 const seenMessages = new Set();
 const COLLAPSE_LIMIT = 1600;
@@ -1033,7 +1070,7 @@ function updateMessageNode(m) {
 
   const body = node.querySelector('.ai-body');
   if (body) {
-    const html = aiBodyHtml(m);
+    const html = incrementalAiHtml(body, m) ?? aiBodyHtml(m);
     if (body._lastHtml !== html) {
       captureAskState(body.querySelector('.ask-card.live'));
       body.innerHTML = html;
@@ -1137,9 +1174,13 @@ function renderAll({ keepScroll = true } = {}) {
 }
 
 let tagFilter = '';
+let chatListLimit = 80;
+let chatListKey = '';
 
 function renderChatList() {
   const q = (el.search.value || '').trim().toLowerCase();
+  const listKey = q + '|' + tagFilter;
+  if (listKey !== chatListKey) { chatListKey = listKey; chatListLimit = 80; }
   const list = [...chats]
     .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
     .filter((c) => {
@@ -1165,7 +1206,8 @@ function renderChatList() {
 
   const frag = document.createDocumentFragment();
   const seenFolders = new Set();
-  for (const c of list) {
+  const shownList = list.slice(0, chatListLimit);
+  for (const c of shownList) {
     if (c.folderId) {
       if (seenFolders.has(c.folderId)) continue;
       seenFolders.add(c.folderId);
@@ -1183,6 +1225,14 @@ function renderChatList() {
       continue;
     }
     frag.appendChild(chatRowEl(c));
+  }
+  if (list.length > shownList.length) {
+    const moreBtn = document.createElement('button');
+    moreBtn.type = 'button';
+    moreBtn.className = 'btn block chat-more';
+    moreBtn.dataset.chatMore = '1';
+    moreBtn.textContent = 'Показать ещё (' + (list.length - shownList.length) + ')';
+    frag.appendChild(moreBtn);
   }
   el.chatList.appendChild(frag);
 }
@@ -1270,6 +1320,7 @@ function openChat(id) {
   }
   currentId = id;
   const chat = currentChat();
+  ensureDeskNormalized(chat);
   el.input.value = chat?.draft || '';
   autoGrow();
   saveCurrent(currentId);
@@ -1532,7 +1583,8 @@ async function runCompletion(chat, asst) {
   const schedulePaint = () => {
     if (!raf) raf = requestAnimationFrame(paint);
     const now = Date.now();
-    if (now - lastSave > 2000) {
+    // промежуточные сейвы стриминга редкие: каждый пишет весь чат в IDB, а финальный — в finally
+    if (now - lastSave > 8000) {
       lastSave = now;
       saveChat(chat);
     }
@@ -1563,7 +1615,7 @@ async function runCompletion(chat, asst) {
           // текст периодически, иначе перезагрузка посреди генерации его теряет
           {
             const nowSave = Date.now();
-            if (nowSave - lastSave > 2000) { lastSave = nowSave; saveChat(chat); }
+            if (nowSave - lastSave > 8000) { lastSave = nowSave; saveChat(chat); }
           }
           if (!smoothOn && !pseudoOn) schedulePaint();
           else if (d.reasoning) schedulePaint(); // размышления показываем живьём и в reveal-режимах
@@ -1920,6 +1972,46 @@ let deskView = 'grid';
 let deskRaf = 0;
 let asstAbort = null;
 
+/** Ленивая загрузка UI-модулей стола: первый экран чата их не ждёт. */
+let deskUiMod = null;
+let invMod = null;
+let relMod = null;
+let deskModsPromise = null;
+let relDragBound = false;
+function loadDeskModules() {
+  if (!deskModsPromise) {
+    deskModsPromise = Promise.all([
+      import('./desk-ui.js'),
+      import('./inv-ui.js'),
+      import('./graph-rel.js'),
+    ]).then(([du, iv, gr]) => {
+      deskUiMod = du;
+      invMod = iv;
+      relMod = gr;
+      if (!relDragBound) {
+        relDragBound = true;
+        gr.bindRelationDrag({
+          body: elDeskBody(),
+          getChat: currentChat,
+          getDesk: deskOf,
+          save: saveChat,
+          render: renderDesk,
+          blocked: () => {
+            const dsk = deskOf(currentChat());
+            if (!dsk) return true;
+            if (settings.conceal && dsk.mode === 'immersion') return true;
+            return (dsk.relMode || 'view') !== 'edit';
+          },
+        });
+      }
+    }).catch((e) => {
+      console.warn('desk modules load failed', e);
+      deskModsPromise = null;
+    });
+  }
+  return deskModsPromise;
+}
+
 const elDesk = () => $('#desk');
 const elDeskBody = () => $('#deskBody');
 
@@ -2081,7 +2173,8 @@ function closeDesk() {
   d.style.removeProperty('transform');
   deskView = 'grid';
   setTimeout(() => {
-    if (!d.classList.contains('open')) { d.hidden = true; syncDesktopLayout(); }
+    // не прятать стол, если за время анимации пользователь ушёл в другой его экран
+    if (!d.classList.contains('open') && deskView === 'grid') { d.hidden = true; syncDesktopLayout(); }
   }, 280);
   syncDesktopLayout();
 }
@@ -2104,6 +2197,11 @@ function renderDesk() {
   const chat = currentChat() || ensureDeskChat();
   const desk = deskOf(chat);
   if (!desk) return;
+  if (elDesk().hidden) return;
+  if (!deskUiMod || !invMod) {
+    loadDeskModules().then(() => { if (!elDesk().hidden) renderDesk(); });
+    return;
+  }
 
   $('#deskTitle').textContent = DESK_TITLES[deskView] || 'Авторский стол';
   $('#deskSub').innerHTML = `<span>${escapeHtml(chat?.title || '')}</span>`;
@@ -2112,19 +2210,19 @@ function renderDesk() {
   const body = elDeskBody();
   const top = body.scrollTop;
   switch (deskView) {
-    case 'notebook': body.innerHTML = cardsToolHtml(desk, 'notebook'); break;
-    case 'notes': body.innerHTML = cardsToolHtml(desk, 'notes'); break;
-    case 'lore': body.innerHTML = loreHtml(desk, settings.ui); break;
-    case 'inv': body.innerHTML = invToolHtml(desk, escapeHtml, tagChips, settings.ui); break;
-    case 'dice': body.innerHTML = diceHtml(desk); break;
-    case 'tables': body.innerHTML = tablesHtml(desk); break;
-    case 'combat': body.innerHTML = combatHtml(desk); break;
+    case 'notebook': body.innerHTML = deskUiMod.cardsToolHtml(desk, 'notebook'); break;
+    case 'notes': body.innerHTML = deskUiMod.cardsToolHtml(desk, 'notes'); break;
+    case 'lore': body.innerHTML = deskUiMod.loreHtml(desk, settings.ui); break;
+    case 'inv': body.innerHTML = invMod.invHtml(desk, escapeHtml, tagChips, settings.ui); break;
+    case 'dice': body.innerHTML = deskUiMod.diceHtml(desk); break;
+    case 'tables': body.innerHTML = deskUiMod.tablesHtml(desk); break;
+    case 'combat': body.innerHTML = deskUiMod.combatHtml(desk); break;
     case 'character': body.innerHTML = characterHtml(desk); break;
     case 'map': body.innerHTML = mapHtml(desk); break;
-    case 'quests': body.innerHTML = questsHtml(desk, settings.ui); break;
-    case 'world': body.innerHTML = worldHtml(desk, settings.ui); break;
+    case 'quests': body.innerHTML = deskUiMod.questsHtml(desk, settings.ui); break;
+    case 'world': body.innerHTML = deskUiMod.worldHtml(desk, settings.ui); break;
     case 'cfg': body.innerHTML = deskCfgHtml(desk); break;
-    case 'assistant': body.innerHTML = assistantHtml(desk, settings); break;
+    case 'assistant': body.innerHTML = deskUiMod.assistantHtml(desk, settings); break;
     default: body.innerHTML = gridHtml(desk);
   }
   // Эксперименты/десктоп: быстрые вкладки (мобильный) или рельса инструментов (широкий экран)
@@ -2605,6 +2703,13 @@ function openSheetHtml(title, html) {
 
 /** Краткая история версий для кнопки «Что нового» в настройках. Новые записи — сверху. */
 const CHANGELOG = [
+  {
+    v: '1.34.2', date: '2026-12-13',
+    items: [
+      'Оптимизации: ленивая загрузка модулей стола, инкрементальный рендер стриминга, per-message хранилище IndexedDB, минифицированная сборка для Pages, скриншоты в WebP.',
+      'Фикс гонки закрытия стола: таймаут больше не прячет панель, если за время анимации открыли другой экран стола.',
+    ],
+  },
   {
     v: '1.34.1', date: '2026-12-13',
     items: [
@@ -3670,7 +3775,7 @@ function characterHtml(desk) {
         ${settings.ui?.avatars === false ? '' : c.avatar ? `<img class="char-avatar-img" src="${escapeHtml(c.avatar)}" alt="">` : `<span class="avatar"${c.color ? ` style="background:${escapeHtml(c.color)}"` : ''}>${escapeHtml(c.emoji || (c.name || '?').trim().charAt(0).toUpperCase())}</span>`}
         <div class="card-main">
           <div class="card-title">${c.id === active?.id ? '★ ' : ''}${escapeHtml(c.name || 'Без имени')}</div>
-          ${c.description ? clampCardText(c.description) : ''}
+          ${c.description && deskUiMod ? deskUiMod.clampCardText(c.description) : ''}
           <div class="card-meta">${(() => {
             const own = (desk.inventory.items || []).filter((i) => (i.owner || '') === c.id);
             const w = own.reduce((a, i) => a + (Number(i.weight) || 0) * (Number(i.qty) || 1), 0);
@@ -3735,7 +3840,7 @@ function characterHtml(desk) {
         <button class="mini-btn" data-a="abnew">＋ способность</button></div>
       ${abilities}` : ''}
 
-    ${relationsSectionHtml(desk, escapeHtml)}
+    ${relMod ? relMod.relationsSectionHtml(desk, escapeHtml) : ''}
     <p class="tool-hint">Активный персонаж попадает в контекст полностью; остальные — только по имени.</p>
   </div>`;
 }
@@ -5702,7 +5807,7 @@ function scheduleSyncPush() {
   if (!syncConfigured()) return;
   setMeta({ syncDirty: 1 });
   clearTimeout(syncTimer);
-  syncTimer = setTimeout(() => { syncNow(false); }, 20000);
+  syncTimer = setTimeout(() => { syncNow(false); }, 60000);
 }
 
 /**
@@ -6802,19 +6907,7 @@ function bindEvents() {
   });
   elDeskBody().addEventListener('click', deskAction);
 
-  bindRelationDrag({
-    body: elDeskBody(),
-    getChat: currentChat,
-    getDesk: deskOf,
-    save: saveChat,
-    render: renderDesk,
-    blocked: () => {
-      const dsk = deskOf(currentChat());
-      if (!dsk) return true;
-      if (settings.conceal && dsk.mode === 'immersion') return true;
-      return (dsk.relMode || 'view') !== 'edit';
-    },
-  });
+  // bindRelationDrag подключается в loadDeskModules() вместе с graph-rel.js
 
   let panDrag = null;
   const graphModeOf = (svg) => {
@@ -7176,6 +7269,11 @@ function bindEvents() {
   });
 
   el.chatList.addEventListener('click', (e) => {
+    if (e.target.closest('[data-chat-more]')) {
+      chatListLimit += 80;
+      renderChatList();
+      return;
+    }
     const folder = e.target.closest('[data-folder]');
     if (folder) {
       const id = folder.dataset.folder;
@@ -7753,14 +7851,12 @@ async function boot() {
   showSkeletonIfSlow();
   const loaded = await initChats();
   chats = loaded.chats;
-  chats.forEach((c) => {
-    // битый стол одного чата не должен кирпичить загрузку всего приложения
-    try { c.desk = c.desk ? normalizeDesk(c.desk) : defaultDesk(); }
-    catch (e) { console.warn('desk normalize failed for chat', c.id, e); c.desk = defaultDesk(); }
-  });
-
   if (!chats.some((c) => c.id === currentId)) currentId = chats[0]?.id || null;
   if (currentId) saveCurrent(currentId);
+  // битый стол одного чата не должен кирпичить загрузку всего приложения;
+  // нормализуем сейчас только текущий — остальные при первом открытии (ensureDeskNormalized)
+  for (const c of chats) { if (!c.desk) c.desk = defaultDesk(); }
+  ensureDeskNormalized(currentChat());
 
   hideSkeleton();
   bindSettings();

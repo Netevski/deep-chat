@@ -25,15 +25,33 @@ function b64decode(b64) {
   return out;
 }
 
+/**
+ * Выведенные ключи кэшируются в памяти на сессию: PBKDF2-600k на каждый
+ * авто-пуш — заметная нагрузка на телефоне. Ключ в кэше по (соль, хэш фразы),
+ * сама фраза в кэш не пишется. Соль шифрования стабильна на сессию устройства
+ * (случайная при первом использовании, хранится только в памяти) — для AES-GCM
+ * уникальность обеспечивает случайный IV каждого конверта.
+ */
+const keyCache = new Map();
+let sessionSalt = null;
+
 async function deriveKey(passphrase, salt) {
+  const passHash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(String(passphrase))))]
+    .map((b) => b.toString(16).padStart(2, '0')).join('');
+  const cacheKey = b64encode(salt) + '|' + passHash;
+  const cached = keyCache.get(cacheKey);
+  if (cached) return cached;
   const base = await crypto.subtle.importKey('raw', enc.encode(String(passphrase)), 'PBKDF2', false, ['deriveKey']);
-  return crypto.subtle.deriveKey(
+  const key = await crypto.subtle.deriveKey(
     { name: 'PBKDF2', salt, iterations: PBKDF2_ITERATIONS, hash: 'SHA-256' },
     base,
     { name: 'AES-GCM', length: 256 },
     false,
     ['encrypt', 'decrypt']
   );
+  if (keyCache.size > 4) keyCache.delete(keyCache.keys().next().value);
+  keyCache.set(cacheKey, key);
+  return key;
 }
 
 /**
@@ -44,7 +62,7 @@ async function deriveKey(passphrase, salt) {
  */
 export async function encryptSnapshot(payload, passphrase, opts = {}) {
   if (!passphrase) throw new Error('Нужна кодовая фраза');
-  const salt = opts.salt || crypto.getRandomValues(new Uint8Array(16));
+  const salt = opts.salt || (sessionSalt || (sessionSalt = crypto.getRandomValues(new Uint8Array(16))));
   const iv = opts.iv || crypto.getRandomValues(new Uint8Array(12));
   const key = await deriveKey(passphrase, salt);
   const cipher = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, enc.encode(JSON.stringify(payload)));

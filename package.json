@@ -1,6 +1,6 @@
 {
   "name": "deep-chat",
-  "version": "1.34.1",
+  "version": "1.34.2",
   "private": true,
   "description": "Deep Chat — PWA-клиент DeepSeek API со авторским столом для историй и РПГ",
   "scripts": {
@@ -8,12 +8,14 @@
     "test": "node test/logic.test.mjs",
     "test:ui": "node test/browser-check.mjs",
     "lint": "eslint .",
+    "build": "node scripts/build.mjs",
     "release": "node scripts/release.mjs"
   },
   "engines": {
     "node": ">=18.18"
   },
   "devDependencies": {
+    "esbuild": "^0.28.2",
     "eslint": "^9.39.5"
   }
 }

@@ -26,16 +26,24 @@ export function toolsTokens(tools) {
   }
 }
 
-/** Обрезает текст так, чтобы он уложился в лимит токенов (по оценке). */
+/** Обрезает текст так, чтобы он уложился в лимит токенов (по оценке).
+    Префиксные счётчики кириллицы дают O(1) оценку любого среза —
+    раньше каждый шаг бинарного поиска ре-сканировал строку целиком. */
 export function truncateToTokens(text, maxTokens) {
   const s = String(text || '');
   if (maxTokens <= 0) return '';
   if (estimateTokens(s) <= maxTokens) return s;
+  const pref = new Uint32Array(s.length + 1);
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    pref[i + 1] = pref[i] + (code >= 0x400 && code <= 0x4ff ? 1 : 0);
+  }
+  const est = (len) => Math.ceil(pref[len] / 2.2 + (len - pref[len]) / 3.6) + 1;
   let lo = 0;
   let hi = s.length;
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2);
-    if (estimateTokens(s.slice(0, mid)) <= maxTokens) lo = mid;
+    if (est(mid) <= maxTokens) lo = mid;
     else hi = mid - 1;
   }
   return s.slice(0, lo);
@@ -64,7 +72,9 @@ export function buildPayload(messages, opts = {}) {
   let used = sys.reduce((a, m) => a + estimateTokens(m.content) + MSG_OVERHEAD, 0);
 
   const all = Array.isArray(messages) ? messages : [];
-  const totalAll = used + all.reduce((a, m) => a + estimateTokens(m.content) + MSG_OVERHEAD, 0);
+  // токены каждого сообщения считаются один раз и переиспользуются ниже
+  const toks = all.map((m) => estimateTokens(m.content) + MSG_OVERHEAD);
+  const totalAll = used + toks.reduce((a, t) => a + t, 0);
 
   if (!autoTrim) {
     return { messages: [...sys, ...all], dropped: 0, estimated: totalAll, budget, note: '' };
@@ -75,8 +85,7 @@ export function buildPayload(messages, opts = {}) {
   // оставляя место хотя бы последнему сообщению.
   let truncatedSys = false;
   if (sys.length && used > budget) {
-    const lastMsg = all[all.length - 1];
-    const lastTokens = lastMsg ? estimateTokens(lastMsg.content) + MSG_OVERHEAD : 0;
+    const lastTokens = all.length ? toks[toks.length - 1] : 0;
     const room = Math.max(300, budget - lastTokens - 16);
     const cut = truncateToTokens(sys[0].content, room);
     if (cut.length < sys[0].content.length) {
@@ -91,7 +100,7 @@ export function buildPayload(messages, opts = {}) {
 
   for (let i = all.length - 1; i >= 0; i--) {
     const m = all[i];
-    const t = estimateTokens(m.content) + MSG_OVERHEAD;
+    const t = toks[i];
     if (used + t > budget && kept.length) {
       dropped = i + 1;
       break;
@@ -105,7 +114,7 @@ export function buildPayload(messages, opts = {}) {
   let truncated = false;
   if (kept.length === 1 && used > budget) {
     const last = kept[0];
-    const room = Math.max(200, budget - (used - estimateTokens(last.content) - MSG_OVERHEAD));
+    const room = Math.max(200, budget - (used - toks[toks.length - 1]));
     const cut = truncateToTokens(last.content, room);
     if (cut.length < String(last.content || '').length) {
       kept[0] = { ...last, content: cut + '\n\n[…текст обрезан по лимиту контекста]' };
