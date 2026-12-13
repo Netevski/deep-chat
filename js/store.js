@@ -44,6 +44,10 @@ export const DEFAULT_SETTINGS = {
   // Бюджет в единицах costCurrency по всем чатам; 0 = без предупреждения.
   // Предупреждение показывается один раз при переходе через порог.
   costLimit: 0,
+  // Синхронизация (Cloudflare Worker+KV): URL воркера и кодовая фраза.
+  // syncPass — секрет уровня API-ключа: в экспорты и синхронизацию не попадает.
+  syncUrl: '',
+  syncPass: '',
   autoTrim: true,
   conceal: false,
   accent: '',

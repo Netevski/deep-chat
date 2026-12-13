@@ -2316,6 +2316,23 @@ async function main() {
   await evaluate("document.querySelector('#expToggles [data-ui=\"commandPalette\"]').click()");
   await sleep(300);
   check('тумблер палитры сохраняется отдельно', await evaluate("JSON.parse(localStorage.getItem('dc.settings.v1') || '{}').ui?.commandPalette === true"));
+
+  check('поля синхронизации на месте', await evaluate("!!document.getElementById('skSyncUrl') && !!document.getElementById('skSyncPass') && !!document.getElementById('btnSyncNow')"));
+  await evaluate("document.getElementById('btnSyncNow').click()");
+  await sleep(500);
+  check('sync без адреса и фразы: статус-подсказка', await evaluate("(document.getElementById('syncStatus').textContent || '').includes('Заполните')"));
+  await evaluate(`(() => {
+    const set = (id, v) => { const elx = document.getElementById(id); elx.value = v; elx.dispatchEvent(new Event('input', { bubbles: true })); };
+    set('skSyncUrl', 'https://sync.example.workers.dev');
+    set('skSyncPass', 'test-pass-9');
+    window.__origFetch = window.fetch;
+    window.fetch = async () => { throw new TypeError('network down (mock)'); };
+    return true;
+  })()`);
+  await evaluate("document.getElementById('btnSyncNow').click()");
+  await sleep(1200);
+  check('sync с недостижимым воркером: ошибка в статусе', await evaluate("(document.getElementById('syncStatus').textContent || '').includes('Ошибка синхронизации')"));
+  await evaluate("window.fetch = window.__origFetch");
   await evaluate("document.getElementById('settings').hidden = true");
 
   await call('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });

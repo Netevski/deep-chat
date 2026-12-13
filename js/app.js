@@ -5,6 +5,7 @@ import {
 } from './store.js';
 import { streamChat, checkConnection, calcCost, formatCost } from './api.js';
 import { parseShareParams } from './share.js';
+import { encryptSnapshot, decryptSnapshot, normalizeSyncUrl, getSyncMeta, getSnapshot, putSnapshot } from './sync.js';
 import { renderMarkdown, renderUserMarkup } from './markdown.js';
 import { $, $$, cssEsc, byDataId, clamp, escapeHtml, timeLabel, fileToDataUrl, tableToMarkdown, tableToCsv, copyText, download, safeName, dateStamp, hexToRgba } from './util.js';
 import { ico, emptyArt } from './icons.js';
@@ -26,7 +27,7 @@ import {
 } from './ask.js';
 
 /* ------------------------------- helpers ------------------------------- */
-const APP_VERSION = '1.33.2';
+const APP_VERSION = '1.34.0';
 const BOOT_TS = Date.now();
 const dicePlayed = new Map();
 /** Экранирование для подстановки id в селекторы: битый id не должен ронять querySelector */
@@ -299,6 +300,7 @@ function saveChat(chat) {
         return;
       }
       flashSave('ok');
+      scheduleSyncPush();
       // Тихая деградация в store.js (IDB -> localStorage) должна быть видна:
       // у localStorage лимит ~5 МБ, длинные истории начнут теряться молча.
       if (storageMode() === 'local' && !storageWarned) {
@@ -1905,6 +1907,8 @@ async function deleteChat(id) {
     el.input.value = currentChat()?.draft || '';
   }
   await removeChat(c, chats);
+  addTombstone(id);
+  scheduleSyncPush();
   saveCurrent(currentId);
   renderAll();
   toast('Чат удалён');
@@ -2601,6 +2605,12 @@ function openSheetHtml(title, html) {
 
 /** Краткая история версий для кнопки «Что нового» в настройках. Новые записи — сверху. */
 const CHANGELOG = [
+  {
+    v: '1.34.0', date: '2026-12-13',
+    items: [
+      'Синхронизация устройств через Cloudflare Worker + KV: шифрованный снимок по кодовой фразе, автоматическая выгрузка после изменений и подтяжка при старте (Настройки → Данные и копии).',
+    ],
+  },
   {
     v: '1.33.2', date: '2026-12-13',
     items: [
@@ -5433,6 +5443,8 @@ function fillSettingsForm() {
   if ($('#skPriceCache')) $('#skPriceCache').value = settings.priceCache ? String(settings.priceCache) : '';
   if ($('#skCostCurrency')) $('#skCostCurrency').value = settings.costCurrency || '$';
   if ($('#skCostLimit')) $('#skCostLimit').value = settings.costLimit ? String(settings.costLimit) : '';
+  if ($('#skSyncUrl')) $('#skSyncUrl').value = settings.syncUrl || '';
+  if ($('#skSyncPass')) $('#skSyncPass').value = settings.syncPass || '';
   $('#skSys').value = settings.systemPrompt || '';
   $('#skAutoTrim').checked = settings.autoTrim !== false;
   if ($('#skAutoSummary')) $('#skAutoSummary').checked = settings.autoSummary === true;
@@ -5657,6 +5669,134 @@ function downloadBookHtml(chat) {
     + toc + '\n' + parts.join('\n') + '\n</main></body>\n</html>';
   download(`${safeName(chat.title)}.html`, doc, 'text/html');
   toast('HTML-книга сохранена');
+}
+
+/* --------------------------- синхронизация (Cloudflare KV) --------------------------- */
+
+let syncTimer = null;
+let syncRunning = false;
+
+function setSyncStatus(txt) {
+  const elx = document.getElementById('syncStatus');
+  if (elx) elx.textContent = txt || '';
+}
+function syncConfigured() {
+  return !!(settings.syncUrl?.trim() && settings.syncPass);
+}
+function getTombstones() {
+  const t = getMeta().syncTombstones;
+  return Array.isArray(t) ? t.filter((x) => x && typeof x.id === 'string' && Number.isFinite(Number(x.ts))) : [];
+}
+function addTombstone(id) {
+  const list = getTombstones().filter((x) => x.id !== id);
+  list.push({ id, ts: Date.now() });
+  setMeta({ syncTombstones: list.slice(-500) });
+}
+function scheduleSyncPush() {
+  if (!syncConfigured()) return;
+  setMeta({ syncDirty: 1 });
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(() => { syncNow(false); }, 20000);
+}
+
+/**
+ * Синхронизация: сначала подтягиваем облачный снимок (если он новее последнего
+ * синхронизированного), сливаем по чатам и tombstones, затем выгружаем свой.
+ * @param {boolean} manual — ручной запуск: форсируем проверку облака и пуш
+ */
+async function syncNow(manual = false) {
+  if (syncRunning) return false;
+  const base = normalizeSyncUrl(settings.syncUrl);
+  const pass = settings.syncPass || '';
+  if (!base || !pass) {
+    if (manual) {
+      setSyncStatus('Заполните адрес воркера и кодовую фразу');
+      toast('Сначала укажите адрес воркера и кодовую фразу в «Данные и копии»');
+    }
+    return false;
+  }
+  syncRunning = true;
+  setSyncStatus('Синхронизация…');
+  try {
+    if (manual && pass.length < 8) toast('Кодовая фраза короткая — защищённость снимка целиком на ней', 4000);
+    const head = await getSyncMeta(base, pass);
+    const lastAt = Number(getMeta().syncLastAt) || 0;
+    let mergedChanged = false;
+
+    if (head.exists && (manual || head.updatedAt > lastAt)) {
+      const env = await getSnapshot(base, pass);
+      if (env) {
+        let payload;
+        try {
+          payload = await decryptSnapshot(env, pass);
+        } catch {
+          throw new Error('Не удалось расшифровать снимок — проверьте кодовую фразу');
+        }
+        const remoteChats = (Array.isArray(payload.chats) ? payload.chats : [])
+          .filter((raw) => raw && typeof raw === 'object' && typeof raw.id === 'string' && Array.isArray(raw.messages))
+          .map((raw) => {
+            const c = normalize(raw);
+            c.desk = raw.desk ? normalizeDesk(raw.desk) : defaultDesk();
+            return c;
+          });
+        const remoteTombs = Array.isArray(payload.deleted)
+          ? payload.deleted.filter((x) => x && typeof x.id === 'string' && Number.isFinite(Number(x.ts)))
+          : [];
+        const tombMap = new Map();
+        for (const t of [...getTombstones(), ...remoteTombs]) {
+          const ts = Number(t.ts);
+          if (!tombMap.has(t.id) || ts > tombMap.get(t.id)) tombMap.set(t.id, ts);
+        }
+        const byId = new Map(chats.map((c) => [c.id, c]));
+        for (const rc of remoteChats) {
+          const loc = byId.get(rc.id);
+          if (!loc || (rc.updatedAt || 0) > (loc.updatedAt || 0)) {
+            byId.set(rc.id, rc);
+            if (!loc || JSON.stringify(loc) !== JSON.stringify(rc)) mergedChanged = true;
+          }
+        }
+        for (const [id, ts] of tombMap) {
+          const c = byId.get(id);
+          if (c && (c.updatedAt || 0) <= ts) { byId.delete(id); mergedChanged = true; }
+        }
+        setMeta({ syncTombstones: [...tombMap.entries()].map(([id, ts]) => ({ id, ts })).slice(-500) });
+        if (mergedChanged) {
+          chats = [...byId.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+          if (currentId && !chats.some((c) => c.id === currentId)) currentId = chats[0]?.id || null;
+          const savedOk = await saveChats(chats);
+          if (savedOk === false) throw new Error('Не удалось сохранить после синхронизации (хранилище переполнено)');
+          saveCurrent(currentId);
+          renderAll();
+        }
+      }
+    }
+
+    const needPush = manual || getMeta().syncDirty === 1 || mergedChanged || !head.exists;
+    if (needPush) {
+      const payload = {
+        app: 'deep-chat',
+        version: 2,
+        exportedAt: new Date().toISOString(),
+        chats: chats.map(scrubbedForExport),
+        deleted: getTombstones(),
+      };
+      const envelope = await encryptSnapshot(payload, pass);
+      await putSnapshot(base, pass, envelope);
+      setMeta({ syncLastAt: envelope.updatedAt, syncDirty: 0 });
+    } else {
+      setMeta({ syncLastAt: Math.max(lastAt, head.updatedAt || 0) });
+    }
+    setSyncStatus('Синхронизировано ' + new Date().toLocaleTimeString('ru-RU'));
+    if (manual) toast('Синхронизация выполнена');
+    return true;
+  } catch (e) {
+    console.warn('sync failed', e);
+    setSyncStatus('Ошибка синхронизации: ' + (e.message || String(e)));
+    if (manual) toast('Синхронизация не удалась: ' + (e.message || e), 5000);
+    return false;
+  } finally {
+    syncRunning = false;
+  }
 }
 
 function exportAll() {
@@ -6325,6 +6465,10 @@ function bindSettings() {
     out.textContent = res.message;
   });
 
+  $('#skSyncUrl')?.addEventListener('input', (e) => save({ syncUrl: e.target.value.trim() }));
+  $('#skSyncPass')?.addEventListener('input', (e) => save({ syncPass: e.target.value }));
+  $('#btnSyncNow')?.addEventListener('click', () => syncNow(true));
+
   $('#btnBackup').addEventListener('click', exportAll);
   $('#btnBackupDrawer').addEventListener('click', exportAll);
   $('#btnDiagnostics')?.addEventListener('click', async () => {
@@ -6372,13 +6516,14 @@ function bindSettings() {
   $('#btnSettingsExport')?.addEventListener('click', () => {
     const copy = { ...settings };
     delete copy.apiKey;
+    delete copy.syncPass;
     const blob = new Blob([JSON.stringify({ v: 1, settings: copy }, null, 2)], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
     a.download = 'deep-chat-settings.json';
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 1500);
-    toast('Настройки сохранены в файл (без API-ключа)');
+    toast('Настройки сохранены в файл (без ключей)');
   });
 
   $('#btnSettingsImport')?.addEventListener('click', () => $('#settingsImportFile')?.click());
@@ -6393,7 +6538,7 @@ function bindSettings() {
       // принимаем только известные поля с совпадающими типами; apiKey из файла не берём
       const clean = {};
       for (const [k, def] of Object.entries(DEFAULT_SETTINGS)) {
-        if (k === 'apiKey' || !(k in src)) continue;
+        if (k === 'apiKey' || k === 'syncPass' || !(k in src)) continue;
         const val = src[k];
         if (def && typeof def === 'object' && !Array.isArray(def)) {
           if (val && typeof val === 'object') clean[k] = { ...def, ...val };
@@ -6484,12 +6629,14 @@ function bindSettings() {
   $('#btnClearAll').addEventListener('click', async () => {
     if (guardBusy()) return;
     if (!(await uiConfirm('Удалить все чаты? Сначала лучше скачать резервную копию.'))) return;
+    for (const c of chats) addTombstone(c.id);
     chats = [];
     currentId = null;
     await clearChats();
     saveCurrent(null);
     renderAll();
     closeSettings();
+    scheduleSyncPush();
     toast('Все чаты удалены');
   });
 }
@@ -7662,6 +7809,7 @@ async function boot() {
   updateSendState();
   refreshBackupNote();
   showCoachIfFirst();
+  if (syncConfigured()) setTimeout(() => { syncNow(false); }, 1500);
 
   const verEl = $('#appVersion');
   if (verEl) verEl.textContent = `v${APP_VERSION}`;

@@ -17,6 +17,7 @@ import {
 } from '../js/ask.js';
 import { normalize as normalizeChat } from '../js/store.js';
 import { parseShareParams } from '../js/share.js';
+import { encryptSnapshot, decryptSnapshot, normalizeSyncUrl, getSyncMeta, getSnapshot, putSnapshot } from '../js/sync.js';
 
 let pass = 0;
 let fail = 0;
@@ -1207,6 +1208,55 @@ console.log('\n== Аудит-2: свежие находки (импорт, пр�
   } catch (e) { streamErr = e; }
   ok('стрим: обрыв чтения пробрасывается ошибкой', streamErr instanceof ApiError && /оборвалось/.test(streamErr.message), String(streamErr));
   ok('стрим: частичный контент при этом доставлен', gotParts.some((p) => p.content === 'половина'));
+  globalThis.fetch = original;
+}
+
+console.log('\n== Синхронизация: шифрование и транспорт ==');
+{
+  const payload = { app: 'deep-chat', chats: [{ id: 'c1', title: 'Тест' }], deleted: [{ id: 'old1', ts: 123 }] };
+  const env1 = await encryptSnapshot(payload, 'correct horse battery', { updatedAt: 1700000000000 });
+  ok('конверт: magic и updatedAt на месте', env1.magic === 'deepchat-sync-v1' && env1.updatedAt === 1700000000000 && typeof env1.data === 'string' && env1.data.length > 20);
+  const back = await decryptSnapshot(env1, 'correct horse battery');
+  ok('roundtrip: payload восстановлен точно', JSON.stringify(back) === JSON.stringify(payload));
+  let wrongThrew = false;
+  try { await decryptSnapshot(env1, 'не та фраза'); } catch { wrongThrew = true; }
+  ok('неверная фраза: расшифровка падает', wrongThrew);
+  let emptyThrew = false;
+  try { await encryptSnapshot(payload, ''); } catch { emptyThrew = true; }
+  ok('пустая фраза: шифрование запрещено', emptyThrew);
+  ok('normalizeSyncUrl срезает слэши и пробелы', normalizeSyncUrl(' https://sync.example.workers.dev/// ') === 'https://sync.example.workers.dev');
+
+  // транспорт: мок KV-воркера (meta/put/get, 404 до первой загрузки)
+  const kvStore = new Map();
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    const auth = init.headers?.Authorization || '';
+    const pass = auth.startsWith('Bearer ') ? auth.slice(7) : '';
+    if (!pass) return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401, headers: { 'content-type': 'application/json' } });
+    const key = 'snap:' + pass;
+    if (init.method === 'PUT') {
+      kvStore.set(key, init.body);
+      return new Response(JSON.stringify({ ok: true }), { headers: { 'content-type': 'application/json' } });
+    }
+    if (!kvStore.has(key)) return new Response(JSON.stringify({ exists: false, updatedAt: 0 }), { status: 404, headers: { 'content-type': 'application/json' } });
+    const stored = kvStore.get(key);
+    if (u.includes('meta=1')) {
+      const parsed = JSON.parse(stored);
+      return new Response(JSON.stringify({ exists: true, updatedAt: parsed.updatedAt }), { headers: { 'content-type': 'application/json' } });
+    }
+    return new Response(stored, { headers: { 'content-type': 'application/json' } });
+  };
+  const meta0 = await getSyncMeta('https://sync.example', 'pass-1');
+  ok('транспорт: meta до загрузки — exists=false', meta0.exists === false && meta0.updatedAt === 0);
+  ok('транспорт: get до загрузки — null', (await getSnapshot('https://sync.example', 'pass-1')) === null);
+  await putSnapshot('https://sync.example/', 'pass-1', env1);
+  const meta1 = await getSyncMeta('https://sync.example', 'pass-1');
+  ok('транспорт: meta после загрузки отдаёт updatedAt', meta1.exists === true && meta1.updatedAt === 1700000000000);
+  const gotEnv = await getSnapshot('https://sync.example', 'pass-1');
+  const gotPayload = await decryptSnapshot(gotEnv, 'correct horse battery');
+  ok('транспорт: снимок долетел и расшифровался', gotPayload.chats[0].title === 'Тест' && gotPayload.deleted[0].id === 'old1');
+  ok('транспорт: чужой ключ видит 404/null', (await getSnapshot('https://sync.example', 'pass-2')) === null);
   globalThis.fetch = original;
 }
 
