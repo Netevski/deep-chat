@@ -95,7 +95,7 @@ async function syncError(res) {
 
 /** Мета без тела снимка: {exists, updatedAt}. */
 export async function getSyncMeta(baseUrl, passphrase) {
-  const res = await fetch(`${normalizeSyncUrl(baseUrl)}/sync?meta=1`, { headers: syncHeaders(passphrase) });
+  const res = await fetch(`${normalizeSyncUrl(baseUrl)}/sync?meta=1`, { headers: syncHeaders(passphrase), cache: 'no-store' });
   if (res.status === 404) return { exists: false, updatedAt: 0 };
   if (!res.ok) throw await syncError(res);
   return res.json();
@@ -103,7 +103,7 @@ export async function getSyncMeta(baseUrl, passphrase) {
 
 /** Полный конверт снимка или null, если его ещё нет. */
 export async function getSnapshot(baseUrl, passphrase) {
-  const res = await fetch(`${normalizeSyncUrl(baseUrl)}/sync`, { headers: syncHeaders(passphrase) });
+  const res = await fetch(`${normalizeSyncUrl(baseUrl)}/sync`, { headers: syncHeaders(passphrase), cache: 'no-store' });
   if (res.status === 404) return null;
   if (!res.ok) throw await syncError(res);
   return res.json();

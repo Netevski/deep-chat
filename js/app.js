@@ -27,7 +27,7 @@ import {
 } from './ask.js';
 
 /* ------------------------------- helpers ------------------------------- */
-const APP_VERSION = '1.34.0';
+const APP_VERSION = '1.34.1';
 const BOOT_TS = Date.now();
 const dicePlayed = new Map();
 /** Экранирование для подстановки id в селекторы: битый id не должен ронять querySelector */
@@ -2605,6 +2605,12 @@ function openSheetHtml(title, html) {
 
 /** Краткая история версий для кнопки «Что нового» в настройках. Новые записи — сверху. */
 const CHANGELOG = [
+  {
+    v: '1.34.1', date: '2026-12-13',
+    items: [
+      'Усиление синхронизации: снимок при выгрузке всегда получает метку времени не раньше облачного (страховка от расхождения часов устройств), ответы синхронизации не кэшируются.',
+    ],
+  },
   {
     v: '1.34.0', date: '2026-12-13',
     items: [
@@ -5763,6 +5769,7 @@ async function syncNow(manual = false) {
         if (mergedChanged) {
           chats = [...byId.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
           if (currentId && !chats.some((c) => c.id === currentId)) currentId = chats[0]?.id || null;
+          el.input.value = currentChat()?.draft || '';
           const savedOk = await saveChats(chats);
           if (savedOk === false) throw new Error('Не удалось сохранить после синхронизации (хранилище переполнено)');
           saveCurrent(currentId);
@@ -5780,7 +5787,8 @@ async function syncNow(manual = false) {
         chats: chats.map(scrubbedForExport),
         deleted: getTombstones(),
       };
-      const envelope = await encryptSnapshot(payload, pass);
+      // монотонный updatedAt: если часы этого устройства отстают, снимок всё равно новее облачного
+      const envelope = await encryptSnapshot(payload, pass, { updatedAt: Math.max(Date.now(), (head?.updatedAt || 0) + 1) });
       await putSnapshot(base, pass, envelope);
       setMeta({ syncLastAt: envelope.updatedAt, syncDirty: 0 });
     } else {

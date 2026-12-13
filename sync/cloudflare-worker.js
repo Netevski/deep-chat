@@ -36,7 +36,7 @@ const MAX_BODY = 26 * 1024 * 1024; // лимит значения KV — 25 Ми
 function jsonRes(obj, status = 200) {
   return new Response(JSON.stringify(obj), {
     status,
-    headers: { ...cors, 'content-type': 'application/json' },
+    headers: { ...cors, 'content-type': 'application/json', 'cache-control': 'no-store' },
   });
 }
 
@@ -81,7 +81,7 @@ export default {
       }
       return new Response(val, {
         status: 200,
-        headers: { ...cors, 'content-type': 'application/json' },
+        headers: { ...cors, 'content-type': 'application/json', 'cache-control': 'no-store' },
       });
     }
 
