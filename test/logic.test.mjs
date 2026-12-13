@@ -1225,6 +1225,8 @@ console.log('\n== CSP и разметка ==');
   const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.webmanifest', import.meta.url), 'utf8'));
   ok('manifest: share_target задан', manifest.share_target?.action === './index.html' && manifest.share_target?.params?.text === 'text');
   ok('кнопка чейнджлога есть в настройках', html.includes('id="btnChangelog"'));
+  const swText = fs.readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
+  ok('SW: код и навигация ревалидируются (no-cache), прекэш без cache.add', swText.includes("cache: 'no-cache'") && !swText.includes('cache.add('));
 }
 
 console.log(`\n──────────────────────────────\n  PASS: ${pass}   FAIL: ${fail}\n`);

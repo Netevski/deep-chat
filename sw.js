@@ -1,9 +1,10 @@
 /* Deep Chat — service worker: офлайн-кэш оболочки приложения.
    Запросы к API и к прокси не кэшируются и не перехватываются.
-   JS/CSS всегда сначала берутся из сети — иначе после обновления
-   браузер может смешать новый index.html со старым app.js. */
+   JS/CSS и навигация всегда сначала ревалидируются с сервера (no-cache) —
+   иначе HTTP-кэш CDN (max-age=600 на Pages) первые минуты после деплоя
+   смешивает новый index.html со старым app.js: разметка новая, кода нет. */
 
-const CACHE = 'deepchat-v61';
+const CACHE = 'deepchat-v62';
 const ASSETS = [
   './',
   './index.html',
@@ -35,8 +36,14 @@ const ASSETS = [
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE)
-      // по-ассетно: один переименованный/404 файл не должен оставлять пустой кэш при живом воркере
-      .then((cache) => Promise.allSettled(ASSETS.map((a) => cache.add(a))))
+      // по-ассетно: один переименованный/404 файл не должен оставлять пустой кэш при живом воркере.
+      // no-cache: прекэш свежего SW не должен наполниться старыми файлами из HTTP-кэша
+      // (Pages отдаёт ассеты с max-age=600 — в первые минуты после деплоя там старый код).
+      .then((cache) => Promise.allSettled(ASSETS.map((a) =>
+        fetch(a, { cache: 'no-cache' })
+          .then((res) => { if (res && res.ok) return cache.put(a, res.clone()); })
+          .catch(() => undefined)
+      )))
       .then(() => self.skipWaiting())
   );
 });
@@ -59,10 +66,12 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;      // API — напрямую
   if (url.pathname.startsWith('/api/')) return;          // локальный прокси — напрямую
 
-  // Навигация: сеть, при офлайне — кэш
+  // Навигация: сеть, при офлайне — кэш.
+  // no-cache: иначе первые минуты после деплоя HTML может приехать из HTTP-кэша
+  // CDN (max-age=600) и не совпасть по версии с js ниже.
   if (req.mode === 'navigate') {
     event.respondWith(
-      fetch(req)
+      fetch(url.href, { cache: 'no-cache' })
         .then((res) => {
           // только успешную навигацию кладём в офлайн-кэш: 404/500 как index.html ломали бы офлайн
           if (res && res.ok) {
@@ -76,10 +85,12 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Код приложения: сначала сеть (свежесть важнее), при офлайне — кэш
+  // Код приложения: сначала сеть с ревалидацией (no-cache), иначе HTTP-кэш CDN
+  // первые минуты после деплоя отдаёт старый app.js к новому index.html —
+  // кнопка видна, а обработчика в старом коде нет. При офлайне — кэш.
   if (isCode(url.pathname)) {
     event.respondWith(
-      fetch(req)
+      fetch(url.href, { cache: 'no-cache' })
         .then((res) => {
           if (res && res.ok) {
             const copy = res.clone();
