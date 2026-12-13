@@ -2331,6 +2331,8 @@ async function main() {
   check('палитра фильтрует по запросу', await evaluate("(document.getElementById('palList').innerText || '').includes('Лорбук')"));
   await evaluate("document.getElementById('deskEditor').hidden = true");
   await call('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+  await sleep(600);
+  check('narrow again: drawer скрыт после ресайза с широкого экрана', await evaluate("document.getElementById('drawer').hidden === true && !document.body.classList.contains('wide-desktop')"));
 
   console.log('\n== Ошибки консоли ==');
   const realErrors = pageErrors.filter((e) => !/favicon|manifest|net::ERR|Download/.test(e));

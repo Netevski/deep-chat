@@ -26,7 +26,7 @@ import {
 } from './ask.js';
 
 /* ------------------------------- helpers ------------------------------- */
-const APP_VERSION = '1.33.0';
+const APP_VERSION = '1.33.1';
 const BOOT_TS = Date.now();
 const dicePlayed = new Map();
 /** Экранирование для подстановки id в селекторы: битый id не должен ронять querySelector */
@@ -2602,6 +2602,12 @@ function openSheetHtml(title, html) {
 /** Краткая история версий для кнопки «Что нового» в настройках. Новые записи — сверху. */
 const CHANGELOG = [
   {
+    v: '1.33.1', date: '2026-12-13',
+    items: [
+      'Фикс ресайза: при возврате окна с широкого экрана на узкий панель чатов больше не остаётся невидимым слоем поверх приложения.',
+    ],
+  },
+  {
     v: '1.33.0', date: '2026-12-13',
     items: [
       'Пресеты интерфейса в настройках: Минимальный, Обычный и Полный — одним нажатием.',
@@ -2877,10 +2883,12 @@ function openVersionDiff(msgId) {
       return '<span class="' + cls + '">' + escapeHtml(tok) + '</span>';
     }).join('');
   };
+  const prevV = vs[prevIdx] || {};
+  const currV = vs[curIdx] || {};
   const html = '<p class="tool-hint">Подсветка по словам без учёта порядка: <span class="vd-add">новое</span> — только во второй версии, <span class="vd-del">убрано</span> — только в первой.</p>'
     + '<div class="vdiff-grid">'
-    + '<div class="vdiff-col"><h4>Версия ' + (prevIdx + 1) + '</h4><div class="vdiff-text">' + render(vs[prevIdx].content, vs[curIdx].content, 'vd-del') + '</div></div>'
-    + '<div class="vdiff-col"><h4>Версия ' + (curIdx + 1) + '</h4><div class="vdiff-text">' + render(vs[curIdx].content, vs[prevIdx].content, 'vd-add') + '</div></div>'
+    + '<div class="vdiff-col"><h4>Версия ' + (prevIdx + 1) + '</h4><div class="vdiff-text">' + render(prevV.content, currV.content, 'vd-del') + '</div></div>'
+    + '<div class="vdiff-col"><h4>Версия ' + (curIdx + 1) + '</h4><div class="vdiff-text">' + render(currV.content, prevV.content, 'vd-add') + '</div></div>'
     + '</div>';
   openSheetHtml('Сравнение версий', html);
 }
@@ -3068,9 +3076,16 @@ function bindNewUiWidgets() {
   initTocScrubber();
   bindLayoutResizers();
   mqWide.addEventListener?.('change', () => {
-    if (mqWide.matches && el.drawer.hidden) el.drawer.hidden = false;
+    if (mqWide.matches) {
+      if (el.drawer.hidden) el.drawer.hidden = false;
+    } else {
+      // обратно на узкий экран: drawer снова оверлей — прячем, иначе пустой
+      // контейнер на весь экран перехватывал бы тапы при уехавшей панели
+      el.drawer.hidden = true;
+      el.drawer.classList.remove('open');
+    }
     syncDesktopLayout();
-    if (mqWide.matches) renderDesk();
+    if (!elDesk().hidden) renderDesk();
   });
 }
 
