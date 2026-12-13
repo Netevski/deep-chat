@@ -26,7 +26,7 @@ import {
 } from './ask.js';
 
 /* ------------------------------- helpers ------------------------------- */
-const APP_VERSION = '1.32.1';
+const APP_VERSION = '1.32.2';
 const BOOT_TS = Date.now();
 const dicePlayed = new Map();
 /** Экранирование для подстановки id в селекторы: битый id не должен ронять querySelector */
@@ -2574,6 +2574,89 @@ function openSheetHtml(title, html) {
   $('#editorTitle').textContent = title;
   $('#editorBody').innerHTML = html;
   $('#deskEditor').hidden = false;
+}
+
+/** Краткая история версий для кнопки «Что нового» в настройках. Новые записи — сверху. */
+const CHANGELOG = [
+  {
+    v: '1.32.2', date: '2026-12-13',
+    items: [
+      'Кнопка «Что нового» в настройках — эта самая история версий.',
+    ],
+  },
+  {
+    v: '1.32.1', date: '2026-12-13',
+    items: [
+      'Исправления по аудиту: битый импорт больше не ломает загрузку приложения и сам чат.',
+      'Права модели не открываются на мусоре из импорта; ключ помощника не попадает в резервные копии.',
+      'Импорт стола — с подтверждением; честное «не сохранено» при переполнении хранилища.',
+      'Обрыв стрима больше не выдаётся за завершённый ответ.',
+    ],
+  },
+  {
+    v: '1.32.0', date: '2026-12-13',
+    items: [
+      'Учёт стоимости: цены за токены, валюта и бюджет — в настройках; суммы в статистике чата.',
+      'Текст из системного «Поделиться» приходит в черновик нового чата.',
+      'Усилены CSP, локальный сервер и прокси; добавлен CI и линтер.',
+      'app.js порезан на модули: утилиты, иконки, диалоги, рендереры стола.',
+    ],
+  },
+  {
+    v: '1.31.1', date: '2026-12-12',
+    items: [
+      'Аудит сырого запроса: экран «Что видит модель» показывает точный payload.',
+    ],
+  },
+  {
+    v: '1.30.1', date: '2026-12-11',
+    items: [
+      'Страницы настроек по категориям, окно виртуализации 120 сообщений, тумблер фона.',
+      'Мобильные и перф-фиксы.',
+    ],
+  },
+  {
+    v: '1.28.6', date: '2026-12-11',
+    items: [
+      'Оформление сообщений, мобильный аудит, таблицы и анимации.',
+    ],
+  },
+  {
+    v: '1.28.0', date: '2026-12-10',
+    items: [
+      'Псевдо-стриминг, фон карты, таблицы случайных событий, свои диалоги.',
+    ],
+  },
+  {
+    v: '1.27.1', date: '2026-12-10',
+    items: [
+      'Пошаговый опросник, настройки по категориям, виртуализация длинных чатов.',
+    ],
+  },
+  {
+    v: '1.26.1', date: '2026-12-09',
+    items: [
+      'Опросник ask_user, права ИИ на стол и надёжность хранения.',
+    ],
+  },
+];
+
+function openChangelog() {
+  const html = '<div class="changelog">'
+    + CHANGELOG.map((entry) => {
+      const current = entry.v === APP_VERSION;
+      return '<div class="card"><div class="card-main">'
+        + '<div class="card-title">v' + escapeHtml(entry.v)
+        + ' <span class="card-meta">' + escapeHtml(entry.date) + '</span>'
+        + (current ? ' <span class="badge">сейчас</span>' : '')
+        + '</div>'
+        + '<ul class="changelog-list">'
+        + entry.items.map((item) => '<li>' + escapeHtml(item) + '</li>').join('')
+        + '</ul>'
+        + '</div></div>';
+    }).join('')
+    + '</div>';
+  openSheetHtml('Что нового', html);
 }
 
 /* ------------------------------ вызов инструментов ------------------------------ */
@@ -5708,6 +5791,7 @@ function bindSettings() {
   });
 
   $('#btnUpdate').addEventListener('click', forceUpdate);
+  $('#btnChangelog')?.addEventListener('click', openChangelog);
   $('#btnImport').addEventListener('click', () => $('#importFile').click());
   $('#importFile').addEventListener('change', async (e) => {
     const file = e.target.files?.[0];

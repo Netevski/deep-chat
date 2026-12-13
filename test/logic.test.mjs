@@ -1224,6 +1224,7 @@ console.log('\n== CSP и разметка ==');
   ok('theme-boot читает сохранённую тему', boot.includes('dc.settings.v1'));
   const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.webmanifest', import.meta.url), 'utf8'));
   ok('manifest: share_target задан', manifest.share_target?.action === './index.html' && manifest.share_target?.params?.text === 'text');
+  ok('кнопка чейнджлога есть в настройках', html.includes('id="btnChangelog"'));
 }
 
 console.log(`\n──────────────────────────────\n  PASS: ${pass}   FAIL: ${fail}\n`);

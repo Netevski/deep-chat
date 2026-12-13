@@ -2289,6 +2289,13 @@ async function main() {
   check('query очищен из адреса после шаринга', (await evaluate("location.search")) === '');
   check('под шаринг создан новый пустой чат', (await evaluate("document.querySelectorAll('.msg').length")) === 0);
 
+  await evaluate("document.getElementById('btnChangelog').click()");
+  await sleep(500);
+  check('кнопка «Что нового» открывает шит', await evaluate("document.getElementById('editorTitle').textContent === 'Что нового' && document.getElementById('deskEditor').hidden === false"));
+  check('чейнджлог содержит текущую версию', await evaluate("/v1\\.32\\.\\d+/.test(document.getElementById('editorBody').innerText)"));
+  check('чейнджлог содержит прошлые версии', await evaluate("document.getElementById('editorBody').innerText.includes('1.32.0') && document.getElementById('editorBody').innerText.includes('Учёт стоимости')"));
+  await evaluate("document.getElementById('deskEditor').hidden = true");
+
   console.log('\n== Ошибки консоли ==');
   const realErrors = pageErrors.filter((e) => !/favicon|manifest|net::ERR|Download/.test(e));
   check('нет JS-исключений', realErrors.length === 0, realErrors.join(' | ').slice(0, 300));

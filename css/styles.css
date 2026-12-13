@@ -1226,6 +1226,10 @@ html.scrolling :where(.topbar, .composer, .minimap) {
   font-size: 30px; background: var(--elev-2); border: 2px solid var(--line);
 }
 .detail-actions { display: flex; gap: 8px; margin-top: 6px; flex-wrap: wrap; }
+.changelog { display: flex; flex-direction: column; gap: 10px; }
+.changelog .card { margin: 0; }
+.changelog-list { margin: 6px 0 2px; padding-left: 20px; font-size: 13px; line-height: 1.55; color: var(--text); }
+.changelog-list li { margin: 2px 0; }
 
 /* мини-карта и статус-чипы */
 .minimap {
