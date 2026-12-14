@@ -58,6 +58,8 @@ jobs:
           catch { Write-Error 'Сервер не поднялся за 30 секунд'; exit 1 }
       - name: Browser check
         shell: pwsh
+        env:
+          APP_URL: http://localhost:8080/
         run: node test/browser-check.mjs
       - name: Upload screenshots on failure
         if: failure()
