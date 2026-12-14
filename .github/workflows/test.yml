@@ -48,14 +48,25 @@ jobs:
       - name: Start server
         shell: pwsh
         run: |
-          $proc = Start-Process node -ArgumentList 'server.js' -PassThru -NoNewWindow
+          $out = Join-Path $PWD 'server-out.log'
+          $err = Join-Path $PWD 'server-err.log'
+          $proc = Start-Process node -ArgumentList 'server.js' -PassThru -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError $err
           "SERVER_PID=$($proc.Id)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          $ready = $false
           for ($i = 0; $i -lt 30; $i++) {
-            try { Invoke-WebRequest -Uri http://127.0.0.1:8080/ -UseBasicParsing -TimeoutSec 2 | Out-Null; break }
-            catch { Start-Sleep -Seconds 1 }
+            if ($proc.HasExited) { break }
+            try {
+              $r = Invoke-WebRequest -Uri http://127.0.0.1:8080/ -UseBasicParsing -TimeoutSec 2
+              if ($r.StatusCode -eq 200) { $ready = $true; break }
+            } catch { Start-Sleep -Seconds 1 }
           }
-          try { Invoke-WebRequest -Uri http://127.0.0.1:8080/ -UseBasicParsing -TimeoutSec 3 | Out-Null }
-          catch { Write-Error 'Сервер не поднялся за 30 секунд'; exit 1 }
+          if (-not $ready) {
+            Write-Error "Сервер не поднялся за 30 секунд (exit=$($proc.ExitCode))"
+            if (Test-Path $err) { Get-Content $err -Tail 20 }
+            if (Test-Path $out) { Get-Content $out -Tail 20 }
+            exit 1
+          }
+          "Сервер готов: PID=$($proc.Id)"
       - name: Browser check
         shell: pwsh
         env:
