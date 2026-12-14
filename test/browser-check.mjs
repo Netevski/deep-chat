@@ -779,10 +779,20 @@ async function main() {
   console.log('\n== Стол: кубики ==');
   await evaluate("document.querySelector('[data-a=\"tool\"][data-v=\"dice\"]').click()");
   await sleep(200);
+  await evaluate(`(() => {
+    window.__diceRollingSeen = false;
+    const watch = () => {
+      const el = document.querySelector('.dice-result');
+      if (el?.classList.contains('rolling')) { window.__diceRollingSeen = true; return; }
+      requestAnimationFrame(watch);
+    };
+    requestAnimationFrame(watch);
+    return true;
+  })()`);
   await evaluate("document.querySelector('[data-a=\"quickdice\"][data-v=\"d20\"]').click()");
   let diceRollingSeen = false;
   for (let i = 0; i < 100; i++) {
-    diceRollingSeen = await evaluate("document.querySelector('.dice-result')?.classList.contains('rolling') === true");
+    diceRollingSeen = await evaluate("window.__diceRollingSeen === true");
     if (diceRollingSeen) break;
     await sleep(80);
   }
