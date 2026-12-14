@@ -9,3 +9,4 @@ tools/*
 backups/
 .tmp-*/
 dist/
+screenshots/*.png

@@ -28,12 +28,11 @@ jobs:
       - name: Logic tests
         run: pnpm test
 
-  # Браузерный прогон написан под Windows (пути к Chrome/Edge) и перезаписывает
-  # скриншоты в рабочем дереве, поэтому запускается только вручную:
-  # Actions → test → Run workflow. На раннере это не ломает репозиторий.
+  # Браузерный прогон написан под Windows (пути к Chrome/Edge); скриншоты,
+  # которые он перезаписывает, остаются только артефактом раннера. С 1.36
+  # джоба обязательна на каждый push/PR — это гейт перед публикацией.
   browser:
-    name: browser check (manual)
-    if: github.event_name == 'workflow_dispatch'
+    name: browser check
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
