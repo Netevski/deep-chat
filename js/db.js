@@ -153,6 +153,19 @@ function deleteChatMessages(store, chatId, done) {
   cur.onerror = () => done();
 }
 
+function putRecord(messages, rec) {
+  messages.put(rec);
+}
+
+function writeChat(stores, chat) {
+  const recs = recordsOf(chat);
+  stores[STORE_CHATS].put(stripMeta(chat));
+  deleteChatMessages(stores[STORE_MESSAGES], chat.id, () => {
+    try { for (const r of recs) putRecord(stores[STORE_MESSAGES], r); }
+    catch { stores[STORE_MESSAGES].transaction.abort(); }
+  });
+}
+
 export async function putChat(chat) {
   return patchChats([chat]);
 }
@@ -166,15 +179,20 @@ export async function patchChats(list, deleted = []) {
       stores[STORE_CHATS].delete(id);
       deleteChatMessages(messages, id, () => {});
     }
-    for (const chat of list) {
-      const recs = recordsOf(chat);
-      stores[STORE_CHATS].put(stripMeta(chat));
-      deleteChatMessages(messages, chat.id, () => {
-        try { for (const r of recs) messages.put(r); }
-        catch { messages.transaction.abort(); }
-      });
-    }
+    for (const chat of list) writeChat(stores, chat);
   });
+}
+
+/** Запись одного сообщения без удаления и переписывания остальных: промежуточные
+    сохранения стриминга пишут только растущий ответ, а не весь чат. */
+export async function putMessage(chatId, message, seq) {
+  const db = await open();
+  const data = (message && typeof message === 'object') ? message : { role: 'user', content: String(message ?? '') };
+  if (!data.id) data.id = Date.now().toString(36) + (msgIdCounter++).toString(36) + Math.random().toString(36).slice(2, 7);
+  await txDone(db, [STORE_MESSAGES], (stores) => {
+    putRecord(stores[STORE_MESSAGES], { chatId, id: data.id, seq, data });
+  });
+  return data.id;
 }
 
 /** Полная замена набора чатов: старые id, отсутствующие в списке, удаляются.

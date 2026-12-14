@@ -1,11 +1,13 @@
 import {
   loadSettings, saveSettings, saveCurrent, loadCurrent, DEFAULT_SETTINGS,
-  initChats, saveChats, removeChat, clearChats, getTombstones,
-  ensurePersistent, storageInfo, storageMode, formatBytes, getMeta, setMeta, uid, normalize,
+  initChats, saveChats, saveMessage, removeChat, clearChats, getTombstones,
+  ensurePersistent, storageInfo, storageMode, formatBytes, getMeta, setMeta, uid,
 } from './store.js';
 import { streamChat, checkConnection, calcCost, formatCost } from './api.js';
 import { parseShareParams } from './share.js';
-import { mergeHistory, encryptSnapshot, decryptSnapshot, normalizeSyncUrl, getSyncMeta, getSnapshot, putSnapshot } from './sync.js';
+import { createSyncEngine, cleanHistory, mergeHistory } from './sync.js';
+import { createMessageRenderer } from './messages.js';
+import { createMessageList, VIRTUAL_MIN, VIEW_MAX } from './message-list.js';
 import { renderMarkdown, renderUserMarkup } from './markdown.js';
 import { $, $$, cssEsc, byDataId, clamp, escapeHtml, timeLabel, fileToDataUrl, tableToMarkdown, tableToCsv, copyText, download, safeName, dateStamp, hexToRgba } from './util.js';
 import { ico, emptyArt } from './icons.js';
@@ -26,9 +28,16 @@ import {
 } from './ask.js';
 
 /* ------------------------------- helpers ------------------------------- */
-const APP_VERSION = '1.35.0';
+const APP_VERSION = '1.36.0';
 const BOOT_TS = Date.now();
 const dicePlayed = new Map();
+
+const { reasoningHtml, toolEventInfo, msgMenuHtml, aiBodyHtml, incrementalAiHtml } =
+  createMessageRenderer({
+    renderMarkdown, escapeHtml, describeOp,
+    askToolName: ASK_TOOL_NAME, bootTs: BOOT_TS, dicePlayed,
+    isVersionDiffEnabled: () => settings.ui?.versionDiff === true,
+  });
 /** Экранирование для подстановки id в селекторы: битый id не должен ронять querySelector */
 
 const el = {
@@ -130,6 +139,39 @@ function ensureDeskNormalized(chat) {
     normDesks.add(chat.desk);
   }
 }
+
+function onMergedHistory(mergedChats) {
+  chats = mergedChats.sort((a, b) => b.updatedAt - a.updatedAt);
+  if (currentId && !chats.some((c) => c.id === currentId)) currentId = chats[0]?.id || null;
+  el.input.value = currentChat()?.draft || '';
+  return saveChats(chats)
+    .then((savedOk) => {
+      if (savedOk === false) throw new Error('Не удалось сохранить после синхронизации (хранилище переполнено)');
+      saveCurrent(currentId);
+      renderAll();
+    });
+}
+
+const sync = createSyncEngine({
+  getSettings: () => settings,
+  getChats: () => chats,
+  getCurrentId: () => currentId,
+  onMerged: onMergedHistory,
+  scrubbedForExport,
+  onStatus: setSyncStatus,
+  toast,
+});
+
+const {
+  scrollToBottom, captureScrollPos, restoreScrollPos, nearBottom, syncDownBtn, noteDoneMessage,
+  lastAssistantId, resetViewToBottom, scrubAnchors, pendingAnchorFor, stabilizeScroll,
+  ensureMessageRendered, loadEarlierMessages, loadLaterMessages,
+  armLoadEarlierObserver, disarmLoadEarlierObserver, firstVisibleMessageId,
+  restoreAnchorScroll, placeReadDivider, skeletonHtml, showSkeletonIfSlow, hideSkeleton,
+  setPendingAnchor, stickToBottom, clearStickBottom, onChatRendered,
+} = createMessageList({
+  el, getCurrentChat: () => currentChat(), renderMessages: () => renderMessages(),
+});
 
 function currentChat() {
   return chats.find((c) => c.id === currentId) || null;
@@ -317,7 +359,7 @@ function saveChat(chat) {
         refreshStorage();
         toast('Хранилище восстановлено. История чатов объединена.');
       }
-      scheduleSyncPush();
+      sync.scheduleSyncPush();
       // Тихая деградация в store.js (IDB -> localStorage) должна быть видна:
       // у localStorage лимит ~5 МБ, длинные истории начнут теряться молча.
       if (storageMode() === 'local' && !storageWarned) {
@@ -326,6 +368,19 @@ function saveChat(chat) {
       }
     })
     .catch((e) => { console.warn('save failed', e); flashSave('err'); });
+}
+
+/** Промежуточные сейвы стриминга: пишет только растущий ответ, не весь чат.
+    Финальная запись по-прежнему идёт через saveChat в finally. */
+function saveChatMessage(chat, id) {
+  if (!chat || !id || !chats.some((x) => x.id === chat.id)) return;
+  saveMessage(chats, chat, id)
+    .then((ok) => {
+      if (ok === true) { flashSave('ok'); return; }
+      flashSave('err');
+      toast('Не удалось сохранить промежуточный текст: хранилище переполнено.', 6000);
+    })
+    .catch((e) => { console.warn('partial save failed', e); flashSave('err'); });
 }
 
 function persist(chat = currentChat()) {
@@ -350,493 +405,6 @@ function saveDraftSoon() {
 }
 
 /* ------------------------------- рендеринг ------------------------------- */
-
-function scrollToBottom(smooth = false) {
-  el.scroller.scrollTo({ top: el.scroller.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
-}
-
-/**
- * Снимок позиции чтения перед перерисовкой контента.
- * Стриминг НЕ следует за хвостом: где читал, там и остаёмся —
- * новый текст растёт ниже, кнопка «вниз» покажет, что есть что-то новое.
- */
-function captureScrollPos() {
-  if (stickBottom) return { stick: true };
-  const chat = currentChat();
-  return {
-    top: el.scroller.scrollTop,
-    anchorId: chat && chat.messages.length > VIRTUAL_MIN ? firstVisibleMessageId() : null,
-  };
-}
-
-/** Восстановление позиции после перерисовки (стриминг не должен дёргать чтение). */
-function restoreScrollPos(cap) {
-  if (!cap) return;
-  if (cap.stick) { scrollToBottom(false); return; }
-  const node = cap.anchorId && byDataId(el.messages, cap.anchorId);
-  if (node) {
-    const sc = el.scroller;
-    sc.scrollTop += node.getBoundingClientRect().top - sc.getBoundingClientRect().top - 8;
-  } else {
-    el.scroller.scrollTop = cap.top;
-  }
-}
-
-function nearBottom() {
-  const s = el.scroller;
-  return s.scrollHeight - s.scrollTop - s.clientHeight < 140;
-}
-
-/* счётчик новых ответов на кнопке «вниз»: считаем завершённые сообщения ИИ,
-   появившиеся, пока пользователь листает вверх */
-const downDoneIds = new Set();
-let downUnread = 0;
-let downChatId = null;
-/** Намерение «держи внизу» — ставится только кнопкой «вниз», сбрасывается ручным скроллом. */
-let stickBottom = false;
-function syncDownBtn() {
-  const b = document.getElementById('btnDown');
-  if (!b) return;
-  const atBottom = nearBottom();
-  if (atBottom) downUnread = 0;
-  b.hidden = atBottom;
-  const c = document.getElementById('btnDownCount');
-  if (c) {
-    c.hidden = !(downUnread > 0);
-    c.textContent = downUnread > 9 ? '9+' : String(downUnread);
-  }
-  b.setAttribute('aria-label', downUnread ? 'К последнему сообщению (' + downUnread + ' новых)' : 'К последнему сообщению');
-}
-
-function noteDoneMessage(m) {
-  if (!m || m.role !== 'assistant' || m.pending || m.error || !m.content) return;
-  if (downDoneIds.has(m.id)) return;
-  downDoneIds.add(m.id);
-  if (!nearBottom()) {
-    downUnread++;
-    syncDownBtn();
-  }
-}
-
-/* разделитель «вы читали до сюда» при возвращении к прежней позиции */
-/* Виртуализация ленты: в больших чатах рендерим окно сообщений;
-   вверх оно расширяется кнопкой-сторожем при прокрутке. */
-const VIRTUAL_MIN = 120;
-const VIRTUAL_WINDOW = 80;
-const VIRTUAL_BATCH = 60;
-const VIEW_MAX = 120; // верхняя граница числа DOM-узлов окна (и вверх, и вниз)
-let viewAnchorId = null;      // id первого сообщения в окне (null — нижнее окно)
-let viewAnchorIdx = 0;        // индекс якоря: запасной вариант, если сообщение удалили
-let viewChatId = null;
-let viewPendingAnchor = null; // якорь от openChat/boot (до первого рендера)
-let loadObs = null;
-let windowShifting = false;   // сдвиг окна вверх/вниз уже выполняется
-
-function lastAssistantId(msgs) {
-  for (let i = msgs.length - 1; i >= 0; i--) {
-    if (msgs[i].role === 'assistant') return msgs[i].id;
-  }
-  return null;
-}
-
-function viewStartIndex(msgs) {
-  if (!msgs || msgs.length <= VIRTUAL_MIN) return 0;
-  // Окно НЕ сбрасываем при новом последнем сообщении: суффиксное окно
-  // само подхватит хвост, а чтение вверх не должно терять позицию.
-  // Явный сброс в нижнее окно делают отправка сообщения и смена чата.
-  if (!viewAnchorId) {
-    viewAnchorIdx = Math.max(0, msgs.length - VIRTUAL_WINDOW);
-    return viewAnchorIdx;
-  }
-  let i = msgs.findIndex((m) => m.id === viewAnchorId);
-  if (i < 0) {
-    // якорное сообщение удалили — ближайший выживший индекс
-    i = Math.min(Math.max(0, viewAnchorIdx), Math.max(0, msgs.length - VIRTUAL_WINDOW));
-    viewAnchorId = msgs[i]?.id || null;
-  }
-  viewAnchorIdx = i;
-  return i;
-}
-
-/** Явный переход к нижнему окну (своё сообщение отправлено). */
-function resetViewToBottom(msgs) {
-  viewAnchorId = null;
-  viewAnchorIdx = msgs ? Math.max(0, msgs.length - VIRTUAL_WINDOW) : 0;
-}
-
-/** Чистка якорей после удаления/отката сообщений. */
-function scrubAnchors(chat) {
-  if (!chat || !Array.isArray(chat.messages)) return;
-  if (chat.scrollAnchorId && !chat.messages.some((m) => m.id === chat.scrollAnchorId)) {
-    chat.scrollAnchorId = undefined;
-  }
-  if (viewAnchorId && currentChat() === chat && !chat.messages.some((m) => m.id === viewAnchorId)) {
-    const i = Math.min(Math.max(0, viewAnchorIdx), Math.max(0, chat.messages.length - 1));
-    viewAnchorId = chat.messages[i]?.id || null;
-    viewAnchorIdx = i;
-  }
-}
-
-/** Окно восстановления позиции для чата: якорь − 40 сообщений контекста. */
-function pendingAnchorFor(chat) {
-  if (!chat || !Array.isArray(chat.messages) || chat.messages.length <= VIRTUAL_MIN || !chat.scrollAnchorId) return null;
-  const ai = chat.messages.findIndex((m) => m.id === chat.scrollAnchorId);
-  return ai >= 0 ? chat.messages[Math.max(0, ai - 40)].id : null;
-}
-
-/**
- * Повторные замеры после кадров: content-visibility уточняет высоты
- * пропущенных элементов постепенно, один замер врёт на сотни пикселей.
- * Корректируем, пока узел не встанет на место (или пользователь не
- * проскроллит сам — тогда не мешаем).
- */
-function stabilizeScroll(node, chat, relTop) {
-  const sc = el.scroller;
-  let expected = sc.scrollTop;
-  let tries = 0;
-  const step = () => {
-    if (!node.isConnected || currentChat() !== chat) return;
-    if (Math.abs(sc.scrollTop - expected) > 24) return;
-    const delta = (node.getBoundingClientRect().top - sc.getBoundingClientRect().top) - relTop;
-    if (Math.abs(delta) <= 1) return;
-    sc.scrollTop += delta;
-    expected = sc.scrollTop;
-    if (++tries < 10) requestAnimationFrame(step);
-  };
-  requestAnimationFrame(step);
-}
-
-function ensureMessageRendered(id) {
-  const chat = currentChat();
-  if (!chat || !Array.isArray(chat.messages)) return;
-  const msgs = chat.messages;
-  if (msgs.length <= VIRTUAL_MIN) return;
-  const idx = msgs.findIndex((m) => m.id === id);
-  if (idx < 0) return;
-  const startNow = viewStartIndex(msgs);
-  if (idx < startNow || idx >= startNow + VIEW_MAX) {
-    // вне окна в любую сторону: окно вокруг цели (цель — ближе к концу сдвига)
-    viewAnchorIdx = Math.min(Math.max(0, idx - 40), Math.max(0, msgs.length - VIEW_MAX));
-    viewAnchorId = msgs[viewAnchorIdx].id;
-    renderMessages();
-  }
-}
-
-/**
- * Сдвиг окна рендера с сохранением позиции чтения: запоминаем первое
- * видимое сообщение и его смещение, перерисовываем окно от нового якоря
- * и возвращаем сообщение на то же место (плюс замер после кадра ниже).
- */
-function shiftWindow(newStart) {
-  const chat = currentChat();
-  if (!chat || !Array.isArray(chat.messages)) return;
-  const msgs = chat.messages;
-  const start = viewStartIndex(msgs);
-  const firstVisId = firstVisibleMessageId();
-  const beforeNode = (firstVisId && byDataId(el.messages, firstVisId)) || byDataId(el.messages, msgs[start]?.id);
-  const rel0 = beforeNode ? beforeNode.getBoundingClientRect().top - el.scroller.getBoundingClientRect().top : 8;
-  const beforeId = beforeNode?.dataset.id || null;
-
-  viewAnchorIdx = newStart;
-  viewAnchorId = msgs[newStart]?.id || null;
-  renderMessages();
-
-  const sc = el.scroller;
-  const node = (beforeId && byDataId(el.messages, beforeId)) || byDataId(el.messages, msgs[start]?.id);
-  if (node) {
-    const target = beforeId && node.dataset.id === beforeId ? rel0 : 8;
-    sc.scrollTop += (node.getBoundingClientRect().top - sc.getBoundingClientRect().top) - target;
-    stabilizeScroll(node, chat, target);
-  } else if (newStart + VIEW_MAX >= msgs.length) {
-    scrollToBottom(false);
-  }
-}
-
-function loadEarlierMessages() {
-  if (windowShifting) return;
-  const chat = currentChat();
-  if (!chat || !Array.isArray(chat.messages)) return;
-  const msgs = chat.messages;
-  const start = viewStartIndex(msgs);
-  if (start <= 0) return;
-  windowShifting = true;
-  shiftWindow(Math.max(0, start - VIRTUAL_BATCH));
-  requestAnimationFrame(() => { windowShifting = false; });
-}
-
-function loadLaterMessages() {
-  if (windowShifting) return;
-  const chat = currentChat();
-  if (!chat || !Array.isArray(chat.messages)) return;
-  const msgs = chat.messages;
-  const start = viewStartIndex(msgs);
-  if (Math.min(msgs.length, start + VIEW_MAX) >= msgs.length) return;
-  windowShifting = true;
-  shiftWindow(Math.min(Math.max(0, msgs.length - VIRTUAL_WINDOW), start + VIRTUAL_BATCH));
-  requestAnimationFrame(() => { windowShifting = false; });
-}
-
-function armLoadEarlierObserver() {
-  loadObs?.disconnect();
-  loadObs = null;
-  const sent = document.getElementById('btnLoadEarlier');
-  if (!sent || !('IntersectionObserver' in window)) return;
-  loadObs = new IntersectionObserver((entries) => {
-    if (!windowShifting && entries.some((e) => e.isIntersecting)) loadEarlierMessages();
-  }, { root: el.scroller, rootMargin: '600px 0px' });
-  loadObs.observe(sent);
-}
-
-function firstVisibleMessageId() {
-  const sc = el.scroller;
-  if (!sc) return null;
-  const top = sc.getBoundingClientRect().top + 4;
-  const nodes = el.messages.querySelectorAll('.msg');
-  let lo = 0;
-  let hi = nodes.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (nodes[mid].getBoundingClientRect().bottom > top) hi = mid;
-    else lo = mid + 1;
-  }
-  return lo < nodes.length ? (nodes[lo].dataset.id || null) : null;
-}
-
-function restoreAnchorScroll(chat) {
-  if (!chat || !Array.isArray(chat.messages) || chat.messages.length <= VIRTUAL_MIN || !chat.scrollAnchorId) return false;
-  const node = byDataId(el.messages, chat.scrollAnchorId);
-  if (!node) return false;
-  const sc = el.scroller;
-  const adj = () => { sc.scrollTop += node.getBoundingClientRect().top - sc.getBoundingClientRect().top - 8; };
-  adj();
-  // высоты после кадра уточняются (шрифты, картинки) — замеряем ещё раз
-  stabilizeScroll(node, chat, 8);
-  return true;
-}
-
-function placeReadDivider(chat) {
-  // Большие чаты: позиция задана якорем-сообщением, а не пикселем
-  if (chat && Array.isArray(chat.messages) && chat.messages.length > VIRTUAL_MIN && chat.scrollAnchorId) {
-    const idx = chat.messages.findIndex((m) => m.id === chat.scrollAnchorId);
-    if (idx >= 0 && idx < chat.messages.length - 2) {
-      const node = byDataId(el.messages, chat.scrollAnchorId);
-      if (node) {
-        const div = document.createElement('div');
-        div.className = 'read-divider';
-        div.setAttribute('aria-hidden', 'true');
-        div.textContent = 'вы читали до сюда';
-        // разделитель вставляется перед якорем и сдвигает его вниз —
-        // компенсируем скролл, иначе позиция «прочтения» уезжает
-        const scrollerEl = el.scroller;
-        const top0 = node.getBoundingClientRect().top;
-        node.before(div);
-        if (scrollerEl) scrollerEl.scrollTop += node.getBoundingClientRect().top - top0;
-        return;
-      }
-    }
-  }
-  const saved = chat?.scrollTop;
-  if (!Number.isFinite(saved) || saved <= 40) return;
-  const sc = el.scroller;
-  if (!sc || sc.scrollHeight - sc.clientHeight - saved < 60) return;
-  const sRect = sc.getBoundingClientRect();
-  const node = [...el.messages.querySelectorAll('.msg')].find((n) => n.getBoundingClientRect().top - sRect.top + sc.scrollTop >= saved - 2);
-  if (!node) return;
-  const div = document.createElement('div');
-  div.className = 'read-divider';
-  div.setAttribute('aria-hidden', 'true');
-  div.textContent = 'вы читали до сюда';
-  node.before(div);
-  sc.scrollTop = saved;
-}
-
-function reasoningHtml(m) {
-  const open = m.pending ? true : !!m.reasoningOpen;
-  const secs = m.ms ? Math.max(1, Math.round(m.ms / 1000)) : null;
-  const label = m.pending ? 'Размышляет…' : 'Размышления';
-  const dur = !m.pending && secs ? ` · ${secs} с` : '';
-  return (
-    `<div class="reasoning${m.pending ? ' thinking' : ''}" data-open="${open}">` +
-    '<button class="reasoning-head" type="button" data-toggle-reasoning>' +
-    '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>' +
-    `<span class="rl">${label}</span><span class="rd">${dur}</span>` +
-    '</button>' +
-    `<div class="reasoning-body">${renderMarkdown(m.reasoning).replace(/^<div class="md">|<\/div>$/g, '')}</div>` +
-    '</div>'
-  );
-}
-
-function toolEventInfo(ev) {
-  const a = ev.args || {};
-  const out = ev.out || {};
-  const pending = out.status === 'pending_confirmation';
-  const failed = out.ok === false;
-  const detail = pending ? 'ждёт подтверждения' : failed ? (out.error || 'ошибка') : (out.detail || out.choice || out.summary || '');
-  const map = {
-    roll_dice: ['🎲', 'Бросок ' + (a.notation || '')],
-    roll_table: ['📋', 'Таблица: ' + (a.name || '')],
-    pick_random: ['🎲', 'Случайный выбор'],
-    add_lore: ['📚', 'Лорбук: ' + (a.name || '')],
-    add_note: ['🗒️', 'Записка: ' + (a.title || '')],
-    inv_change: ['🎒', 'Инвентарь: ' + (a.action || '') + ' ' + (a.name || '')],
-    money_change: ['💰', 'Деньги: ' + (Number(a.delta) > 0 ? '+' : '') + (a.delta ?? '')],
-    weight_limit: ['⚖️', 'Лимит веса: ' + (a.limit ?? '') + ' кг'],
-    add_slot: ['👝', 'Слот: ' + (a.name || '')],
-    add_location: ['🗺️', 'Локация: ' + (a.name || '')],
-    link_locations: ['🛤️', 'Путь: ' + (a.from || '') + ' → ' + (a.to || '')],
-    move_to: ['🧭', 'Переход: ' + (a.node || '')],
-    character_add: ['🧝', 'Персонаж: ' + (a.name || '')],
-    character_update: ['🧝', 'Персонаж (правка): ' + (a.name || '')],
-    quest_add: ['🎯', 'Квест: ' + (a.title || '')],
-    quest_done: ['✅', 'Квест выполнен: ' + (a.title || '')],
-    world_set: ['🌍', 'Мир: время/погода'],
-    lore_delete: ['📚', 'Лорбук: удалить ' + (a.name || '')],
-    note_delete: ['🗒️', 'Записка: удалить ' + (a.title || '')],
-    inv_delete: ['🎒', 'Инвентарь: убрать ' + (a.name || '')],
-    quest_delete: ['🎯', 'Квест: удалить ' + (a.title || '')],
-    character_delete: ['🧝', 'Персонаж: удалить ' + (a.name || '')],
-    relation_add: ['🔗', describeOp({ kind: 'relation_add', args: a })],
-    relation_delete: ['🔗', describeOp({ kind: 'relation_delete', args: a })],
-    location_delete: ['🗺️', 'Локация: удалить ' + (a.name || '')],
-    hide_entity: ['🙈', 'Скрыть: ' + (a.name || a.from || '')],
-    reveal_entity: ['👁', 'Открыть: ' + (a.name || a.from || '')],
-    [ASK_TOOL_NAME]: ['❓', 'Опросник'],
-  };
-  const [icon, label] = map[ev.name] || ['🛠️', ev.name];
-  return { icon, label, detail, failed, pending };
-}
-
-const seenEvents = new Set();
-
-function toolEventChip(ev, enter) {
-  const info = toolEventInfo(ev);
-  let fresh = false;
-  if (ev.name === 'roll_dice' && (ev.ts || 0) >= BOOT_TS) {
-    const now = Date.now();
-    const until = dicePlayed.get(ev.id);
-    if (until === undefined) {
-      dicePlayed.set(ev.id, now + 1600); fresh = true;
-      if (dicePlayed.size > 500) dicePlayed.delete(dicePlayed.keys().next().value);
-    }
-    else if (now < until) fresh = true;
-  }
-  const anim = fresh ? ' anim-dice' : '';
-  const enterCls = enter ? ' ev-in' : '';
-  return '<div class="tool-ev' + (info.failed ? ' failed' : '') + (info.pending ? ' pending' : '') + (ev.name === 'roll_dice' ? ' dice' : '') + anim + enterCls + '">'
-    + '<span class="ev-icon">' + info.icon + '</span>'
-    + '<span class="ev-label">' + escapeHtml(info.label) + '</span>'
-    + (info.detail ? '<span class="ev-detail">' + escapeHtml(String(info.detail)) + '</span>' : '')
-    + '</div>';
-}
-
-function msgMenuHtml(m, isLast) {
-  const total = (m.versions && m.versions.length) || 1;
-  const cur = Math.min(total, (m.vIndex || 0) + 1);
-  return `<div class="msg-menu" data-last="${isLast ? '1' : '0'}">
-    <button class="mm-btn" type="button" data-vprev="${m.id}" title="Предыдущий ответ" ${total < 2 ? 'disabled' : ''}>‹</button>
-    <span class="mm-count">${cur} / ${total}</span>
-    <button class="mm-btn" type="button" data-vnext="${m.id}" title="Следующий ответ" ${total < 2 ? 'disabled' : ''}>›</button>
-    ${settings.ui?.versionDiff === true && total > 1 ? `<button class="mm-btn" type="button" data-vdiff="${m.id}" title="Сравнить версии">⇄</button>` : ''}
-    <div class="mm-spacer"></div>
-    <button class="mm-btn" type="button" data-editmsg title="Изменить">✎</button>
-    <button class="mm-btn" type="button" data-copy-msg title="Копировать">📄</button>
-    <button class="mm-btn" type="button" data-delmsg title="Удалить сообщение"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M9 7V5h6v2M7 7l1 13h8l1-13"/></svg></button>
-    <button class="mm-btn" type="button" data-regen title="Сгенерировать ещё ответ">🔁</button>
-  </div>`;
-}
-
-/** Каретка в конце стримящегося текста: перед замыкающим тегом последнего
-    блочного элемента (абзац/заголовок/пункт списка/код/ячейка) — внутри текста,
-    а не отдельной строкой под ним; на tool-chip не ставится. */
-function withStreamCaret(html, m, content) {
-  if (!m.pending || !content || m.error) return html;
-  const caret = '<span class="stream-caret" aria-hidden="true"></span>';
-  const closers = ['</p>', '</h1>', '</h2>', '</h3>', '</h4>', '</h5>', '</h6>', '</li>', '</code>', '</td>', '</th>'];
-  let at = -1;
-  for (const c of closers) at = Math.max(at, html.lastIndexOf(c));
-  return at > 0 ? html.slice(0, at) + caret + html.slice(at) : html;
-}
-
-/** Кэш готовых тел завершённых сообщений: renderAll перерисовывает ленту
-    целиком, а markdown-парсинг каждого сообщения — самая дорогая часть. */
-const aiHtmlCache = new Map();
-
-function aiBodyHtml(m) {
-  if (m.error) {
-    return (
-      '<div class="err-card"><b>Не удалось получить ответ</b>' +
-      `${escapeHtml(m.error)}` +
-      (m.errorHint ? `<div class="err-hint">${escapeHtml(m.errorHint)}</div>` : '') +
-      '<button type="button" data-retry>Повторить</button></div>'
-    );
-  }
-  const content = m._display !== undefined ? m._display : (m.content || '');
-  const evs = (m.events || []).filter((e) => e && e.visible !== false && Number.isFinite(e.at) && e.at <= content.length);
-  // Не кэшируем сообщения с tool-событиями: их html зависит от времени
-  // (ev-in/anim-dice классы), кэш запекал бы анимации навсегда.
-  // И не кэшируем огромные тела — ключ и значение держат копию текста.
-  const cacheKey = (!m.pending && m._display === undefined && !evs.length && content.length < 20000)
-    ? m.id + '\n' + content
-    : null;
-  if (cacheKey && aiHtmlCache.has(cacheKey)) return aiHtmlCache.get(cacheKey);
-  const done = (html) => {
-    if (cacheKey) {
-      aiHtmlCache.set(cacheKey, html);
-      if (aiHtmlCache.size > 250) aiHtmlCache.delete(aiHtmlCache.keys().next().value);
-    }
-    return html;
-  };
-
-  if (evs.length) {
-    let out = '';
-    let prev = 0;
-    for (const ev of evs) {
-      const at = Math.max(prev, Math.min(content.length, ev.at));
-      if (at > prev) out += renderMarkdown(content.slice(prev, at));
-      const enter = !seenEvents.has(ev.id) && (ev.ts || 0) >= BOOT_TS;
-      if (enter) {
-        seenEvents.add(ev.id);
-        if (seenEvents.size > 500) seenEvents.delete(seenEvents.values().next().value);
-      }
-      out += toolEventChip(ev, enter);
-      prev = at;
-    }
-    if (prev < content.length) out += renderMarkdown(content.slice(prev));
-    if (!out) out = renderMarkdown(content);
-    if (m.pending && !m.content) out += '<div class="typing"><i></i><i></i><i></i></div>';
-    return done(withStreamCaret(out, m, content));
-  }
-
-  if (!content && m.pending) return '<div class="typing"><i></i><i></i><i></i></div>';
-  if (!content) return '';
-  return done(withStreamCaret(renderMarkdown(content), m, content));
-}
-
-/**
- * Инкрементальный рендер длинного стрима: префикс до последней двойной границы
- * блоков рендерится один раз и кэшируется на DOM-узле, каждый пейнт дорисовывает
- * только хвост. Полный markdown растущего текста на каждый кадр — O(n²) на длинных ответах.
- * Только для обычного (не reveal) стрима без tool-событий; иначе null — старый полный путь.
- */
-function incrementalAiHtml(body, m) {
-  if (!m.pending || m._display !== undefined || !m.content || m.content.length < 3000) return null;
-  if ((m.events || []).some((e) => e && e.visible !== false)) return null;
-  const limit = Math.floor(m.content.length * 0.7);
-  let boundary = -1;
-  for (let i = limit; i > 0; i--) {
-    if (m.content.startsWith('\n\n', i)) { boundary = i; break; }
-  }
-  if (boundary < 800) return null;
-  const prefix = m.content.slice(0, boundary);
-  if (((prefix.match(/```/g) || []).length % 2) !== 0) return null; // граница внутри кода — не режем
-  const key = m.id + '|' + (m.vIndex || 0) + '|' + boundary + '|' + prefix.slice(0, 60) + '|' + prefix.slice(-60);
-  if (body._incKey !== key || !body._incPrefixHtml) {
-    body._incPrefixHtml = aiBodyHtml({ ...m, content: prefix, events: [], pending: false, _display: undefined, _smooth: undefined });
-    body._incKey = key;
-  }
-  return body._incPrefixHtml
-    + aiBodyHtml({ ...m, content: m.content.slice(boundary), events: [], pending: true, _display: undefined, _smooth: undefined });
-}
 
 const expandedMsgs = new Set();
 const seenMessages = new Set();
@@ -935,34 +503,6 @@ function pendingCardsHtml(desk) {
     .join('');
 }
 
-function skeletonHtml(count = 3) {
-  return Array.from({ length: count }).map(() =>
-    '<div class="skel-msg"><span class="skel-avatar"></span><div class="skel-lines">'
-    + '<span class="skel-line w70"></span><span class="skel-line"></span><span class="skel-line w50"></span>'
-    + '</div></div>').join('');
-}
-
-let skeletonTimer = null;
-
-function showSkeletonIfSlow() {
-  clearTimeout(skeletonTimer);
-  skeletonTimer = setTimeout(() => {
-    const box = el.messages;
-    if (!box || box.children.length) return;
-    box.innerHTML = skeletonHtml(3);
-    box.dataset.skeleton = '1';
-  }, 120);
-}
-
-function hideSkeleton() {
-  clearTimeout(skeletonTimer);
-  const box = el.messages;
-  if (box && box.dataset.skeleton) {
-    box.innerHTML = '';
-    delete box.dataset.skeleton;
-  }
-}
-
 function renderMessages() {
   hideSkeleton();
   const chat = currentChat();
@@ -971,29 +511,9 @@ function renderMessages() {
   captureAskState(el.messages.querySelector('.ask-card.live'));
   el.messages.innerHTML = '';
   el.messages.classList.toggle('huge', msgs.length > VIRTUAL_MIN);
-  loadObs?.disconnect();
-  loadObs = null;
+  disarmLoadEarlierObserver();
 
-  const chatId = chat?.id || null;
-  if (chatId !== downChatId) {
-    downChatId = chatId;
-    downDoneIds.clear();
-    downUnread = 0;
-    msgs.forEach((m) => { if (m.role === 'assistant' && !m.pending && !m.error && m.content) downDoneIds.add(m.id); });
-    syncDownBtn();
-  }
-  if (chatId !== viewChatId) {
-    viewChatId = chatId;
-    viewAnchorId = viewPendingAnchor;
-    viewPendingAnchor = null;
-    }
-  msgs.forEach((m) => noteDoneMessage(m));
-
-  const start = chat ? viewStartIndex(msgs) : 0;
-  if (msgs.length > VIRTUAL_MIN && start < msgs.length) {
-    viewAnchorId = msgs[start]?.id || null;
-    viewAnchorIdx = start;
-  }
+  const start = onChatRendered(chat, msgs);
   // Окно ограничено с обеих сторон: якорь у начала истории больше не
   // рендерит весь хвост чата (было: slice от якоря до конца без лимита).
   const end = msgs.length > VIRTUAL_MIN ? Math.min(msgs.length, start + VIEW_MAX) : msgs.length;
@@ -1331,8 +851,9 @@ function openChat(id) {
   el.input.value = chat?.draft || '';
   autoGrow();
   saveCurrent(currentId);
-  viewPendingAnchor = pendingAnchorFor(chat);
-  if (chat && Array.isArray(chat.messages) && chat.messages.length > VIRTUAL_MIN && chat.scrollAnchorId && !viewPendingAnchor) {
+  const pend = pendingAnchorFor(chat);
+  setPendingAnchor(pend);
+  if (chat && Array.isArray(chat.messages) && chat.messages.length > VIRTUAL_MIN && chat.scrollAnchorId && !pend) {
     // якорь указывает на удалённое сообщение — не тащим его в будущее
     chat.scrollAnchorId = undefined;
     saveChat(chat);
@@ -1585,10 +1106,10 @@ async function runCompletion(chat, asst) {
   const schedulePaint = () => {
     if (!raf) raf = requestAnimationFrame(paint);
     const now = Date.now();
-    // промежуточные сейвы стриминга редкие: каждый пишет весь чат в IDB, а финальный — в finally
+    // промежуточные сейвы стриминга: только растущий ответ, финальный — в finally
     if (now - lastSave > 8000) {
       lastSave = now;
-      saveChat(chat);
+      saveChatMessage(chat, asst.id);
     }
   };
 
@@ -1617,7 +1138,7 @@ async function runCompletion(chat, asst) {
           // текст периодически, иначе перезагрузка посреди генерации его теряет
           {
             const nowSave = Date.now();
-            if (nowSave - lastSave > 8000) { lastSave = nowSave; saveChat(chat); }
+            if (nowSave - lastSave > 8000) { lastSave = nowSave; saveChatMessage(chat, asst.id); }
           }
           if (!smoothOn && !pseudoOn) schedulePaint();
           else if (d.reasoning) schedulePaint(); // размышления показываем живьём и в reveal-режимах
@@ -1960,9 +1481,9 @@ async function deleteChat(id) {
     currentId = chats[0]?.id || null;
     el.input.value = currentChat()?.draft || '';
   }
-  addTombstone(id);
+  sync.addTombstone(id);
   await removeChat(c, chats);
-  scheduleSyncPush();
+  sync.scheduleSyncPush();
   saveCurrent(currentId);
   renderAll();
   toast('Чат удалён');
@@ -2705,6 +2226,15 @@ function openSheetHtml(title, html) {
 
 /** Краткая история версий для кнопки «Что нового» в настройках. Новые записи — сверху. */
 const CHANGELOG = [
+  {
+    v: '1.36.0', date: '2026-12-14',
+    items: [
+      'Технический релиз без изменения поведения для пользователя.',
+      'Синхронизация вынесена из интерфейса в движок js/sync.js; рендер сообщений — в js/messages.js, виртуализация ленты и скролл — в js/message-list.js. js/app.js стал короче примерно на 600 строк.',
+      'Промежуточные сохранения стриминга пишут только растущий ответ, а не весь чат целиком.',
+      'Браузерная проверка теперь обязательна: запускается на каждый push и pull request в CI.',
+    ],
+  },
   {
     v: '1.35.0', date: '2026-12-14',
     items: [
@@ -5802,117 +5332,12 @@ function downloadBookHtml(chat) {
   toast('HTML-книга сохранена');
 }
 
-/* --------------------------- синхронизация (Cloudflare KV) --------------------------- */
-
-let syncTimer = null;
-let syncRunning = false;
+/* --------------------------- синхронизация (Cloudflare KV) ---------------------------
+   Оркестрация живёт в js/sync.js (createSyncEngine). Здесь — только DOM-статус. */
 
 function setSyncStatus(txt) {
   const elx = document.getElementById('syncStatus');
   if (elx) elx.textContent = txt || '';
-}
-function syncConfigured() {
-  return !!(settings.syncUrl?.trim() && settings.syncPass);
-}
-function cleanHistory(list) {
-  return list.filter((raw) => raw && typeof raw.id === 'string' && Array.isArray(raw.messages))
-    .map((raw) => ({ ...normalize(raw), desk: raw.desk ? normalizeDesk(raw.desk) : defaultDesk() }));
-}
-function addTombstone(id) {
-  const list = getTombstones().filter((x) => x.id !== id);
-  list.push({ id, ts: Date.now() });
-  setMeta({ syncTombstones: list.slice(-500) });
-}
-function scheduleSyncPush() {
-  if (!syncConfigured()) return;
-  setMeta({ syncDirty: 1 });
-  clearTimeout(syncTimer);
-  syncTimer = setTimeout(() => { syncNow(false); }, 60000);
-}
-
-/**
- * Синхронизация: сначала подтягиваем облачный снимок (если он новее последнего
- * синхронизированного), сливаем по чатам и tombstones, затем выгружаем свой.
- * @param {boolean} manual — ручной запуск: форсируем проверку облака и пуш
- */
-async function syncNow(manual = false) {
-  if (syncRunning) return false;
-  if (storageMode() === 'local') {
-    const msg = 'Синхронизация приостановлена: основная история недоступна. Повторите после восстановления IndexedDB.';
-    setSyncStatus(msg);
-    if (manual) toast(msg, 6000);
-    return false;
-  }
-  const base = normalizeSyncUrl(settings.syncUrl);
-  const pass = settings.syncPass || '';
-  if (!base || !pass) {
-    if (manual) {
-      setSyncStatus('Заполните адрес воркера и кодовую фразу');
-      toast('Сначала укажите адрес воркера и кодовую фразу в «Данные и копии»');
-    }
-    return false;
-  }
-  syncRunning = true;
-  setSyncStatus('Синхронизация…');
-  try {
-    if (manual && pass.length < 8) toast('Кодовая фраза короткая — защищённость снимка целиком на ней', 4000);
-    const head = await getSyncMeta(base, pass);
-    const lastAt = Number(getMeta().syncLastAt) || 0;
-    let mergedChanged = false;
-
-    if (head.exists && (manual || head.updatedAt > lastAt)) {
-      const env = await getSnapshot(base, pass);
-      if (env) {
-        let payload;
-        try {
-          payload = await decryptSnapshot(env, pass);
-        } catch {
-          throw new Error('Не удалось расшифровать снимок — проверьте кодовую фразу');
-        }
-        const remoteChats = cleanHistory(Array.isArray(payload.chats) ? payload.chats : []);
-        const remoteTombs = Array.isArray(payload.deleted) ? payload.deleted : [];
-        const merged = mergeHistory(chats, remoteChats, [...getTombstones(), ...remoteTombs]);
-        mergedChanged = !!(merged.added || merged.updated || merged.removed);
-        if (mergedChanged) {
-          chats = merged.chats.sort((a, b) => b.updatedAt - a.updatedAt);
-          if (currentId && !chats.some((c) => c.id === currentId)) currentId = chats[0]?.id || null;
-          el.input.value = currentChat()?.draft || '';
-          const savedOk = await saveChats(chats);
-          if (savedOk === false) throw new Error('Не удалось сохранить после синхронизации (хранилище переполнено)');
-          saveCurrent(currentId);
-          renderAll();
-        }
-        setMeta({ syncTombstones: merged.tombstones });
-      }
-    }
-
-    const needPush = manual || getMeta().syncDirty === 1 || mergedChanged || !head.exists;
-    if (needPush) {
-      const payload = {
-        app: 'deep-chat',
-        version: 2,
-        exportedAt: new Date().toISOString(),
-        chats: chats.map(scrubbedForExport),
-        deleted: getTombstones(),
-      };
-      // монотонный updatedAt: если часы этого устройства отстают, снимок всё равно новее облачного
-      const envelope = await encryptSnapshot(payload, pass, { updatedAt: Math.max(Date.now(), (head?.updatedAt || 0) + 1) });
-      await putSnapshot(base, pass, envelope);
-      setMeta({ syncLastAt: envelope.updatedAt, syncDirty: 0 });
-    } else {
-      setMeta({ syncLastAt: Math.max(lastAt, head.updatedAt || 0) });
-    }
-    setSyncStatus('Синхронизировано ' + new Date().toLocaleTimeString('ru-RU'));
-    if (manual) toast('Синхронизация выполнена');
-    return true;
-  } catch (e) {
-    console.warn('sync failed', e);
-    setSyncStatus('Ошибка синхронизации: ' + (e.message || String(e)));
-    if (manual) toast('Синхронизация не удалась: ' + (e.message || e), 5000);
-    return false;
-  } finally {
-    syncRunning = false;
-  }
 }
 
 function exportAll() {
@@ -5949,7 +5374,7 @@ async function importAll(file) {
     if (!savedOk) throw new Error('Не удалось сохранить импорт: хранилище переполнено');
     chats = merged.chats;
     setMeta({ syncTombstones: merged.tombstones });
-    if (added || updated) scheduleSyncPush();
+    if (added || updated) sync.scheduleSyncPush();
     renderAll();
     toast(`Импорт: добавлено ${added}, обновлено ${updated}`, 4200);
   } catch (e) {
@@ -6569,7 +5994,7 @@ function bindSettings() {
 
   $('#skSyncUrl')?.addEventListener('input', (e) => save({ syncUrl: e.target.value.trim() }));
   $('#skSyncPass')?.addEventListener('input', (e) => save({ syncPass: e.target.value }));
-  $('#btnSyncNow')?.addEventListener('click', () => syncNow(true));
+  $('#btnSyncNow')?.addEventListener('click', () => sync.syncNow(true));
 
   $('#btnBackup').addEventListener('click', exportAll);
   $('#btnBackupDrawer').addEventListener('click', exportAll);
@@ -6731,14 +6156,14 @@ function bindSettings() {
   $('#btnClearAll').addEventListener('click', async () => {
     if (guardBusy()) return;
     if (!(await uiConfirm('Удалить все чаты? Сначала лучше скачать резервную копию.'))) return;
-    for (const c of chats) addTombstone(c.id);
+    for (const c of chats) sync.addTombstone(c.id);
     chats = [];
     currentId = null;
     await clearChats();
     saveCurrent(null);
     renderAll();
     closeSettings();
-    scheduleSyncPush();
+    sync.scheduleSyncPush();
     toast('Все чаты удалены');
   });
 }
@@ -7541,9 +6966,9 @@ function bindEvents() {
     }, 250);
     syncDownBtn();
   }, { passive: true });
-  $('#btnDown').addEventListener('click', () => { stickBottom = true; scrollToBottom(true); });
-  el.scroller.addEventListener('wheel', () => { stickBottom = false; }, { passive: true });
-  el.scroller.addEventListener('touchstart', () => { stickBottom = false; }, { passive: true });
+  $('#btnDown').addEventListener('click', () => { stickToBottom(); scrollToBottom(true); });
+  el.scroller.addEventListener('wheel', () => { clearStickBottom(); }, { passive: true });
+  el.scroller.addEventListener('touchstart', () => { clearStickBottom(); }, { passive: true });
 
   el.messages.addEventListener('click', async (e) => {
     // --- эксперименты: entity-ссылки и diff версий ---
@@ -7888,7 +7313,7 @@ async function boot() {
   syncDesktopLayout();
   // Восстановление позиции — тем же путём, что в openChat: раньше boot
   // всегда открывал низ ленты, хотя scrollAnchorId лежал в хранилище.
-  viewPendingAnchor = pendingAnchorFor(currentChat());
+  setPendingAnchor(pendingAnchorFor(currentChat()));
   renderAll();
   const bootChat = currentChat();
   if (bootChat) {
@@ -7902,7 +7327,7 @@ async function boot() {
   updateSendState();
   refreshBackupNote();
   showCoachIfFirst();
-  if (syncConfigured()) setTimeout(() => { syncNow(false); }, 1500);
+  if (sync.syncConfigured()) setTimeout(() => { sync.syncNow(false); }, 1500);
 
   const verEl = $('#appVersion');
   if (verEl) verEl.textContent = `v${APP_VERSION}`;

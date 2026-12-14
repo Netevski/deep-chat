@@ -376,6 +376,24 @@ export function saveChats(chats, changed = null) {
   });
 }
 
+/** Запись одного сообщения (промежуточные сейвы стриминга). В режиме local
+    пишет всю историю — там нет частичной записи; в idb пишет только это сообщение. */
+export function saveMessage(list, chat, id) {
+  return enqueueSave(async () => {
+    if (!chat || !Array.isArray(chat.messages)) return true;
+    if (mode === 'local') return saveFallback(list);
+    try {
+      const idx = chat.messages.findIndex((m) => m.id === id);
+      if (idx >= 0) await db.putMessage(chat.id, chat.messages[idx], idx);
+      return true;
+    } catch (e) {
+      console.warn('IndexedDB partial save failed, fallback to localStorage', e);
+      mode = 'local';
+      return writeJSON(K_CHATS_LEGACY, list);
+    }
+  });
+}
+
 export function removeChat(chat, remain) {
   return enqueueSave(async () => {
     if (mode === 'local') return saveFallback(remain);

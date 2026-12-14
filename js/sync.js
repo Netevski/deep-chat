@@ -6,6 +6,10 @@
 
 export const SYNC_MAGIC = 'deepchat-sync-v1';
 
+import { getTombstones, getMeta, setMeta, storageMode, normalize } from './store.js';
+import { normalizeDesk, defaultDesk } from './desk.js';
+import { toast } from './dialog.js';
+
 export function mergeHistory(local, incoming, tombstones, { importing = false } = {}) {
   const byId = new Map(local.map((c) => [c.id, c]));
   const deleted = new Map();
@@ -171,4 +175,123 @@ export async function putSnapshot(baseUrl, passphrase, envelope) {
   });
   if (!res.ok) throw await syncError(res);
   return res.json().catch(() => ({ ok: true }));
+}
+
+/* --------------------------- оркестрация синхронизации --------------------------- */
+
+export function cleanHistory(list) {
+  return list.filter((raw) => raw && typeof raw.id === 'string' && Array.isArray(raw.messages))
+    .map((raw) => ({ ...normalize(raw), desk: raw.desk ? normalizeDesk(raw.desk) : defaultDesk() }));
+}
+
+export function createSyncEngine(deps) {
+  const {
+    getSettings, getChats, getCurrentId, onMerged, scrubbedForExport,
+    onStatus = () => {}, toast: depsToast = toast,
+    transport = {}, now = Date.now,
+    setTimeoutImpl = setTimeout, clearTimeoutImpl = clearTimeout,
+    getStorageMode = storageMode, getMetaImpl = getMeta, setMetaImpl = setMeta,
+    getTombstonesImpl = getTombstones,
+  } = deps;
+  const metaGet = () => getMetaImpl();
+  const metaSet = (patch) => setMetaImpl(patch);
+  const tombs = () => getTombstonesImpl();
+  const net = {
+    getSyncMeta: transport.getSyncMeta || getSyncMeta,
+    getSnapshot: transport.getSnapshot || getSnapshot,
+    putSnapshot: transport.putSnapshot || putSnapshot,
+    encryptSnapshot: transport.encryptSnapshot || encryptSnapshot,
+    decryptSnapshot: transport.decryptSnapshot || decryptSnapshot,
+  };
+  let syncTimer = null;
+  let syncRunning = false;
+
+  function syncConfigured() {
+    const s = getSettings();
+    return !!(s.syncUrl?.trim() && s.syncPass);
+  }
+  function addTombstone(id) {
+    const list = tombs().filter((x) => x.id !== id);
+    list.push({ id, ts: now() });
+    metaSet({ syncTombstones: list.slice(-500) });
+  }
+  function scheduleSyncPush() {
+    if (!syncConfigured()) return;
+    metaSet({ syncDirty: 1 });
+    clearTimeoutImpl(syncTimer);
+    syncTimer = setTimeoutImpl(() => { void syncNow(false); }, 60000);
+  }
+  async function syncNow(manual = false) {
+    if (syncRunning) return false;
+    if (getStorageMode() === 'local') {
+      const msg = 'Синхронизация приостановлена: основная история недоступна. Повторите после восстановления IndexedDB.';
+      onStatus(msg);
+      if (manual) depsToast(msg, 6000);
+      return false;
+    }
+    const settings = getSettings();
+    const base = normalizeSyncUrl(settings.syncUrl);
+    const pass = settings.syncPass || '';
+    if (!base || !pass) {
+      if (manual) {
+        onStatus('Заполните адрес воркера и кодовую фразу');
+        depsToast('Сначала укажите адрес воркера и кодовую фразу в «Данные и копии»');
+      }
+      return false;
+    }
+    syncRunning = true;
+    onStatus('Синхронизация…');
+    try {
+      if (manual && pass.length < 8) depsToast('Кодовая фраза короткая — защищённость снимка целиком на ней', 4000);
+      const head = await net.getSyncMeta(base, pass);
+      const lastAt = Number(metaGet().syncLastAt) || 0;
+      let mergedChanged = false;
+
+      if (head.exists && (manual || head.updatedAt > lastAt)) {
+        const env = await net.getSnapshot(base, pass);
+        if (env) {
+          let payload;
+          try {
+            payload = await net.decryptSnapshot(env, pass);
+          } catch {
+            throw new Error('Не удалось расшифровать снимок — проверьте кодовую фразу');
+          }
+          const remoteChats = cleanHistory(Array.isArray(payload.chats) ? payload.chats : []);
+          const remoteTombs = Array.isArray(payload.deleted) ? payload.deleted : [];
+          const merged = mergeHistory(getChats(), remoteChats, [...tombs(), ...remoteTombs]);
+          mergedChanged = !!(merged.added || merged.updated || merged.removed);
+          if (mergedChanged) await onMerged(merged.chats, merged);
+          metaSet({ syncTombstones: merged.tombstones });
+        }
+      }
+
+      const needPush = manual || metaGet().syncDirty === 1 || mergedChanged || !head.exists;
+      if (needPush) {
+        const payload = {
+          app: 'deep-chat',
+          version: 2,
+          exportedAt: new Date().toISOString(),
+          chats: getChats().map(scrubbedForExport),
+          deleted: tombs(),
+        };
+        const envelope = await net.encryptSnapshot(payload, pass, { updatedAt: Math.max(now(), (head?.updatedAt || 0) + 1) });
+        await net.putSnapshot(base, pass, envelope);
+        metaSet({ syncLastAt: envelope.updatedAt, syncDirty: 0 });
+      } else {
+        metaSet({ syncLastAt: Math.max(lastAt, head.updatedAt || 0) });
+      }
+      onStatus('Синхронизировано ' + new Date().toLocaleTimeString('ru-RU'));
+      if (manual) depsToast('Синхронизация выполнена');
+      return true;
+    } catch (e) {
+      console.warn('sync failed', e);
+      onStatus('Ошибка синхронизации: ' + (e.message || String(e)));
+      if (manual) depsToast('Синхронизация не удалась: ' + (e.message || e), 5000);
+      return false;
+    } finally {
+      syncRunning = false;
+    }
+  }
+
+  return { syncConfigured, addTombstone, scheduleSyncPush, syncNow };
 }
