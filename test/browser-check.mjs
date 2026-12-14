@@ -781,7 +781,7 @@ async function main() {
   await sleep(200);
   await evaluate("document.querySelector('[data-a=\"quickdice\"][data-v=\"d20\"]').click()");
   let diceRollingSeen = false;
-  for (let i = 0; i < 12; i++) {
+  for (let i = 0; i < 100; i++) {
     diceRollingSeen = await evaluate("document.querySelector('.dice-result')?.classList.contains('rolling') === true");
     if (diceRollingSeen) break;
     await sleep(80);
