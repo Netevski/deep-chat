@@ -1,11 +1,11 @@
 import {
   loadSettings, saveSettings, saveCurrent, loadCurrent, DEFAULT_SETTINGS,
-  initChats, saveChats, removeChat, clearChats,
+  initChats, saveChats, removeChat, clearChats, getTombstones,
   ensurePersistent, storageInfo, storageMode, formatBytes, getMeta, setMeta, uid, normalize,
 } from './store.js';
 import { streamChat, checkConnection, calcCost, formatCost } from './api.js';
 import { parseShareParams } from './share.js';
-import { encryptSnapshot, decryptSnapshot, normalizeSyncUrl, getSyncMeta, getSnapshot, putSnapshot } from './sync.js';
+import { mergeHistory, encryptSnapshot, decryptSnapshot, normalizeSyncUrl, getSyncMeta, getSnapshot, putSnapshot } from './sync.js';
 import { renderMarkdown, renderUserMarkup } from './markdown.js';
 import { $, $$, cssEsc, byDataId, clamp, escapeHtml, timeLabel, fileToDataUrl, tableToMarkdown, tableToCsv, copyText, download, safeName, dateStamp, hexToRgba } from './util.js';
 import { ico, emptyArt } from './icons.js';
@@ -26,7 +26,7 @@ import {
 } from './ask.js';
 
 /* ------------------------------- helpers ------------------------------- */
-const APP_VERSION = '1.34.2';
+const APP_VERSION = '1.35.0';
 const BOOT_TS = Date.now();
 const dicePlayed = new Map();
 /** Экранирование для подстановки id в селекторы: битый id не должен ронять querySelector */
@@ -66,7 +66,7 @@ const TOOL_GUIDE_DEFAULTS = {
   map: 'Карта мира: создавай локации через add_location, связи — link_locations, переход — move_to. Не телепортируй персонажа без пути. Учитывай, что путь должен существовать.',
   quests: 'Квесты: добавляй цели через quest_add, закрывай через quest_done по точному названию. Не придумывай квесты, которые противоречат истории.',
   world: 'Мир: дата, время суток и погода задаются world_set. Учитывай их в описаниях и не меняй без причины.',
-  char: 'Персонажи: добавляй новых через character_add, обновляй через character_update. Держи характер и голос персонажа последовательным; не убивай и не меняй персонажа без основания.',
+  char: 'Персонажи: добавляй новых через character_add, обновляй через character_update. Связи между существующими персонажами добавляй через relation_add (from и to — точные имена, label — характер связи). Держи характер и голос персонажа последовательным; не убивай и не меняй персонажа без основания.',
   dice: 'Случайность: любые проверки, атаки и неопределённые исходы решай ТОЛЬКО через roll_dice или pick_random. Результат броска — канон, не переигрывай его.',
   conceal: 'Скрытие: сущности с пометкой «скрыто от игрока» не видны пользователю в режиме погружения. Скрывай то, что герой ещё не должен знать, и открывай, когда тайна раскрывается.',
 };
@@ -311,6 +311,12 @@ function saveChat(chat) {
         return;
       }
       flashSave('ok');
+      if (storageWarned && storageMode() === 'idb') {
+        storageWarned = false;
+        renderChatList();
+        refreshStorage();
+        toast('Хранилище восстановлено. История чатов объединена.');
+      }
       scheduleSyncPush();
       // Тихая деградация в store.js (IDB -> localStorage) должна быть видна:
       // у localStorage лимит ~5 МБ, длинные истории начнут теряться молча.
@@ -689,7 +695,8 @@ function toolEventInfo(ev) {
     inv_delete: ['🎒', 'Инвентарь: убрать ' + (a.name || '')],
     quest_delete: ['🎯', 'Квест: удалить ' + (a.title || '')],
     character_delete: ['🧝', 'Персонаж: удалить ' + (a.name || '')],
-    relation_delete: ['🔗', 'Связь: ' + (a.from || '') + ' → ' + (a.to || '')],
+    relation_add: ['🔗', describeOp({ kind: 'relation_add', args: a })],
+    relation_delete: ['🔗', describeOp({ kind: 'relation_delete', args: a })],
     location_delete: ['🗺️', 'Локация: удалить ' + (a.name || '')],
     hide_entity: ['🙈', 'Скрыть: ' + (a.name || a.from || '')],
     reveal_entity: ['👁', 'Открыть: ' + (a.name || a.from || '')],
@@ -884,7 +891,7 @@ function messageNode(m, isLast) {
   paintAsk(node, m);
 
 
-  const long = !m.pending && !m.error && (m.content || '').length > COLLAPSE_LIMIT;
+  const long = !m.pending && !m.error && !askWaiters.has(m.ask?.id) && (m.content || '').length > COLLAPSE_LIMIT;
   if (long) {
     const open = expandedMsgs.has(m.id);
     if (!open) node.classList.add('collapsed');
@@ -1080,7 +1087,7 @@ function updateMessageNode(m) {
   }
   paintAsk(node, m);
 
-  const long = !m.pending && !m.error && (m.content || '').length > COLLAPSE_LIMIT;
+  const long = !m.pending && !m.error && !askWaiters.has(m.ask?.id) && (m.content || '').length > COLLAPSE_LIMIT;
   let moreBtn = node.querySelector('.more-btn');
   if (long) {
     if (!moreBtn) {
@@ -1451,12 +1458,8 @@ function prepareRequest(chat, asst) {
     .filter((m) => m.content && !m.error)
     .map((m) => m.content)
     .join('\n');
-  const deskCtx = buildDeskContext(desk, {
-    loreBudget: 6000,
-    notesBudget: 3000,
-    recentText,
-    enabled: settings.tools,
-  });
+  const maxContext = Number(settings.maxContext) || 64000;
+  const deskCtx = buildDeskContext(desk, { maxContext, recentText, enabled: settings.tools });
   const systemPrompt = [settings.systemPrompt, buildToolGuide(), covered ? `[РАНЕЕ В ИСТОРИИ]\n${chat.summary}` : '', deskCtx.text].filter((x) => x && x.trim()).join('\n\n');
 
   const model = activeModel();
@@ -1467,7 +1470,6 @@ function prepareRequest(chat, asst) {
   const tools = reasoner ? [] : toolDefinitions(desk, { enabled: settings.tools });
   if (askOn) tools.push(askToolSchema());
 
-  const maxContext = Number(settings.maxContext) || 64000;
   const built = buildPayload(history, {
     systemPrompt,
     maxContext,
@@ -1958,8 +1960,8 @@ async function deleteChat(id) {
     currentId = chats[0]?.id || null;
     el.input.value = currentChat()?.draft || '';
   }
-  await removeChat(c, chats);
   addTombstone(id);
+  await removeChat(c, chats);
   scheduleSyncPush();
   saveCurrent(currentId);
   renderAll();
@@ -2253,7 +2255,7 @@ const TILE_AREA = {
   add_note: 'notes', note_delete: 'notes',
   inv_change: 'inv', inv_delete: 'inv', money_change: 'inv', add_slot: 'inv', weight_limit: 'inv',
   add_location: 'map', link_locations: 'map', move_to: 'map', location_delete: 'map',
-  character_add: 'character', character_update: 'character', character_delete: 'character', relation_delete: 'character',
+  character_add: 'character', character_update: 'character', character_delete: 'character', relation_add: 'character', relation_delete: 'character',
   quest_add: 'quests', quest_delete: 'quests', quest_done: 'quests',
   world_set: 'world',
   roll_dice: 'dice', pick_random: 'dice',
@@ -2316,8 +2318,8 @@ function deskSearchResults(desk, q) {
 }
 
 function gridHtml(desk) {
-  const ctx = buildDeskContext(desk, { recentText: recentTextForLore() });
   const maxCtx = Number(settings.maxContext) || 64000;
+  const ctx = buildDeskContext(desk, { maxContext: maxCtx, recentText: recentTextForLore(), enabled: settings.tools });
   const warn = ctx.tokens > maxCtx * 0.4;
   const as = desk.assistant;
   const asOn = assistantEnabled(desk, settings);
@@ -2703,6 +2705,18 @@ function openSheetHtml(title, html) {
 
 /** Краткая история версий для кнопки «Что нового» в настройках. Новые записи — сверху. */
 const CHANGELOG = [
+  {
+    v: '1.35.0', date: '2026-12-14',
+    items: [
+      'Сохранность истории: если IndexedDB временно недоступна при запуске, первое сохранение больше не заменяет прежние чаты. Восстановление объединяет обе копии, а при недоступности основной истории синхронизация ждёт.',
+      'Восстановленный из резервной копии чат больше не исчезает после синхронизации; одноимённые записи не склеиваются по времени.',
+      '«Стоп» теперь обрывает и чтение ответа, и ожидание повторного запроса; повторы не отправляются после отмены.',
+      'Модель умеет создавать связи между персонажами через relation_add; связи с самим собой и дубли отклоняются, правка идёт через права персонажей и журнал.',
+      'При раздельном инвентаре ИИ меняет предметы только активного персонажа (раньше мог задеть одноимённые вещи других).',
+      'Лорбук отправляется модели, пока занимает до 25% окна контекста (раньше потолок был 6000 токенов независимо от окна).',
+      'Длинные варианты в опроснике видны целиком и уходят модели полностью.',
+    ],
+  },
   {
     v: '1.34.2', date: '2026-12-13',
     items: [
@@ -3314,7 +3328,9 @@ async function handleAskTool(tc, chat, asst) {
   saveChat(chat);
   if (byDataId(el.messages, asst.id)) updateMessageNode(asst);
   else renderMessages();
-  scrollToBottom(true);
+  const card = byDataId(el.messages, asst.id)?.querySelector('.ask-card.live');
+  if (card) revealAsk(card);
+  else scrollToBottom(true);
   beep(520, 0.08, 'sine');
 
   const payload = await answerPromise;
@@ -3427,11 +3443,17 @@ function syncAskSteps(card) {
   if (send) send.hidden = idx < steps.length - 1;
 }
 
+function revealAsk(card) {
+  const tall = card.offsetHeight > el.scroller.clientHeight - 24;
+  card.scrollIntoView({ block: tall ? 'start' : 'nearest', behavior: 'smooth' });
+}
+
 function askGoTo(card, idx) {
   if (!card) return;
   const prev = Number(card.dataset.askIdx || 0);
   card.dataset.askIdx = idx;
   syncAskSteps(card);
+  revealAsk(card);
   const active = card.querySelectorAll('.ask-q')[Number(card.dataset.askIdx || 0)];
   if (active) {
     active.classList.remove('step-in', 'step-in-next', 'step-in-back');
@@ -4476,10 +4498,8 @@ let deskAction = async (e) => {
         { key: 'to', label: 'К кому', type: 'select', options: names, value: names[1] },
         { key: 'label', label: 'Что за связь', value: 'союзники' },
       ], onSave: (v) => {
-        const from = desk.characters.find((c) => c.name === v.from);
-        const to = desk.characters.find((c) => c.name === v.to);
-        if (!from || !to) return;
-        desk.relations.push({ id: uid(), from: from.id, to: to.id, label: v.label || '' });
+        const res = runToolCall(desk, 'relation_add', v);
+        if (!res.ok) { toast(res.error); return false; }
         saveChat(chat);
         renderDesk();
       } });
@@ -5794,9 +5814,9 @@ function setSyncStatus(txt) {
 function syncConfigured() {
   return !!(settings.syncUrl?.trim() && settings.syncPass);
 }
-function getTombstones() {
-  const t = getMeta().syncTombstones;
-  return Array.isArray(t) ? t.filter((x) => x && typeof x.id === 'string' && Number.isFinite(Number(x.ts))) : [];
+function cleanHistory(list) {
+  return list.filter((raw) => raw && typeof raw.id === 'string' && Array.isArray(raw.messages))
+    .map((raw) => ({ ...normalize(raw), desk: raw.desk ? normalizeDesk(raw.desk) : defaultDesk() }));
 }
 function addTombstone(id) {
   const list = getTombstones().filter((x) => x.id !== id);
@@ -5817,6 +5837,12 @@ function scheduleSyncPush() {
  */
 async function syncNow(manual = false) {
   if (syncRunning) return false;
+  if (storageMode() === 'local') {
+    const msg = 'Синхронизация приостановлена: основная история недоступна. Повторите после восстановления IndexedDB.';
+    setSyncStatus(msg);
+    if (manual) toast(msg, 6000);
+    return false;
+  }
   const base = normalizeSyncUrl(settings.syncUrl);
   const pass = settings.syncPass || '';
   if (!base || !pass) {
@@ -5843,36 +5869,12 @@ async function syncNow(manual = false) {
         } catch {
           throw new Error('Не удалось расшифровать снимок — проверьте кодовую фразу');
         }
-        const remoteChats = (Array.isArray(payload.chats) ? payload.chats : [])
-          .filter((raw) => raw && typeof raw === 'object' && typeof raw.id === 'string' && Array.isArray(raw.messages))
-          .map((raw) => {
-            const c = normalize(raw);
-            c.desk = raw.desk ? normalizeDesk(raw.desk) : defaultDesk();
-            return c;
-          });
-        const remoteTombs = Array.isArray(payload.deleted)
-          ? payload.deleted.filter((x) => x && typeof x.id === 'string' && Number.isFinite(Number(x.ts)))
-          : [];
-        const tombMap = new Map();
-        for (const t of [...getTombstones(), ...remoteTombs]) {
-          const ts = Number(t.ts);
-          if (!tombMap.has(t.id) || ts > tombMap.get(t.id)) tombMap.set(t.id, ts);
-        }
-        const byId = new Map(chats.map((c) => [c.id, c]));
-        for (const rc of remoteChats) {
-          const loc = byId.get(rc.id);
-          if (!loc || (rc.updatedAt || 0) > (loc.updatedAt || 0)) {
-            byId.set(rc.id, rc);
-            if (!loc || JSON.stringify(loc) !== JSON.stringify(rc)) mergedChanged = true;
-          }
-        }
-        for (const [id, ts] of tombMap) {
-          const c = byId.get(id);
-          if (c && (c.updatedAt || 0) <= ts) { byId.delete(id); mergedChanged = true; }
-        }
-        setMeta({ syncTombstones: [...tombMap.entries()].map(([id, ts]) => ({ id, ts })).slice(-500) });
+        const remoteChats = cleanHistory(Array.isArray(payload.chats) ? payload.chats : []);
+        const remoteTombs = Array.isArray(payload.deleted) ? payload.deleted : [];
+        const merged = mergeHistory(chats, remoteChats, [...getTombstones(), ...remoteTombs]);
+        mergedChanged = !!(merged.added || merged.updated || merged.removed);
         if (mergedChanged) {
-          chats = [...byId.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+          chats = merged.chats.sort((a, b) => b.updatedAt - a.updatedAt);
           if (currentId && !chats.some((c) => c.id === currentId)) currentId = chats[0]?.id || null;
           el.input.value = currentChat()?.draft || '';
           const savedOk = await saveChats(chats);
@@ -5880,6 +5882,7 @@ async function syncNow(manual = false) {
           saveCurrent(currentId);
           renderAll();
         }
+        setMeta({ syncTombstones: merged.tombstones });
       }
     }
 
@@ -5940,27 +5943,13 @@ async function importAll(file) {
     if (!Array.isArray(list)) throw new Error('В файле нет списка чатов');
     if (list.length > 5000) throw new Error('В файле слишком много чатов (лимит 5000)');
 
-    let added = 0;
-    let updated = 0;
-
-    for (const raw of list) {
-      if (!raw || typeof raw.id !== 'string' || !Array.isArray(raw.messages)) continue;
-      // Не доверяем форме импортируемых данных: чистим сообщения и стол
-      // теми же нормализаторами, что и загрузка из хранилища.
-      const clean = normalize(raw);
-      clean.desk = raw.desk ? normalizeDesk(raw.desk) : defaultDesk();
-      const existing = chats.find((c) => c.id === raw.id);
-      if (!existing) {
-        chats.push(clean);
-        added++;
-      } else if ((clean.updatedAt || 0) > (existing.updatedAt || 0)) {
-        Object.assign(existing, clean);
-        updated++;
-      }
-    }
-
-    const savedOk = await saveChats(chats);
-    if (savedOk === false) throw new Error('Импорт выполнен, но сохранить не удалось: хранилище переполнено');
+    const merged = mergeHistory(chats, cleanHistory(list), getTombstones(), { importing: true });
+    const { added, updated } = merged;
+    const savedOk = await saveChats(merged.chats);
+    if (!savedOk) throw new Error('Не удалось сохранить импорт: хранилище переполнено');
+    chats = merged.chats;
+    setMeta({ syncTombstones: merged.tombstones });
+    if (added || updated) scheduleSyncPush();
     renderAll();
     toast(`Импорт: добавлено ${added}, обновлено ${updated}`, 4200);
   } catch (e) {
@@ -7952,4 +7941,11 @@ if (DC_DEBUG && typeof window !== 'undefined') {
   window.__dcSkeleton = () => { el.messages.innerHTML = skeletonHtml(3); el.messages.dataset.skeleton = '1'; };
   window.__dcUpdate = (id) => { const m = currentChat()?.messages.find((x) => x.id === id); if (m) updateMessageNode(m); };
   window.__dcSet = (patch) => { settings = { ...settings, ...patch }; saveSettings(settings); updateSendState(); return settings; };
+  window.__dcTool = (name, args) => execToolCall({ function: { name, arguments: JSON.stringify(args || {}) } }, currentChat(), currentChat()?.desk);
+  window.__dcMsg = (role, content) => {
+    if (!currentChat()) createChat();
+    currentChat().messages.push({ id: uid(), role, content, ts: Date.now() });
+    saveChat(currentChat());
+    renderAll();
+  };
 }

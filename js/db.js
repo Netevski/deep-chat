@@ -90,10 +90,13 @@ function recordsOf(chat) {
 }
 
 export async function loadAllChats() {
-  const chatStore = await tx(STORE_CHATS, 'readonly');
-  const metas = await wrap(chatStore.getAll());
-  const msgStore = await tx(STORE_MESSAGES, 'readonly');
-  const recs = await wrap(msgStore.getAll()).catch(() => []);
+  const db = await open();
+  // Обе части истории должны принадлежать одному снимку. Сбой чтения — не пустая история.
+  const t = db.transaction([STORE_CHATS, STORE_MESSAGES], 'readonly');
+  const [metas, recs] = await Promise.all([
+    wrap(t.objectStore(STORE_CHATS).getAll()),
+    wrap(t.objectStore(STORE_MESSAGES).getAll()),
+  ]);
   const byChat = new Map();
   for (const r of Array.isArray(recs) ? recs : []) {
     if (!r || typeof r.chatId !== 'string') continue;
@@ -151,13 +154,26 @@ function deleteChatMessages(store, chatId, done) {
 }
 
 export async function putChat(chat) {
+  return patchChats([chat]);
+}
+
+/** На восстановлении нельзя удалять чаты, которых не было в резервном хранилище. */
+export async function patchChats(list, deleted = []) {
   const db = await open();
-  const recs = recordsOf(chat);
   await txDone(db, [STORE_CHATS, STORE_MESSAGES], (stores) => {
-    stores[STORE_CHATS].put(stripMeta(chat));
-    deleteChatMessages(stores[STORE_MESSAGES], chat.id, () => {
-      for (const r of recs) stores[STORE_MESSAGES].put(r);
-    });
+    const messages = stores[STORE_MESSAGES];
+    for (const id of deleted) {
+      stores[STORE_CHATS].delete(id);
+      deleteChatMessages(messages, id, () => {});
+    }
+    for (const chat of list) {
+      const recs = recordsOf(chat);
+      stores[STORE_CHATS].put(stripMeta(chat));
+      deleteChatMessages(messages, chat.id, () => {
+        try { for (const r of recs) messages.put(r); }
+        catch { messages.transaction.abort(); }
+      });
+    }
   });
 }
 
@@ -176,11 +192,7 @@ export async function putChats(list) {
 }
 
 export async function removeChat(id) {
-  const db = await open();
-  await txDone(db, [STORE_CHATS, STORE_MESSAGES], (stores) => {
-    stores[STORE_CHATS].delete(id);
-    deleteChatMessages(stores[STORE_MESSAGES], id, () => {});
-  });
+  return patchChats([], [id]);
 }
 
 export async function clearChats() {

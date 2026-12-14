@@ -15,7 +15,10 @@ export const ASK_TOOL_NAME = 'ask_user';
  * не UX-лимиты: модель может задавать сколько нужно вопросов,
  * а пользователь — выбирать сколько угодно вариантов.
  */
-export const ASK_LIMITS = { questions: 20, options: 12, optionLength: 160, questionLength: 400 };
+export const ASK_LIMITS = {
+  questions: 20, options: 12,
+  introLength: 300, questionLength: 1024, optionLength: 2048, freeLength: 500,
+};
 
 /** JSON-схема инструмента для Chat Completions. */
 export function askToolSchema() {
@@ -39,7 +42,7 @@ export function askToolSchema() {
         type: 'object',
         properties: {
           intro: {
-            type: 'string',
+            type: 'string', maxLength: ASK_LIMITS.introLength,
             description: 'Одна короткая фраза, зачем нужен вопрос (необязательно).',
           },
           questions: {
@@ -50,11 +53,11 @@ export function askToolSchema() {
             items: {
               type: 'object',
               properties: {
-                question: { type: 'string', description: 'Сам вопрос, коротко и по делу.' },
+                question: { type: 'string', maxLength: ASK_LIMITS.questionLength, description: 'Сам вопрос, коротко и по делу.' },
                 options: {
                   type: 'array',
                   description: 'Варианты ответа: 2–5 коротких пунктов. Можно не указывать — тогда пользователь просто напишет ответ.',
-                  items: { type: 'string' },
+                  items: { type: 'string', maxLength: ASK_LIMITS.optionLength },
                   maxItems: ASK_LIMITS.options,
                 },
                 multiple: { type: 'boolean', description: 'Можно выбрать несколько вариантов ответа (по умолчанию — только один).' },
@@ -72,7 +75,10 @@ export function askToolSchema() {
 }
 
 function text(value, limit) {
-  return String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, limit);
+  const s = String(value ?? '').replace(/\s+/g, ' ').trim();
+  if (s.length <= limit) return s;
+  // maxLength в JSON Schema считает символы Unicode, а не кодовые единицы UTF-16.
+  return Array.from(s.slice(0, 2 * limit)).slice(0, limit).join('').trimEnd();
 }
 
 /**
@@ -81,7 +87,7 @@ function text(value, limit) {
  */
 export function normalizeQuestions(raw) {
   const args = raw && typeof raw === 'object' ? raw : {};
-  const intro = text(args.intro, 300);
+  const intro = text(args.intro, ASK_LIMITS.introLength);
   const list = Array.isArray(args.questions) ? args.questions : [];
   const questions = [];
   const seenQuestions = new Set();
@@ -131,6 +137,20 @@ export function normalizeQuestions(raw) {
   return { ok: true, intro, questions };
 }
 
+function answerPicks(row) {
+  if (Array.isArray(row?.picks)) return row.picks;
+  return Array.isArray(row?.selected) ? row.selected : null;
+}
+
+// В старых чатах строка ответа обрезалась до 600 символов, но её части сохранялись целиком.
+function answerText(row) {
+  const saved = String(row?.a || '');
+  const picks = answerPicks(row);
+  if (!picks) return saved;
+  const full = [...picks, row.free].filter(Boolean).join(', ');
+  return full.startsWith(saved) ? full : saved;
+}
+
 /** Подпись карточки: по ней решаем, надо ли перерисовывать HTML. */
 export function askSignature(ask, live) {
   if (!ask) return '';
@@ -139,7 +159,7 @@ export function askSignature(ask, live) {
     intro: ask.intro || '',
     live: !!live,
     skipped: !!ask.skipped,
-    answers: (Array.isArray(ask.answers) ? ask.answers : []).map((a) => [a?.q, a?.a, a?.picks || a?.selected || null]),
+    answers: (Array.isArray(ask.answers) ? ask.answers : []).map((a) => [a?.q, a?.a, answerPicks(a), a?.free]),
     questions: (Array.isArray(ask.questions) ? ask.questions : []).map((q) => [q?.question, q?.options, q?.multiple, q?.maxSelections ?? null, q?.free]),
   });
 }
@@ -218,14 +238,11 @@ export function askCardHtml(ask, esc, { live = false } = {}) {
   const body = questions.map((q, qi) => {
     const opts = Array.isArray(q.options) ? q.options : [];
     const found = answered ? answers.find((a) => a.q === q.question) : null;
-    const answer = found?.a || '';
-    // Отмеченные варианты: из picks (новый формат) или из строки ответа (старые)
-    const picked = new Set(
-      Array.isArray(found?.picks) ? found.picks
-        : Array.isArray(found?.selected) ? found.selected
-          : answer ? answer.split(', ').map((s) => s.trim()).filter(Boolean)
-            : [],
-    );
+    const answer = answerText(found);
+    // В старом формате без picks сам вариант тоже может содержать запятые.
+    const picked = new Set(answerPicks(found) ?? (
+      opts.includes(answer) ? [answer] : answer.split(', ').map((s) => s.trim()).filter(Boolean)
+    ));
 
     // maxSelections из импортированной карточки мог быть строкой — рендерим только целое число
     const maxSelRaw = Number(q.maxSelections);
@@ -241,7 +258,9 @@ export function askCardHtml(ask, esc, { live = false } = {}) {
       const mark = q.multiple
         ? '<span class="ask-mark" aria-hidden="true">' + CHECK_SVG + '</span>'
         : '<span class="ask-mark" aria-hidden="true"><i class="ask-dot-radio"></i></span>';
-      return '<button type="button" class="ask-opt' + (isPicked ? ' picked' : '') + '" style="--oi:' + oi + '"'
+      // В узкой ячейке сетки помещается около 15 символов в строку.
+      const wide = String(opt).length > 32;
+      return '<button type="button" class="ask-opt' + (isPicked ? ' picked' : '') + (wide ? ' ask-opt-wide' : '') + '" style="--oi:' + oi + '"'
         + ' data-ask-opt="' + qi + ':' + oi + '"'
         + ' data-ask-q="' + qi + '" aria-pressed="' + (isPicked ? 'true' : 'false') + '"'
         + (open ? '' : ' disabled') + '>' + mark + '<span class="ask-opt-label">' + e(opt) + '</span></button>';
@@ -250,7 +269,7 @@ export function askCardHtml(ask, esc, { live = false } = {}) {
     const freeInput = q.free || !opts.length
       ? '<label class="ask-free-wrap"><span class="ask-free-ico" aria-hidden="true">✎</span>'
         + '<input class="ask-free" data-ask-free="' + qi + '" type="text" autocomplete="off" spellcheck="false"'
-        + ' maxlength="500" placeholder="' + (answered ? 'Свой вариант' : 'Свой ответ — необязательно') + '"'
+        + ' maxlength="' + ASK_LIMITS.freeLength + '" placeholder="' + (answered ? 'Свой вариант' : 'Свой ответ — необязательно') + '"'
         + (open ? '' : ' disabled') + ' value=""></label>'
       : '';
 
@@ -313,7 +332,7 @@ export function askSummaryHtml(ask, esc) {
   const skipped = ask.skipped === true;
 
   const parts = questions
-    .map((q) => answers.find((a) => a.q === q.question)?.a || '')
+    .map((q) => answerText(answers.find((a) => a.q === q.question)))
     .filter(Boolean);
   const text = skipped
     ? 'пропущено'
@@ -350,12 +369,15 @@ export function askToolResult(payload) {
     };
   }
   const clean = answers
-    .map((a) => ({
-      question: String(a?.q || ''),
-      answer: String(a?.a || ''),
-      // выбранные варианты отдельно от строки: модели так удобнее
-      ...(Array.isArray(a?.picks) && a.picks.length ? { selected: a.picks.map(String) } : {}),
-    }))
+    .map((a) => {
+      const picks = answerPicks(a);
+      return {
+        question: String(a?.q || ''),
+        answer: answerText(a),
+        // выбранные варианты отдельно от строки: модели так удобнее
+        ...(picks?.length ? { selected: picks.map(String) } : {}),
+      };
+    })
     .filter((a) => a.question && a.answer);
   if (!clean.length) return { ok: false, error: 'Пользователь не ответил ни на один вопрос.' };
   return { ok: true, answers: clean };
@@ -382,7 +404,8 @@ export function collectAnswers(questions, rows) {
     if (!parts.length) return;
     out.push({
       q: q.question,
-      a: parts.join(', ').slice(0, 600),
+      // Варианты ограничены при нормализации, свой ответ — в поле ввода.
+      a: parts.join(', '),
       ...(picked.length ? { picks: [...picked] } : {}),
       ...(free ? { free } : {}),
     });

@@ -98,7 +98,7 @@ export const OP_AREAS = {
   add_note: 'notes', note_delete: 'notes',
   inv_change: 'inv', money_change: 'inv', inv_delete: 'inv', weight_limit: 'inv', add_slot: 'inv',
   add_location: 'map', link_locations: 'map', move_to: 'map', location_delete: 'map',
-  character_add: 'char', character_update: 'char', character_delete: 'char', relation_delete: 'char',
+  character_add: 'char', character_update: 'char', character_delete: 'char', relation_add: 'char', relation_delete: 'char',
   quest_add: 'quests', quest_done: 'quests', quest_delete: 'quests',
   world_set: 'world',
   hide_entity: 'conceal', reveal_entity: 'conceal',
@@ -623,7 +623,10 @@ function deskShapeOk(d) {
 }
 const asIsDesk = (desk) => (deskShapeOk(desk) ? desk : normalizeDesk(desk));
 
-export function buildDeskContext(desk, { loreBudget = 6000, notesBudget, tablesBudget = 1500, totalBudget = 16000, recentText = '', enabled = {} } = {}) {
+export function buildDeskContext(desk, {
+  maxContext = 64000, loreBudget = Math.floor(maxContext / 4), notesBudget = 3000,
+  tablesBudget = 1500, totalBudget = Math.max(16000, loreBudget + 6000), recentText = '', enabled = {},
+} = {}) {
   const parts = [];
   const d = asIsDesk(desk);
 
@@ -989,6 +992,22 @@ const SCHEMAS = {
       parameters: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
     },
   },
+  relation_add: {
+    type: 'function',
+    function: {
+      name: 'relation_add',
+      description: 'Добавить связь между двумя существующими персонажами по именам. Не дублируй связь в обратном направлении.',
+      parameters: {
+        type: 'object',
+        properties: {
+          from: { type: 'string', description: 'Имя первого персонажа' },
+          to: { type: 'string', description: 'Имя второго персонажа' },
+          label: { type: 'string', description: 'Характер связи, например «союзники»' },
+        },
+        required: ['from', 'to'],
+      },
+    },
+  },
   relation_delete: {
     type: 'function',
     function: {
@@ -1271,7 +1290,7 @@ export function toolDefinitions(desk, { assistant = false, enabled = {} } = {}) 
   }
 
   if (on('character') && perms.char !== 'manual') {
-    tools.push(SCHEMAS.character_add, SCHEMAS.character_update);
+    tools.push(SCHEMAS.character_add, SCHEMAS.character_update, SCHEMAS.relation_add);
   }
 
   if (on('quests') && perms.quests !== 'manual') {
@@ -1301,6 +1320,15 @@ function findLore(desk, name) {
   return desk.lore.entries.find((e) => String(e.name || '').trim().toLowerCase() === key);
 }
 
+function findCharacter(desk, name) {
+  const key = typeof name === 'string' ? name.trim().toLowerCase() : '';
+  return key && desk.characters.find((c) => String(c.name || '').trim().toLowerCase() === key);
+}
+
+function connects(r, a, b) {
+  return (r.from === a.id && r.to === b.id) || (r.from === b.id && r.to === a.id);
+}
+
 function slotIdByName(desk, name) {
   const key = String(name || '').trim().toLowerCase();
   if (!key) return '';
@@ -1308,9 +1336,9 @@ function slotIdByName(desk, name) {
   return slot ? slot.id : '';
 }
 
-function findItem(desk, name) {
-  const key = String(name || '').trim().toLowerCase();
-  return desk.inventory.items.find((e) => String(e.name || '').trim().toLowerCase() === key);
+// null — общий инвентарь, '' — предметы без владельца в раздельном режиме.
+function inventoryOwner(d) {
+  return d.synergy?.charInventory ? (d.activeCharacter || '') : null;
 }
 
 /**
@@ -1552,14 +1580,6 @@ export function applyOp(desk, op) {
     return { ok: true, area: 'notes', summary: 'Записка удалена: ' + op.args.title };
   }
 
-  if (op.kind === 'inv_delete') {
-    const key = String(op.args.name || '').trim().toLowerCase();
-    const before = d.inventory.items.length;
-    d.inventory.items = d.inventory.items.filter((i) => String(i.name || '').toLowerCase() !== key);
-    if (d.inventory.items.length === before) return { ok: false, error: 'Предмет не найден.' };
-    return { ok: true, area: 'inv', summary: 'Инвентарь: удалён «' + op.args.name + '»' };
-  }
-
   if (op.kind === 'quest_delete') {
     const key = String(op.args.title || '').trim().toLowerCase();
     const before = d.quests.length;
@@ -1588,13 +1608,22 @@ export function applyOp(desk, op) {
     return { ok: true, area: 'map', summary: 'Локация удалена: ' + node.name };
   }
 
-  if (op.kind === 'relation_delete') {
-    const nm = (s) => String(s || '').trim().toLowerCase();
-    const a = d.characters.find((c) => String(c.name || '').toLowerCase() === nm(op.args.from));
-    const b = d.characters.find((c) => String(c.name || '').toLowerCase() === nm(op.args.to));
+  if (op.kind === 'relation_add' || op.kind === 'relation_delete') {
+    const a = findCharacter(d, op.args?.from);
+    const b = findCharacter(d, op.args?.to);
     if (!a || !b) return { ok: false, error: 'Персонаж не найден.' };
+    if (op.kind === 'relation_add') {
+      if (a.id === b.id) return { ok: false, error: 'Нельзя связать персонажа с самим собой.' };
+      if (d.relations.some((r) => connects(r, a, b))) return { ok: false, error: 'Связь уже существует.' };
+      const { label = '' } = op.args;
+      if (typeof label !== 'string') return { ok: false, error: 'Описание связи должно быть строкой.' };
+      const relation = { id: uid(), from: a.id, to: b.id, label: label.trim() };
+      d.relations.push(relation);
+      const summary = `Связь добавлена: ${a.name} → ${b.name}${relation.label ? ': ' + relation.label : ''}`;
+      return { ok: true, area: 'char', summary, data: relation };
+    }
     const before = d.relations.length;
-    d.relations = d.relations.filter((r) => !((r.from === a.id && r.to === b.id) || (r.from === b.id && r.to === a.id)));
+    d.relations = d.relations.filter((r) => !connects(r, a, b));
     if (d.relations.length === before) return { ok: false, error: 'Связь не найдена.' };
     return { ok: true, area: 'char', summary: 'Связь удалена: ' + a.name + ' — ' + b.name };
   }
@@ -1617,12 +1646,10 @@ export function applyOp(desk, op) {
       return { ok: true, area: 'char', summary: (hide ? 'Скрыт' : 'Открыт') + ' персонаж: ' + ch.name };
     }
     if (kind === 'relation') {
-      const f = String(op.args.from || '').trim().toLowerCase();
-      const tt = String(op.args.to || '').trim().toLowerCase();
-      const a = d.characters.find((c) => String(c.name || '').toLowerCase() === f);
-      const b = d.characters.find((c) => String(c.name || '').toLowerCase() === tt);
+      const a = findCharacter(d, op.args.from);
+      const b = findCharacter(d, op.args.to);
       if (!a || !b) return { ok: false, error: 'Персонаж не найден.' };
-      const rel = d.relations.find((r) => (r.from === a.id && r.to === b.id) || (r.from === b.id && r.to === a.id));
+      const rel = d.relations.find((r) => connects(r, a, b));
       if (!rel) return { ok: false, error: 'Связь не найдена.' };
       rel.hidden = hide;
       return { ok: true, area: 'char', summary: (hide ? 'Скрыта' : 'Открыта') + ' связь: ' + a.name + ' — ' + b.name };
@@ -1674,20 +1701,38 @@ export function applyOp(desk, op) {
     return { ok: true, area: 'char', summary: `Персонаж: обновлён «${ch.name}»`, data: ch };
   }
 
-  if (op.kind === 'inv_change') {
-    if (inventoryBlocked(d)) return { ok: false, error: 'У этого персонажа инвентарь отключён.' };
-    const action = String(op.args.action || '').trim();
-    const name = String(op.args.name || '').trim();
+  if (op.kind === 'inv_change' || op.kind === 'inv_delete') {
+    // При подтверждении app.js передаёт сам объект p.args. Владелец берётся
+    // только из записи очереди, а не из произвольных аргументов модели.
+    const pending = d.pending?.find((p) => p.kind === op.kind && p.args === op.args);
+    const activeOwner = inventoryOwner(d);
+    const owner = pending?.inventoryOwner === undefined ? activeOwner : pending.inventoryOwner;
+    if ((owner === null) !== (activeOwner === null)) {
+      return { ok: false, error: 'Режим инвентаря изменился. Повторите операцию.' };
+    }
+    if (owner !== null) {
+      const character = d.characters.find((c) => c.id === owner);
+      if (!character && (owner || d.activeCharacter)) return { ok: false, error: 'Владелец предмета не найден.' };
+      if (character?.invEnabled === false) return { ok: false, error: 'У этого персонажа инвентарь отключён.' };
+    }
+    const name = String(op.args?.name || '').trim();
     if (!name) return { ok: false, error: 'Нужно название предмета (name).' };
+    const key = name.toLowerCase();
+    const inScope = (it) => owner === null || (it.owner || '') === owner;
+    if (op.kind === 'inv_delete') {
+      const remaining = d.inventory.items.filter((it) => !inScope(it) || String(it.name || '').toLowerCase() !== key);
+      if (remaining.length === d.inventory.items.length) return { ok: false, error: 'Предмет не найден.' };
+      d.inventory.items = remaining;
+      return { ok: true, area: 'inv', summary: `Инвентарь: удалён «${name}»` };
+    }
+    const action = String(op.args.action || '').trim();
+    const item = d.inventory.items.find((it) => inScope(it) && String(it.name || '').trim().toLowerCase() === key);
+    if (!item && (action === 'remove' || action === 'update')) return { ok: false, error: `Предмет «${name}» не найден.` };
     if (action === 'remove') {
-      const item = findItem(d, name);
-      if (!item) return { ok: false, error: `Предмет «${name}» не найден.` };
       d.inventory.items = d.inventory.items.filter((x) => x !== item);
       return { ok: true, area: 'inv', summary: `Инвентарь: убран «${name}»`, data: null };
     }
     if (action === 'update') {
-      const item = findItem(d, name);
-      if (!item) return { ok: false, error: `Предмет «${name}» не найден.` };
       if (op.args.qty !== undefined) { const qn = Number(op.args.qty); item.qty = Number.isFinite(qn) && qn > 0 ? Math.min(qn, 1e6) : 0; }
       if (op.args.text !== undefined) item.text = String(op.args.text);
       if (op.args.weight !== undefined) { const wn = Number(op.args.weight); item.weight = Number.isFinite(wn) && wn > 0 ? Math.min(wn, 1e6) : 0; }
@@ -1698,30 +1743,25 @@ export function applyOp(desk, op) {
       return { ok: true, area: 'inv', summary: `Инвентарь: изменён «${name}»`, data: item };
     }
     // add
-    const existing = findItem(d, name);
-    if (existing) {
-      {
-        const addN = Number(op.args.qty);
-        const addQty = Number.isFinite(addN) ? addN : 1;
-        existing.qty = Math.max(0, Math.min(1e6, (Number(existing.qty) || 1) + addQty));
-      }
-      if (op.args.tags !== undefined) existing.tags = tagsArray(op.args.tags);
-      existing.updatedAt = Date.now();
-      return { ok: true, area: 'inv', summary: `Инвентарь: «${name}» ×${existing.qty}`, data: existing };
+    if (item) {
+      const addN = Number(op.args.qty);
+      const addQty = Number.isFinite(addN) ? addN : 1;
+      item.qty = Math.max(0, Math.min(1e6, (Number(item.qty) || 1) + addQty));
+      if (op.args.tags !== undefined) item.tags = tagsArray(op.args.tags);
+      item.updatedAt = Date.now();
+      return { ok: true, area: 'inv', summary: `Инвентарь: «${name}» ×${item.qty}`, data: item };
     }
-    const item = {
+    const created = {
       id: uid(), name,
       qty: (Number.isFinite(Number(op.args.qty)) && Number(op.args.qty) > 0) ? Math.min(Number(op.args.qty), 1e6) : 1,
       text: String(op.args.text || ''),
       weight: (Number.isFinite(Number(op.args.weight)) && Number(op.args.weight) > 0) ? Math.min(Number(op.args.weight), 1e6) : 0,
       stats: statsArray(op.args.stats), tags: tagsArray(op.args.tags),
-      // владелец — активный персонаж: без него предмет выпадает из
-      // персонального инвентаря и не виден ни в контексте, ни в UI
-      owner: d.synergy.charInventory ? (d.activeCharacter || '') : '',
+      owner: owner ?? '',
       slot: slotIdByName(d, op.args.slot), updatedAt: Date.now(),
     };
-    d.inventory.items.push(item);
-    return { ok: true, area: 'inv', summary: `Инвентарь: добавлен «${name}»`, data: item };
+    d.inventory.items.push(created);
+    return { ok: true, area: 'inv', summary: `Инвентарь: добавлен «${name}»`, data: created };
   }
 
   return { ok: false, error: 'Неизвестная операция.' };
@@ -1731,6 +1771,12 @@ export function applyOp(desk, op) {
 export function queuePending(desk, op) {
   const d = desk;
   const item = { id: uid(), ts: Date.now(), kind: op.kind, args: op.args, summary: describeOp(op) };
+  if (op.kind === 'inv_change' || op.kind === 'inv_delete') {
+    item.args = { ...op.args };
+    item.inventoryOwner = inventoryOwner(d);
+    const owner = d.characters.find((c) => c.id === item.inventoryOwner);
+    if (owner) item.summary += ` (${owner.name})`;
+  }
   d.pending.push(item);
   return item;
 }
@@ -1756,6 +1802,7 @@ export function describeOp(op) {
     case 'character_add': return `Персонаж: ${a.name || '—'}`;
     case 'character_update': return `Персонаж: правка «${a.name || '—'}»`;
     case 'character_delete': return `Персонаж: удалить «${a.name || '—'}»`;
+    case 'relation_add': return `Связь: добавить ${a.from || '?'} → ${a.to || '?'}${a.label ? ': ' + a.label : ''}`;
     case 'relation_delete': return `Связь: удалить ${a.from || '?'} → ${a.to || '?'}`;
     case 'quest_add': return `Квест: ${a.title || '—'}`;
     case 'quest_done': return `Квест выполнен: ${a.title || '—'}`;
@@ -1862,7 +1909,7 @@ export function runToolCall(desk, name, args) {
   if (name === 'quest_delete') return applyOp(d, { kind: 'quest_delete', args: args || {} });
   if (name === 'character_delete') return applyOp(d, { kind: 'character_delete', args: args || {} });
   if (name === 'location_delete') return applyOp(d, { kind: 'location_delete', args: args || {} });
-  if (name === 'relation_delete') return applyOp(d, { kind: 'relation_delete', args: args || {} });
+  if (name === 'relation_add' || name === 'relation_delete') return applyOp(d, { kind: name, args: args || {} });
   if (name === 'add_lore') return applyOp(d, { kind: 'add_lore', args: args || {} });
   if (name === 'add_note') return applyOp(d, { kind: 'add_note', args: args || {} });
   if (name === 'inv_change') return applyOp(d, { kind: 'inv_change', args: args || {} });
@@ -1907,7 +1954,7 @@ export function assistantEnabled(desk, settings) {
   return !!d.assistant.apiKey;
 }
 
-export function buildAssistantPayload({ desk, chatMessages, enabled = {} }) {
+export function buildAssistantPayload({ desk, chatMessages, settings, enabled = {} }) {
   const d = normalizeDesk(desk);
   const as = d.assistant;
 
@@ -1917,7 +1964,11 @@ export function buildAssistantPayload({ desk, chatMessages, enabled = {} }) {
     '[Ты — помощник автора в отдельной вкладке «Авторский стол». Твои ответы НЕ видит основная модель и не попадают в историю. Не считай себя персонажем истории.]',
   ].join('\n');
 
-  const deskCtx = buildDeskContext(d, { enabled });
+  const deskCtx = buildDeskContext(d, {
+    enabled,
+    maxContext: Number(settings?.maxContext) || 64000,
+    recentText: as.messages.slice(-3).map((m) => m.content || '').join('\n'),
+  });
   const parts = [{ role: 'system', content: `${system}\n\n${deskCtx.text}` }];
 
   if (as.seeHistory && Array.isArray(chatMessages) && chatMessages.length) {

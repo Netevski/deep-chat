@@ -5,6 +5,41 @@
  */
 
 export const SYNC_MAGIC = 'deepchat-sync-v1';
+
+export function mergeHistory(local, incoming, tombstones, { importing = false } = {}) {
+  const byId = new Map(local.map((c) => [c.id, c]));
+  const deleted = new Map();
+  for (const t of tombstones) {
+    if (typeof t?.id !== 'string' || !Number.isFinite(Number(t.ts))) continue;
+    deleted.set(t.id, Math.max(deleted.get(t.id) || 0, Number(t.ts)));
+  }
+  let added = 0;
+  let updated = 0;
+  let removed = 0;
+  for (const chat of incoming) {
+    const prev = byId.get(chat.id);
+    if (prev && prev.updatedAt >= chat.updatedAt) continue;
+    // Явное восстановление должно пережить и повторную доставку удаления из облака.
+    const ts = deleted.get(chat.id);
+    const restore = importing && !prev && ts !== undefined;
+    byId.set(chat.id, restore
+      ? { ...chat, updatedAt: Math.max(Date.now(), ts + 1, chat.updatedAt) }
+      : chat);
+    if (prev) updated++;
+    else added++;
+  }
+  for (const [id, ts] of deleted) {
+    const chat = byId.get(id);
+    if (!chat) continue;
+    if (chat.updatedAt > ts) deleted.delete(id);
+    else if (!importing) { byId.delete(id); removed++; }
+  }
+  return {
+    chats: [...byId.values()], added, updated, removed,
+    tombstones: [...deleted].map(([id, ts]) => ({ id, ts })).sort((a, b) => a.ts - b.ts).slice(-500),
+  };
+}
+
 const PBKDF2_ITERATIONS = 600000;
 
 const enc = new TextEncoder();

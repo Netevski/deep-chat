@@ -274,82 +274,96 @@ function valid(chat) {
   return chat && typeof chat === 'object' && typeof chat.id === 'string' && Array.isArray(chat.messages);
 }
 
-/**
- * Загружает чаты и, если нужно, переносит их из старого localStorage.
- * @returns {Promise<{chats:Array, migrated:number, mode:string}>}
- */
-export async function initChats() {
-  const hasIdb = await db.available();
-  mode = hasIdb ? 'idb' : 'local';
+function normalizedList(list) {
+  return Array.isArray(list) ? list.filter(valid).map(normalize) : [];
+}
 
-  if (!hasIdb) {
-    const legacy = readJSON(K_CHATS_LEGACY, []);
-    const chats = Array.isArray(legacy) ? legacy.filter(valid).map(normalize) : [];
-    return { chats, migrated: 0, mode };
-  }
+export function getTombstones() {
+  const t = getMeta().syncTombstones;
+  return Array.isArray(t) ? t.filter((x) => x && typeof x.id === 'string' && Number.isFinite(Number(x.ts))) : [];
+}
 
-  let chats = await db.loadAllChats().catch(() => []);
-  chats = Array.isArray(chats) ? chats.filter(valid).map(normalize) : [];
+function forgetFallback() {
+  try { localStorage.removeItem(K_CHATS_LEGACY); } catch { /* ignore */ }
+}
 
-  if (!chats.length) {
-    const legacy = readJSON(K_CHATS_LEGACY, []);
-    if (Array.isArray(legacy) && legacy.length) {
-      const migrated = legacy.filter(valid).map(normalize);
-      chats = migrated;
-      // Легаси-ключ удаляем ТОЛЬКО после успешной записи в IDB: иначе при
-      // сбое записи (квота/блокировка) история осталась бы только в памяти
-      // и потерялась при перезагрузке.
-      let written = false;
-      try {
-        await db.putChats(migrated);
-        written = true;
-      } catch (e) {
-        console.warn('IndexedDB migration write failed, keeping legacy copy', e);
-      }
-      if (written) {
-        try { localStorage.removeItem(K_CHATS_LEGACY); } catch { /* ignore */ }
-      }
-      return { chats, migrated: migrated.length, mode };
+// Загружаем историю до записи и обновляем только известные записи. При равных
+// датах резервная версия может содержать новый черновик без изменения updatedAt.
+async function recoverChats(local) {
+  const stored = normalizedList(await db.loadAllChats());
+  const byId = new Map(stored.map((c) => [c.id, c]));
+  const writes = new Map();
+  for (const c of local) {
+    const prev = byId.get(c.id);
+    if (!prev || c.updatedAt >= prev.updatedAt) {
+      byId.set(c.id, c);
+      writes.set(c.id, c);
     }
   }
-
-  return { chats, migrated: 0, mode };
+  const deleted = [];
+  for (const { id, ts } of getTombstones()) {
+    if (byId.get(id)?.updatedAt <= Number(ts)) {
+      byId.delete(id);
+      writes.delete(id);
+      deleted.push(id);
+    }
+  }
+  if (writes.size || deleted.length) await db.patchChats([...writes.values()], deleted);
+  return { chats: [...byId.values()], migrated: writes.size };
 }
 
-/**
- * Сохраняет чаты. Если передан `changed` — пишет только его (быстро),
- * иначе перезаписывает всё (удаление, импорт, очистка).
- */
-let lastIdbProbe = 0;
+export async function initChats() {
+  const local = normalizedList(readJSON(K_CHATS_LEGACY, []));
+  lastIdbProbe = 0;
+  try {
+    const loaded = await recoverChats(local);
+    mode = 'idb';
+    if (local.length) forgetFallback();
+    return { ...loaded, mode };
+  } catch (e) {
+    console.warn('Не удалось загрузить или объединить историю IndexedDB', e);
+    mode = 'local';
+    return { chats: local, migrated: 0, mode };
+  }
+}
 
-/**
- * После фолбэка в localStorage режим не залипает навсегда: не чаще раза в 30с
- * пробуем IDB снова, и при успехе выливаем текущее состояние туда целиком
- * (полная замена набора), чтобы правки фолбэк-периода не потерялись.
- */
-async function tryRecoverIdb(fullList) {
-  if (mode !== 'local') return;
+let lastIdbProbe = 0;
+let saving = Promise.resolve();
+
+// Сохранения могут приходить параллельно (стрим, черновик, смена чата).
+// Следующая запись не должна обгонять объединение двух хранилищ.
+function enqueueSave(write) {
+  const result = saving.then(write);
+  saving = result.catch(() => {});
+  return result;
+}
+
+async function saveFallback(chats) {
+  const saved = writeJSON(K_CHATS_LEGACY, chats);
   const now = Date.now();
-  if (now - lastIdbProbe < 30000) return;
+  if (now - lastIdbProbe < 30000) return saved;
   lastIdbProbe = now;
   try {
-    if (!await db.available()) return;
-    await db.putChats(fullList);
+    const recovered = await recoverChats(chats);
+    // Сохраняем ссылки на активные чаты, в том числе созданные во время записи.
+    const current = new Map(chats.map((c) => [c.id, c]));
+    for (const c of recovered.chats) {
+      const existing = current.get(c.id);
+      if (!existing) chats.push(c);
+      else if (existing.updatedAt < c.updatedAt) Object.assign(existing, c);
+    }
     mode = 'idb';
-    try { localStorage.removeItem(K_CHATS_LEGACY); } catch { /* ignore */ }
+    forgetFallback();
+    return true;
   } catch {
-    /* остаёмся в local */
+    return saved;
   }
 }
 
-export async function saveChats(chats, changed = null) {
-  // Изменённый чат, которого нет в списке (уже удалён), обратно не пишем
-  if (changed && Array.isArray(chats) && !chats.some((c) => c.id === changed.id)) return true;
-  if (mode === 'local') {
-    await tryRecoverIdb(chats);
-    if (mode === 'idb') return true;
-  }
-  if (mode === 'idb') {
+export function saveChats(chats, changed = null) {
+  return enqueueSave(async () => {
+    if (changed && !chats.some((c) => c.id === changed.id)) return true;
+    if (mode === 'local') return saveFallback(chats);
     try {
       if (changed) await db.putChat(changed);
       else await db.putChats(chats);
@@ -357,34 +371,29 @@ export async function saveChats(chats, changed = null) {
     } catch (e) {
       console.warn('IndexedDB save failed, fallback to localStorage', e);
       mode = 'local';
+      return writeJSON(K_CHATS_LEGACY, chats);
     }
-  }
-  return writeJSON(K_CHATS_LEGACY, chats);
+  });
 }
 
-export async function removeChat(chat, remain) {
-  if (mode === 'local') {
-    await tryRecoverIdb(remain);
-    if (mode === 'idb') return true;
-  }
-  if (mode === 'idb') {
+export function removeChat(chat, remain) {
+  return enqueueSave(async () => {
+    if (mode === 'local') return saveFallback(remain);
     try {
       await db.removeChat(chat.id);
       return true;
     } catch {
       mode = 'local';
+      return writeJSON(K_CHATS_LEGACY, remain);
     }
-  }
-  return writeJSON(K_CHATS_LEGACY, remain);
+  });
 }
 
-export async function clearChats() {
-  if (mode === 'idb') {
-    try {
-      await db.clearChats();
-    } catch { /* ignore */ }
-  }
-  try { localStorage.removeItem(K_CHATS_LEGACY); } catch { /* ignore */ }
+export function clearChats() {
+  return enqueueSave(async () => {
+    if (mode === 'idb') await db.clearChats();
+    forgetFallback();
+  });
 }
 
 export async function ensurePersistent() {

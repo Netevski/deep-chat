@@ -131,6 +131,40 @@ function corsError() {
   });
 }
 
+function abortError() {
+  return new DOMException('Aborted', 'AbortError');
+}
+
+function checkAbort(signal) {
+  if (signal?.aborted) throw abortError();
+}
+
+// Тело ответа не всегда связано с сигналом fetch (например, у прокси-обёрток).
+// Не оставляем слушатели от уже прочитанных чанков до конца потока.
+async function abortable(signal, start) {
+  checkAbort(signal);
+  if (!signal) return start();
+  let onAbort;
+  try {
+    return await new Promise((resolve, reject) => {
+      onAbort = () => reject(abortError());
+      signal.addEventListener('abort', onAbort, { once: true });
+      Promise.resolve(start()).then(resolve, reject);
+    });
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
+async function waitForRetry(ms, signal) {
+  let timer;
+  try {
+    await abortable(signal, () => new Promise((resolve) => { timer = setTimeout(resolve, ms); }));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Стримит ответ.
  * @param {object} opts {baseUrl, apiKey, model, messages, temperature, maxTokens}
@@ -139,6 +173,7 @@ function corsError() {
  * @returns {Promise<{content:string, reasoning:string, finish:string}>}
  */
 export async function streamChat(opts, onDelta, signal) {
+  checkAbort(signal);
   const { baseUrl, apiKey, model, messages, temperature, maxTokens, tools } = opts;
   const endpoint = buildEndpoint(baseUrl);
 
@@ -160,63 +195,67 @@ export async function streamChat(opts, onDelta, signal) {
   // Повторяем только до первого байта ответа: транзиентные 429/502/503
   // и сетевые сбои на установке соединения. После начала стрима не повторяем,
   // иначе ответ задвоится.
-  const wait = (ms) => new Promise((resolve) => {
-    const t = setTimeout(resolve, ms);
-    signal?.addEventListener?.('abort', () => { clearTimeout(t); resolve(); }, { once: true });
-  });
   const RETRYABLE = new Set([429, 502, 503]);
-  let res = null;
   // Часть строго валидирующих шлюзов отвечает 400 на незнакомое поле
   // stream_options вместо того, чтобы его игнорировать. Такой запрос
   // повторяем один раз без ключа (usage тогда просто не придёт).
   let includeUsage = true;
   for (let attempt = 0; ; attempt++) {
-    if (includeUsage) body.stream_options = { include_usage: true };
-    else delete body.stream_options;
-    // таймаут только на установку соединения/первый байт: долгий стрим не режем,
-    // но зависший fetch без таймаута висел бы до ручного стопа
+    checkAbort(signal);
     const attemptCtl = new AbortController();
     const onUserAbort = () => attemptCtl.abort();
     signal?.addEventListener?.('abort', onUserAbort, { once: true });
-    const connTimer = setTimeout(() => attemptCtl.abort(), 60000);
     try {
-      res = await fetch(endpoint, {
-        method: 'POST',
-        headers: authHeaders(apiKey),
-        body: JSON.stringify(body),
-        signal: attemptCtl.signal,
-      });
-    } catch (e) {
-      if (e.name === 'AbortError' && signal?.aborted) throw e;
-      if (attempt >= 2) throw corsError();
-      await wait(600 * (attempt + 1));
-      continue;
+      // Таймаут действует лишь до заголовков, ручная отмена — до конца тела.
+      const connTimer = setTimeout(() => attemptCtl.abort(), 60000);
+      let res;
+      try {
+        res = await abortable(attemptCtl.signal, () => fetch(endpoint, {
+          method: 'POST',
+          headers: authHeaders(apiKey),
+          body: JSON.stringify(body),
+          signal: attemptCtl.signal,
+        }));
+      } catch {
+        checkAbort(signal);
+        if (attempt >= 2) throw corsError();
+      } finally {
+        clearTimeout(connTimer);
+      }
+
+      checkAbort(signal);
+      if (res?.ok) {
+        const result = await readChatResponse(res, onDelta, attemptCtl.signal);
+        checkAbort(signal);
+        return result;
+      }
+      if (res) {
+        const text = await abortable(attemptCtl.signal, () => res.text().catch(() => ''));
+        checkAbort(signal);
+        if (includeUsage && res.status === 400 && /stream_options/.test(text)) {
+          includeUsage = false;
+          delete body.stream_options;
+          continue;
+        }
+        if (!RETRYABLE.has(res.status) || attempt >= 2) throw friendlyHttpError(res.status, text);
+      }
     } finally {
-      clearTimeout(connTimer);
       signal?.removeEventListener?.('abort', onUserAbort);
     }
-    if (!res.ok && includeUsage && res.status === 400) {
-      const errText = await res.text().catch(() => '');
-      if (/stream_options/.test(errText)) {
-        includeUsage = false;
-        continue;
-      }
-      throw friendlyHttpError(res.status, errText);
-    }
-    if (res.ok || !RETRYABLE.has(res.status) || attempt >= 2) break;
-    await res.text().catch(() => ''); // дренируем тело перед повтором
-    await wait(600 * (attempt + 1));
+    await waitForRetry(600 * (attempt + 1), signal);
   }
+}
 
-  if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw friendlyHttpError(res.status, text);
-  }
-
+async function readChatResponse(res, emit, signal) {
+  const onDelta = (delta) => {
+    emit(delta);
+    checkAbort(signal); // обработчик мог остановить ответ внутри одного чанка
+  };
   // некоторые прокси отдают не-стрим ответ
   const ctype = res.headers.get('content-type') || '';
   if (!res.body || ctype.includes('application/json')) {
-    const text = await res.text();
+    const text = await abortable(signal, () => res.text());
+    checkAbort(signal);
     let data = null;
     try { data = JSON.parse(text); } catch { /* ignore */ }
     const msg = data?.choices?.[0]?.message;
@@ -235,6 +274,15 @@ export async function streamChat(opts, onDelta, signal) {
   }
 
   const reader = res.body.getReader();
+  try {
+    return await readChatStream(reader, onDelta, signal);
+  } finally {
+    if (signal.aborted) reader.cancel?.()?.catch(() => {});
+    reader.releaseLock?.();
+  }
+}
+
+async function readChatStream(reader, onDelta, signal) {
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
   let content = '';
@@ -305,12 +353,14 @@ export async function streamChat(opts, onDelta, signal) {
   while (true) {
     let chunk;
     try {
-      chunk = await reader.read();
+      chunk = await abortable(signal, () => reader.read());
     } catch (e) {
+      checkAbort(signal);
       if (e.name === 'AbortError') throw e;
       streamError = e;
       break;
     }
+    checkAbort(signal);
     if (chunk.done) break;
 
     buffer += decoder.decode(chunk.value, { stream: true });
