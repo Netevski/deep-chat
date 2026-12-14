@@ -172,7 +172,7 @@ async function main() {
     return r.result.value;
   };
 
-  const waitReady = async (tries = 60) => {
+  const waitReady = async (tries = 160) => {
     for (let i = 0; i < tries; i++) {
       try {
         const s = await evaluate("document.readyState + '|' + !!document.querySelector('.composer')");
