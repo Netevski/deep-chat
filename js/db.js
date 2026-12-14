@@ -183,13 +183,16 @@ export async function patchChats(list, deleted = []) {
   });
 }
 
-/** Запись одного сообщения без удаления и переписывания остальных: промежуточные
-    сохранения стриминга пишут только растущий ответ, а не весь чат. */
-export async function putMessage(chatId, message, seq) {
+/** Запись метаданных чата и одного сообщения без удаления и переписывания
+    остальных: промежуточные сохранения стриминга важно донести до диска
+    вместе с правками стола (метаданные), но не переписывать всю историю. */
+export async function putMessage(chat, message, seq) {
   const db = await open();
+  const chatId = typeof chat === 'string' ? chat : chat?.id;
   const data = (message && typeof message === 'object') ? message : { role: 'user', content: String(message ?? '') };
   if (!data.id) data.id = Date.now().toString(36) + (msgIdCounter++).toString(36) + Math.random().toString(36).slice(2, 7);
-  await txDone(db, [STORE_MESSAGES], (stores) => {
+  await txDone(db, [STORE_CHATS, STORE_MESSAGES], (stores) => {
+    if (chat && typeof chat === 'object') stores[STORE_CHATS].put(stripMeta(chat));
     putRecord(stores[STORE_MESSAGES], { chatId, id: data.id, seq, data });
   });
   return data.id;

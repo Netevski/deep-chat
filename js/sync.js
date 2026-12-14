@@ -186,7 +186,7 @@ export function cleanHistory(list) {
 
 export function createSyncEngine(deps) {
   const {
-    getSettings, getChats, getCurrentId, onMerged, scrubbedForExport,
+    getSettings, getChats, onMerged, scrubbedForExport,
     onStatus = () => {}, toast: depsToast = toast,
     transport = {}, now = Date.now,
     setTimeoutImpl = setTimeout, clearTimeoutImpl = clearTimeout,

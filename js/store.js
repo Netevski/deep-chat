@@ -384,7 +384,7 @@ export function saveMessage(list, chat, id) {
     if (mode === 'local') return saveFallback(list);
     try {
       const idx = chat.messages.findIndex((m) => m.id === id);
-      if (idx >= 0) await db.putMessage(chat.id, chat.messages[idx], idx);
+      if (idx >= 0) await db.putMessage(chat, chat.messages[idx], idx);
       return true;
     } catch (e) {
       console.warn('IndexedDB partial save failed, fallback to localStorage', e);
