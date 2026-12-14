@@ -153,6 +153,7 @@ async function main() {
   await call('Runtime.enable');
   await call('Log.enable');
   await call('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+  await call('Emulation.setEmulatedMedia', { media: 'screen', features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] }).catch(() => {});
   await call('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 });
 
   let downloadsReady = false;
