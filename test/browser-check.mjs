@@ -898,8 +898,13 @@ async function main() {
   check('возврат к тёмной теме', (await evaluate('document.documentElement.dataset.theme')) === 'dark');
 
   await evaluate("document.querySelector('#themeGrid [data-theme=\"sepia\"]').click()");
-  await sleep(300);
-  check('тема «сепия» применяется', (await evaluate('getComputedStyle(document.body).backgroundColor')) === 'rgb(244, 232, 207)');
+  let sepiaBg = '';
+  for (let i = 0; i < 40; i++) {
+    sepiaBg = await evaluate('getComputedStyle(document.body).backgroundColor');
+    if (sepiaBg === 'rgb(244, 232, 207)') break;
+    await sleep(100);
+  }
+  check('тема «сепия» применяется', sepiaBg === 'rgb(244, 232, 207)', sepiaBg);
   await shot('mobile-sepia.png');
 
   await evaluate("document.querySelector('#themeGrid [data-theme=\"midnight\"]').click()");
