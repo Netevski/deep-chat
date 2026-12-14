@@ -216,8 +216,16 @@ async function main() {
   };
 
   console.log('\n== Загрузка приложения ==');
-  await call('Page.navigate', { url: APP });
-  check('страница загрузилась', await waitReady());
+  const nav = await call('Page.navigate', { url: APP });
+  if (nav?.errorText) console.log('  навигация:', nav.errorText);
+  const loaded = await waitReady();
+  check('страница загрузилась', loaded);
+  if (!loaded) {
+    try {
+      const state = await evaluate("location.href + '|' + document.readyState + '|' + (document.title || '') + '|' + !!document.querySelector('.composer') + '|' + (document.body?.innerText || '').slice(0, 200)");
+      console.log('  диагностика страницы:', state);
+    } catch (e) { console.log('  диагностика страницы недоступна:', e.message); }
+  }
   await sleep(1000);
 
   check('заголовок «Deep Chat»', await evaluate("document.querySelector('.brand')?.textContent === 'Deep Chat'"));
