@@ -22,10 +22,21 @@ let [loaded] = await loadAllChats();
 assert.equal(loaded.messages[1].content, 'первая вторая');
 assert.equal(loaded.messages[2].content, 'не трогать');
 
-const chat2 = { ...seed, messages: [seed.messages[0], grown, seed.messages[2]] };
+// Промежуточная запись обязана донести метаданные (стол правили инструменты
+// во время генерации), иначе после перезапуска правки стола пропадут.
+const withDesk = globalThis.structuredClone(seed);
+withDesk.desk = { lore: { entries: [{ id: 'l1', name: 'Хальм', text: 'город' }] } };
+await putMessage(withDesk, { ...grown, content: 'первая вторая третья' }, 1);
+[loaded] = await loadAllChats();
+assert.equal(loaded.desk.lore.entries[0].name, 'Хальм');
+assert.equal(loaded.messages[1].content, 'первая вторая третья');
+assert.equal(loaded.messages[2].content, 'не трогать');
+
+const chat2 = globalThis.structuredClone(loaded);
+chat2.messages[1].content = 'первая вторая третья четвёртая';
 assert.equal(await saveMessage([chat2], chat2, 'm2'), true);
 [loaded] = await loadAllChats();
-assert.equal(loaded.messages[1].content, 'первая вторая');
+assert.equal(loaded.messages[1].content, 'первая вторая третья четвёртая');
 assert.equal(loaded.messages[0].content, 'привет');
 
 await putChats([{ id: 'c2', title: 'U', messages: [{ id: 'x1', role: 'user', content: 'x' }] }]);

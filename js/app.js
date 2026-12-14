@@ -28,7 +28,7 @@ import {
 } from './ask.js';
 
 /* ------------------------------- helpers ------------------------------- */
-const APP_VERSION = '1.36.0';
+const APP_VERSION = '1.36.1';
 const BOOT_TS = Date.now();
 const dicePlayed = new Map();
 
@@ -376,7 +376,7 @@ function saveChatMessage(chat, id) {
   if (!chat || !id || !chats.some((x) => x.id === chat.id)) return;
   saveMessage(chats, chat, id)
     .then((ok) => {
-      if (ok === true) { flashSave('ok'); return; }
+      if (ok === true) { flashSave('ok'); sync.scheduleSyncPush(); return; }
       flashSave('err');
       toast('Не удалось сохранить промежуточный текст: хранилище переполнено.', 6000);
     })
@@ -2226,6 +2226,13 @@ function openSheetHtml(title, html) {
 
 /** Краткая история версий для кнопки «Что нового» в настройках. Новые записи — сверху. */
 const CHANGELOG = [
+  {
+    v: '1.36.1', date: '2026-12-14',
+    items: [
+      'Исправление 1.36: промежуточные сохранения стриминга снова пишут метаданные чата, поэтому правки стола инструментами ИИ не теряются при перезапуске посреди генерации.',
+      'Промежуточные сохранения снова планируют отправку в облачную синхронизацию, как в 1.35.',
+    ],
+  },
   {
     v: '1.36.0', date: '2026-12-14',
     items: [

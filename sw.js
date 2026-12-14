@@ -4,7 +4,7 @@
    иначе HTTP-кэш CDN (max-age=600 на Pages) первые минуты после деплоя
    смешивает новый index.html со старым app.js: разметка новая, кода нет. */
 
-const CACHE = 'deepchat-v70';
+const CACHE = 'deepchat-v71';
 const ASSETS = [
   './',
   './index.html',
