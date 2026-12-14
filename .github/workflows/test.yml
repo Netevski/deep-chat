@@ -45,33 +45,35 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - name: Start server
+      - name: Browser check (server + test in one step)
         shell: pwsh
+        env:
+          APP_URL: http://127.0.0.1:8080/
         run: |
           $out = Join-Path $PWD 'server-out.log'
           $err = Join-Path $PWD 'server-err.log'
           $proc = Start-Process node -ArgumentList 'server.js' -PassThru -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError $err
-          "SERVER_PID=$($proc.Id)" | Out-File -FilePath $env:GITHUB_ENV -Append
-          $ready = $false
-          for ($i = 0; $i -lt 30; $i++) {
-            if ($proc.HasExited) { break }
-            try {
-              $r = Invoke-WebRequest -Uri http://127.0.0.1:8080/ -UseBasicParsing -TimeoutSec 2
-              if ($r.StatusCode -eq 200) { $ready = $true; break }
-            } catch { Start-Sleep -Seconds 1 }
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 30; $i++) {
+              if ($proc.HasExited) { break }
+              try {
+                $r = Invoke-WebRequest -Uri http://127.0.0.1:8080/ -UseBasicParsing -TimeoutSec 2
+                if ($r.StatusCode -eq 200) { $ready = $true; break }
+              } catch { Start-Sleep -Seconds 1 }
+            }
+            if (-not $ready) {
+              Write-Error "Сервер не поднялся за 30 секунд (exit=$($proc.ExitCode))"
+              if (Test-Path $err) { Get-Content $err -Tail 20 }
+              if (Test-Path $out) { Get-Content $out -Tail 20 }
+              exit 1
+            }
+            "Сервер готов: PID=$($proc.Id)"
+            node test/browser-check.mjs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
           }
-          if (-not $ready) {
-            Write-Error "Сервер не поднялся за 30 секунд (exit=$($proc.ExitCode))"
-            if (Test-Path $err) { Get-Content $err -Tail 20 }
-            if (Test-Path $out) { Get-Content $out -Tail 20 }
-            exit 1
-          }
-          "Сервер готов: PID=$($proc.Id)"
-      - name: Browser check
-        shell: pwsh
-        env:
-          APP_URL: http://127.0.0.1:8080/
-        run: node test/browser-check.mjs
       - name: Upload screenshots on failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -79,8 +81,3 @@ jobs:
           name: browser-screenshots
           path: screenshots/
           if-no-files-found: ignore
-      - name: Stop server
-        if: always()
-        shell: pwsh
-        run: |
-          if ($env:SERVER_PID) { Stop-Process -Id $env:SERVER_PID -Force -ErrorAction SilentlyContinue }
